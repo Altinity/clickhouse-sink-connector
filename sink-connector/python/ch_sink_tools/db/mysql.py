@@ -1,5 +1,6 @@
-from sqlalchemy import create_engine, text
+from sqlalchemy import create_engine, event, text
 from urllib.parse import quote_plus
+import functools
 import logging
 import warnings
 import os
@@ -7,6 +8,10 @@ import configparser
 import pymysql
 import pymysql as mysql
 import pandas as pd
+
+# MySQL ER_UNKNOWN_SYSTEM_VARIABLE: the server does not know a session
+# variable, so the setting cannot be applied (MariaDB, MySQL before 5.7.8).
+ER_UNKNOWN_SYSTEM_VARIABLE = 1193
 
 binary_datatypes = ('blob', 'tinyblob', 'mediumblob', 'longblob', 'varbinary', 'binary', 'bit',
                     'point', 'geometry', 'linestring', 'geomcollection', 'geometrycollection',
@@ -40,11 +45,91 @@ def sql_literal(value):
     return "'" + str(value).replace("\\", "\\\\").replace("'", "\\'") + "'"
 
 
-def get_mysql_connection(mysql_host, mysql_user, mysql_passwd, mysql_port, mysql_database):
+def mysql_error_code(exc):
+    """The numeric MySQL error code of a driver exception, or None when it
+    carries none.
+
+    pymysql carries the code as ``args[0]``; SQLAlchemy wraps the original
+    driver exception under ``.orig``."""
+    for candidate in (exc, getattr(exc, "orig", None)):
+        if candidate is None:
+            continue
+        args = getattr(candidate, "args", None)
+        if args and isinstance(args[0], int):
+            return args[0]
+    return None
+
+
+def validated_max_execution_time(max_execution_time):
+    """``max_execution_time`` as whole milliseconds, or None to leave the
+    session's value alone.
+
+    ``0`` (the default) means unlimited, and the statement is still sent: a
+    server-side global statement timeout the session inherited is cleared, so a
+    long checksum query is not interrupted (MySQL error 3024). A negative value
+    is refused."""
+    if max_execution_time is None:
+        return None
+    value = int(max_execution_time)
+    if value < 0:
+        raise ValueError(f"max_execution_time must be 0 (unlimited) or more milliseconds, "
+                         f"got {max_execution_time!r}")
+    return value
+
+
+def apply_max_execution_time(dbapi_connection, max_execution_time):
+    """``SET SESSION max_execution_time = <N>`` on a raw DB-API connection.
+
+    A server that does not know the variable (errno 1193, ER_UNKNOWN_SYSTEM_VARIABLE:
+    MariaDB, MySQL before 5.7.8) keeps its own statement timeout; that one case
+    is logged at DEBUG and the connection is used as it is. Every other error
+    propagates: a real failure (a timeout such as 3024, an access error such as
+    1045, a lost connection such as 2006) must never be hidden."""
+    value = validated_max_execution_time(max_execution_time)
+    if value is None:
+        return
+    cursor = dbapi_connection.cursor()
+    try:
+        cursor.execute(f"SET SESSION max_execution_time = {value}")
+    except Exception as e:
+        if mysql_error_code(e) != ER_UNKNOWN_SYSTEM_VARIABLE:
+            raise
+        logging.debug(f"MySQL server does not support max_execution_time (errno "
+                      f"{ER_UNKNOWN_SYSTEM_VARIABLE}); the session keeps the server's statement timeout")
+    finally:
+        try:
+            cursor.close()
+        except Exception:
+            # The statement's own error, if any, is already propagating: a close
+            # failure on a dead connection must not replace it.
+            logging.debug("could not close the cursor that applied max_execution_time", exc_info=True)
+
+
+def _set_max_execution_time_on_connect(dbapi_connection, connection_record, max_execution_time):
+    """SQLAlchemy ``connect`` listener: apply_max_execution_time() on the raw
+    connection, before any statement of the caller runs on it."""
+    apply_max_execution_time(dbapi_connection, max_execution_time)
+
+
+def get_mysql_connection(mysql_host, mysql_user, mysql_passwd, mysql_port, mysql_database, max_execution_time=0):
+    """A connected SQLAlchemy connection to MySQL.
+
+    ``max_execution_time`` is the session statement timeout in milliseconds:
+    ``0`` (the default) is unlimited, ``None`` leaves the server's own setting
+    in place, and a negative value raises ValueError. The value is applied with
+    ``SET SESSION max_execution_time`` on the connect event, so a server with a
+    global statement timeout cannot interrupt a checksum query with error 3024
+    (spec 13.02 section 3.2)."""
+    max_execution_time = validated_max_execution_time(max_execution_time)
     url = 'mysql+pymysql://{user}:{passwd}@{host}:{port}/{db}?charset=utf8mb4'.format(
         host=mysql_host, user=quote_plus(mysql_user), passwd=quote_plus(mysql_passwd), port=int(mysql_port), db=mysql_database)
-    # Ensure session wait_timeout is large enough for long-running flushes
+    # One statement only: pymysql connects with MULTI_STATEMENTS off, so a
+    # second statement in init_command would not run at all. wait_timeout is
+    # large enough for long-running flushes.
     engine = create_engine(url, connect_args={"init_command": "SET SESSION wait_timeout=28000"})
+    if max_execution_time is not None:
+        event.listen(engine, "connect", functools.partial(
+            _set_max_execution_time_on_connect, max_execution_time=max_execution_time))
     conn = engine.connect()
     return conn
 

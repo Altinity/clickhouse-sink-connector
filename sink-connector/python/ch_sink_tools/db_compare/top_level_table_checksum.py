@@ -70,6 +70,15 @@ def _is_lock_wait_timeout(exc):
     return "Lock wait timeout exceeded" in str(exc)
 
 
+def mysql_statement_timeout():
+    """The session statement timeout for this driver's own MySQL connections,
+    in whole milliseconds: ``--mysql_max_execution_time`` (0 = unlimited, spec
+    13.02 section 3.2). A namespace built outside main() that has no such option
+    keeps the server's own value (None), so an existing caller behaves exactly
+    as it did before the option existed."""
+    return getattr(args, "mysql_max_execution_time", None)
+
+
 def parse_config(config_file):
     """Parse the YAML configuration file."""
     try:
@@ -134,7 +143,9 @@ SIDE_OUTPUT_TAIL_LINES = 20
 # values clamped to ..."; mysql_table_checksum.py: "<n> out-of-range
 # date/datetime values clamped ..."). A clamped value compares as the bound on
 # both sides, so equal checksums do not prove equal rows: the count is read back
-# and any clamp on any side makes the table DIFFERENT (spec 11.02 section 3.4).
+# and, with --fail_on_clamped, a clamp on any side makes the table DIFFERENT;
+# without it the clamp is an INFO note and the verdict is unchanged (spec 11.02
+# section 3.4).
 # Tests pin both side texts (db_compare/tests/test_checksum_verdicts.py).
 CLAMP_NOTICE = re.compile(r" - WARNING - .* - (?P<count>\d+) out-of-range (?:date/datetime|datetime) values clamped")
 
@@ -390,10 +401,18 @@ def result_clamped(result):
     return getattr(result, "clamped", 0)
 
 
-def report_clamped(results, mysql_host, replica_hosts, label, recheck_note=None):
-    """Log one line per side that clamped values and return True when any did.
-    The line is a WARNING, or INFO on a pass that a re-check follows (only the
-    last pass logs WARNING, as for a difference)."""
+def report_clamped(results, mysql_host, replica_hosts, label, recheck_note=None, fail_on_clamped=False):
+    """Log one line per side that clamped values; True when a clamp makes the
+    table DIFFERENT, which only ``fail_on_clamped`` does.
+
+    ``fail_on_clamped`` selects the verdict a clamp carries. Set, a clamp makes
+    the table DIFFERENT: the line is a WARNING, or INFO on a pass that a
+    re-check follows (only the last pass logs WARNING, as for a difference).
+    Unset (the default), an open-ended sentinel such as ``9999-12-31 23:59:59``
+    is clamped on both sides by design and a matching table stays MATCH: the
+    line is INFO and carries the count, so the clamp is still visible in the
+    log without a WARNING and without a DIFFERENT verdict (spec 11.02 section
+    3.4)."""
     found = False
     for index, result in enumerate(results):
         clamped = result_clamped(result)
@@ -401,13 +420,18 @@ def report_clamped(results, mysql_host, replica_hosts, label, recheck_note=None)
             continue
         found = True
         host = mysql_host if index == 0 else replica_hosts[index - 1]
+        if not fail_on_clamped:
+            message = (f"Clamped values on {host} for {label}: {clamped} out-of-range value(s) were clamped to the "
+                       "datetime bounds; hashes compared on clamped values")
+            logging.info(f"{message} ({recheck_note})" if recheck_note else message)
+            continue
         message = (f"Clamped values on {host} for {label}: {clamped} out-of-range value(s) were clamped to the "
                    "datetime bounds, so their true values are not compared; verdict DIFFERENT")
         if recheck_note is None:
             logging.warning(message)
         else:
             logging.info(f"{message} ({recheck_note})")
-    return found
+    return found and fail_on_clamped
 
 
 def side_result(cmd, host, table, rc, stdout, duration):
@@ -514,14 +538,15 @@ def compute_checksum (mysql_database, database_override_map, table_overrides_map
     head_conn = None
     try:
         if lock_enabled:
-            lock_conn = get_mysql_connection(mysql_host, mysql_user,
-                                             mysql_password, mysql_port, mysql_database)
+            lock_conn = get_mysql_connection(mysql_host, mysql_user, mysql_password, mysql_port, mysql_database,
+                                              max_execution_time=mysql_statement_timeout())
             logging.info(f"Locking table {table} on source {mysql_host}")
             lock_tables(lock_conn, table, lock_wait_timeout=lock_wait_timeout)
             if not fences:
                 time.sleep(sleep_after_lock)
         if fences:
-            head_conn = lock_conn or get_mysql_connection(mysql_host, mysql_user, mysql_password, mysql_port, mysql_database)
+            head_conn = lock_conn or get_mysql_connection(mysql_host, mysql_user, mysql_password, mysql_port,
+                                                          mysql_database, max_execution_time=mysql_statement_timeout())
             target = source_binary_log_head(head_conn)
             wait_for_connectors(fences, replica_hosts, target, lambda: source_binary_log_head(head_conn), table_name)
 
@@ -696,7 +721,15 @@ def get_mysql_checksum_command(mysql_host, database, table, pk, max_pk, where, i
            "--mysql_port", str(getattr(args, "mysql_port", 3306)),
            "--tables_regex", exact_table_regex(table), "--where", where_value,
            "--source_timezone", str(getattr(args, "source_timezone", None)), "--binary_encoding", str(getattr(args, "binary_encoding", "base64"))]
+    # Forwarded only when set: a zero value is the side script's own default,
+    # so the default argv of an existing run does not change (spec 13.02
+    # section 3.2).
+    max_execution_time_clause = []
+    max_execution_time = getattr(args, "mysql_max_execution_time", 0)
+    if max_execution_time:
+        max_execution_time_clause = ["--max_execution_time", str(int(max_execution_time))]
     cmd += include_flags() + datetime_bound_flags() + ignored_columns_clause + debug_output_clause + defaults_file_clause
+    cmd += max_execution_time_clause
     logging.debug(f"MySQL command: {command_text(cmd)}")
     return cmd
 
@@ -791,7 +824,7 @@ def resolve_source_timezone(conn, explicit):
     return zone
 
 
-def analyze_differences(results, mysql_host, replica_hosts, table_name=None, recheck_note=None):
+def analyze_differences(results, mysql_host, replica_hosts, table_name=None, recheck_note=None, fail_on_clamped=False):
     """Log and return the table's verdict: MATCH, DIFFERENT, EMPTY or ERROR.
 
     ``results`` is in submission order: the MySQL source first, then one entry
@@ -801,9 +834,11 @@ def analyze_differences(results, mysql_host, replica_hosts, table_name=None, rec
     that failed (None) or printed no parseable checksum (None md5 or count)
     makes the table an ERROR, never a match (FM-13.06-1, FM-13.06-2). Equal
     results with zero rows are EMPTY, not a match (FM-13.06-5). A side that
-    clamped out-of-range values makes the table DIFFERENT, even when the
-    checksums are equal: a clamped value compares as the bound (spec 11.02
-    section 3.4).
+    clamped out-of-range values makes the table DIFFERENT only with
+    ``fail_on_clamped``: without it the clamp is an INFO line and the table can
+    still match, because a bounded value is clamped on both sides by design
+    (spec 11.02 section 3.4). Either way, unequal checksums or row counts are
+    DIFFERENT.
 
     ``recheck_note`` is set when a re-check of this table follows (spec 13.06
     section 3.7.3): a difference is then logged at INFO with the note, and
@@ -835,7 +870,8 @@ def analyze_differences(results, mysql_host, replica_hosts, table_name=None, rec
                 # reserved for the difference the last pass still sees.
                 logging.info(f"Checksum mismatch {recheck_note}: {replica_result} to {source_result}")
             is_difference = True
-    is_clamped = report_clamped(results, mysql_host, replica_hosts, label, recheck_note)
+    is_clamped = report_clamped(results, mysql_host, replica_hosts, label, recheck_note,
+                                fail_on_clamped=fail_on_clamped)
     if is_difference or is_clamped:
         return VERDICT_DIFFERENT
     if mysql_count == 0:
@@ -857,7 +893,8 @@ def recheck_settings(options):
     return (getattr(options, "recheck_differences", 0), getattr(options, "recheck_delay_seconds", 60))
 
 
-def verify_table(checksum, mysql_host, replica_hosts, table_name, recheck_differences, recheck_delay_seconds):
+def verify_table(checksum, mysql_host, replica_hosts, table_name, recheck_differences, recheck_delay_seconds,
+                 fail_on_clamped=False):
     """Return the table's verdict, checksumming it again when it differs.
 
     ``checksum`` is a callable without arguments that runs every side once and
@@ -868,13 +905,16 @@ def verify_table(checksum, mysql_host, replica_hosts, table_name, recheck_differ
     DIFFERENT verdict is therefore checksummed again, up to
     ``recheck_differences`` more times, ``recheck_delay_seconds`` apart; only
     the last pass may log the WARNING. A pass that is not DIFFERENT ends the
-    table with that verdict, so a recheck that errors is still an ERROR."""
+    table with that verdict, so a recheck that errors is still an ERROR.
+    ``fail_on_clamped`` makes a clamped value a DIFFERENT (spec 11.02 section
+    3.4); without it a clamp on a matching table is an INFO note."""
     passes = 1 + recheck_differences
     for pass_number in range(1, passes + 1):
         last = pass_number == passes
         note = None if last else (f"on pass {pass_number} of {passes}, checksumming again "
                                   f"in {recheck_delay_seconds} s")
-        verdict = analyze_differences(checksum(), mysql_host, replica_hosts, table_name, recheck_note=note)
+        verdict = analyze_differences(checksum(), mysql_host, replica_hosts, table_name, recheck_note=note,
+                                      fail_on_clamped=fail_on_clamped)
         if verdict != VERDICT_DIFFERENT or last:
             if pass_number > 1 and verdict != VERDICT_DIFFERENT:
                 logging.info(f"Re-check of {table_name}: the mismatch of the earlier pass(es) is gone on pass "
@@ -1223,10 +1263,16 @@ def snapshot_slices(conn, table, pk, mysql_where, slice_rows, min_slices=1):
             for (low, high) in zip(edges, edges[1:])]
 
 
-def compare_slice(results, mysql_host, replica_hosts, table_name, condition, recheck_note=None, fence_notes=()):
-    """MATCH, DIFFERENT, EMPTY or ERROR for one slice. A clamp on any side is DIFFERENT too. Only a difference on
-    the last pass logs the WARNING ``Checksum difference``; the table's own
-    verdict line is logged by verify_table_in_slices."""
+def compare_slice(results, mysql_host, replica_hosts, table_name, condition, recheck_note=None, fence_notes=(),
+                  fail_on_clamped=False):
+    """MATCH, DIFFERENT, EMPTY or ERROR for one slice.
+
+    Unequal checksums or row counts are DIFFERENT. A clamp on any side is
+    DIFFERENT only with ``fail_on_clamped``; without it a clamped value is an
+    INFO note and a matching slice keeps its MATCH (spec 11.02 section 3.4).
+    Only a difference on the last pass logs the WARNING ``Checksum
+    difference``; the table's own verdict line is logged by
+    verify_table_in_slices."""
     label = f"{table_name} slice [{condition or 'all rows'}]"
     expected = 1 + len(replica_hosts)
     failed = [i for i, r in enumerate(results) if r is None or r[2] is None or r[3] is None]
@@ -1236,7 +1282,8 @@ def compare_slice(results, mysql_host, replica_hosts, table_name, condition, rec
         return VERDICT_ERROR
     source_result = results[0]
     differences = [r for r in results[1:] if (r[2], r[3]) != (source_result[2], source_result[3])]
-    is_clamped = report_clamped(results, mysql_host, replica_hosts, label, recheck_note)
+    is_clamped = report_clamped(results, mysql_host, replica_hosts, label, recheck_note,
+                                fail_on_clamped=fail_on_clamped)
     if not differences and not is_clamped:
         logging.info(f"Slice match in {label}: {source_result[3]} rows")
         return VERDICT_EMPTY if source_result[3] == 0 else VERDICT_MATCH
@@ -1251,7 +1298,7 @@ def compare_slice(results, mysql_host, replica_hosts, table_name, condition, rec
 
 
 def checksum_one_slice(table_name, table, condition, commands_for, mysql_host, replica_hosts, fences, source_head,
-                       recheck_differences, exclusion=None):
+                       recheck_differences, exclusion=None, fail_on_clamped=False):
     """(verdict, rows compared, keys left out) of one slice.
 
     The MySQL side opens one consistent snapshot of the slice, prints its
@@ -1335,7 +1382,7 @@ def checksum_one_slice(table_name, table, condition, commands_for, mysql_host, r
         ch_results = state["replicas"] if state["replicas"] is not None else read_replicas(None)
         note = None if last else f"on pass {pass_number} of {passes}, reading the slice again"
         verdict = compare_slice([mysql_result] + ch_results, mysql_host, replica_hosts, table_name, condition,
-                                recheck_note=note, fence_notes=state["notes"])
+                                recheck_note=note, fence_notes=state["notes"], fail_on_clamped=fail_on_clamped)
         if verdict != VERDICT_DIFFERENT or last:
             rows = mysql_result[3] if verdict in (VERDICT_MATCH, VERDICT_EMPTY) else 0
             return (verdict, rows, len(state["keys"]))
@@ -1391,7 +1438,8 @@ def verify_table_in_slices(mysql_database, database_override_map, table_override
     table_name = f"{mysql_database}.{table}"
     logging.info(f"Checksumming {table_name}")
     where = table_where(table_name, where, table_overrides_map)
-    conn = get_mysql_connection(mysql_host, mysql_user, mysql_password, mysql_port, mysql_database)
+    conn = get_mysql_connection(mysql_host, mysql_user, mysql_password, mysql_port, mysql_database,
+                                max_execution_time=mysql_statement_timeout())
     try:
         integer_pk = mysql_pk_columns(conn, mysql_database, table, is_integer=True)
         slice_pk = integer_pk[0] if integer_pk else None
@@ -1427,17 +1475,20 @@ def verify_table_in_slices(mysql_database, database_override_map, table_override
             logging.info(f"{table_name}: a replica table has no _version column; keys written while a slice is read "
                          "are not left out, so such a slice can differ")
     (recheck_differences, _) = recheck_settings(args)
-    head_conn = get_mysql_connection(mysql_host, mysql_user, mysql_password, mysql_port, mysql_database)
+    head_conn = get_mysql_connection(mysql_host, mysql_user, mysql_password, mysql_port, mysql_database,
+                                     max_execution_time=mysql_statement_timeout())
     head_lock = threading.Lock()
 
     def source_head():
         with head_lock:
             return source_binary_log_head(head_conn)
 
+    fail_on_clamped = getattr(args, "fail_on_clamped", False)
     try:
         with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, args.threads_per_table)) as executor:
             futures = [executor.submit(checksum_one_slice, table_name, table, condition, commands_for, mysql_host,
-                                       replica_hosts, fences, source_head, recheck_differences, exclusion)
+                                       replica_hosts, fences, source_head, recheck_differences, exclusion,
+                                       fail_on_clamped)
                        for condition in conditions]
             outcomes = [future.result() for future in futures]
     finally:
@@ -1745,7 +1796,8 @@ def run_config(config):
         logging.info(f"Using MySQL database: {database}")
         try:
             conn = get_mysql_connection(mysql_host, mysql_user,
-                                    mysql_password, args.mysql_port, database)
+                                    mysql_password, args.mysql_port, database,
+                                    max_execution_time=mysql_statement_timeout())
             args.source_timezone = resolve_source_timezone(conn, getattr(args, "source_timezone", None))
             tables = get_tables_from_regexp(conn, database, args.tables_regex)
             with concurrent.futures.ThreadPoolExecutor(max_workers=args.threads) as executor:
@@ -1797,7 +1849,7 @@ def run_config(config):
                             compute_checksum, database, database_override_map, table_overrides_map, table, mysql_user, mysql_password, mysql_host, replica_hosts, pk_column, max_pk, args.where, ignored_columns = ignored_columns, debug_output = args.debug_output, defaults_file=args.defaults_file, partition_key = partition_key, lock_enabled=args.lock_tables_on_source, sleep_after_lock=args.sleep_after_lock, mysql_port=args.mysql_port, timestamp_columns=timestamp_columns, binary_columns=binary_columns, json_columns=json_columns, char_columns=char_columns, lock_wait_timeout=getattr(args, "lock_wait_timeout", 30), fences=fences, source_columns=source_columns)
                         future = executor.submit(
                             verify_table, checksum, mysql_host, replica_hosts, table_name,
-                            *recheck_settings(args))
+                            *recheck_settings(args), fail_on_clamped=getattr(args, "fail_on_clamped", False))
                     futures.append(future)
                     future_to_table[future] = table_name
                 for future in concurrent.futures.as_completed(futures):
@@ -1955,9 +2007,9 @@ def main():
     parser.add_argument('--binary_encoding', choices=['hex', 'base64', 'raw'], default='base64', required=False,
                         help='how the connector wrote binary values: base64 text (the connector default), hex text (binary.handling.mode=bytes or hex) or raw bytes (persist.raw.bytes=true); passed to both sides')
     parser.add_argument('--min_datetime_value', required=False, default=None,
-                        help='Lower clamp bound for DATETIME/TIMESTAMP values, a UTC instant YYYY-MM-DD[ HH:MM:SS[.ffffff]]; passed to both sides only when given. Every value earlier than it is clamped to it on the side that holds it, and a table with any clamped value is DIFFERENT (a clamped value cannot be compared exactly). Default: not passed, each side uses the ClickHouse DateTime64 minimum (1900-01-01 00:00:00)')
+                        help='Lower clamp bound for DATETIME/TIMESTAMP values, a UTC instant YYYY-MM-DD[ HH:MM:SS[.ffffff]]; passed to both sides only when given. Every value earlier than it is clamped to it on the side that holds it, and the clamp is logged at INFO without changing the verdict; only --fail_on_clamped makes such a table DIFFERENT (a clamped value cannot be compared exactly). Default: not passed, each side uses the ClickHouse DateTime64 minimum (1900-01-01 00:00:00)')
     parser.add_argument('--max_datetime_value', required=False, default=None,
-                        help='Upper clamp bound for DATETIME/TIMESTAMP values, a UTC instant YYYY-MM-DD[ HH:MM:SS[.ffffff]]; passed to both sides only when given. Every value at or after it is clamped to it on the side that holds it, and a table with any clamped value is DIFFERENT. Default: not passed, each side uses the ClickHouse DateTime64 maximum (2299-12-31 23:59:59)')
+                        help='Upper clamp bound for DATETIME/TIMESTAMP values, a UTC instant YYYY-MM-DD[ HH:MM:SS[.ffffff]]; passed to both sides only when given. Every value at or after it is clamped to it on the side that holds it, and the clamp is logged at INFO without changing the verdict; only --fail_on_clamped makes such a table DIFFERENT. Default: not passed, each side uses the ClickHouse DateTime64 maximum (2299-12-31 23:59:59)')
     parser.add_argument('--include_floating_point_columns', action='store_true', default=False,
                         help='compare floating point columns (text renderings, not guaranteed identical in exponent notation); passed to both sides')
     parser.add_argument('--include_json_columns', action='store_true', default=False,
@@ -1968,6 +2020,13 @@ def main():
                         help='Abort the whole run if any table cannot be locked within --lock_wait_timeout (that table gets no verdict and the run exits 1). Default: skip that one table, keep checksumming the rest, and exit 1 after the summary names the uncompared tables (a COVERAGE GAP).')
     parser.add_argument('--allow_coverage_gap', action='store_true', default=False,
                         help='Accept a COVERAGE GAP: a table skipped for a source lock timeout is still named in an INFO line, and the run exits 0 when nothing else fails it. Without this flag a skipped table fails the run (exit 1).')
+    parser.add_argument('--fail_on_clamped', action='store_true', default=False,
+                        help='Treat tables with clamped out-of-range date/datetime values as DIFFERENT (and log WARNING) even when checksums and row counts match')
+    parser.add_argument('--mysql_max_execution_time', type=non_negative_int, default=0,
+                        help='Session statement timeout in milliseconds forwarded to the MySQL side as '
+                             '--max_execution_time (default 0 = unlimited, which clears a server-wide statement '
+                             'timeout that would otherwise interrupt a checksum query with error 3024). Not '
+                             'forwarded at all when 0, since that is the side script\'s own default.')
     parser.add_argument('--fail_on_different', action='store_true', default=False,
                         help='Exit 1 when any table has a checksum difference (verdict DIFFERENT). Default: a difference is logged and the run exits 0 (spec 11.02 FM-11.02-1), so existing schedulers see no change.')
     parser.add_argument('--allow_replica_only_columns', action='store_true', default=False,

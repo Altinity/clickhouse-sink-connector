@@ -517,10 +517,25 @@ precision, never trimmed:
   logs `WARNING <n> out-of-range datetime values clamped to [min, max] in
   table <db>.<table>` (a line that does not contain the word "checksum",
   see §3.2 step 4). The driver reads the count back from that line
-  (`CLAMP_NOTICE`), and any clamp on either side makes the table **DIFFERENT**,
-  never MATCH, even when the checksums are equal: a clamped value compares as
-  the bound, so equal checksums say nothing about its real value
-  (`db_compare/tests/test_checksum_verdicts.py::TestClampedValuesMakeTheVerdictDifferent`;
+  (`CLAMP_NOTICE`).
+- **The clamp verdict is opt-in (`--fail_on_clamped`, default off).** Many
+  source tables hold open-ended sentinel timestamps (`9999-12-31 23:59:59`)
+  that no `DateTime64` can store; the connector clamps them on write by
+  design, so the clamp is expected, not a divergence. By default a clamp is
+  therefore **not** a verdict: the driver logs one line per clamping side at
+  INFO (`Clamped values on <host> for <db>.<table>: <n> out-of-range
+  value(s) were clamped to the datetime bounds; hashes compared on clamped
+  values`, with the re-check note appended on an intermediate pass), logs no
+  WARNING for it, and the table can be **MATCH**. `--fail_on_clamped` restores
+  the strict rule: the same line is a WARNING on the last pass / an INFO line
+  with the re-check note on an earlier pass, it ends with `; verdict
+  DIFFERENT`, and any clamp on either side makes the table DIFFERENT, never
+  MATCH, even when the checksums are equal — a clamped value compares as the
+  bound, so equal checksums say nothing about its real value.
+  `--fail_on_clamped` is a verdict rule only: unequal checksums or row counts
+  are DIFFERENT with or without it, with the `WARNING Checksum difference`
+  line (`db_compare/tests/test_checksum_verdicts.py::TestClampedValuesMakeTheVerdictDifferent`,
+  and the default-mode class beside it;
   the side's count is `test_checksum_fidelity.py::TestClampedRowCounts`).
   The MySQL side also clamps `date` values to `[--min_date_value,
   --max_date_value]` (default `1900-01-01` .. `2299-12-31`, the Date32 range
@@ -528,9 +543,8 @@ precision, never trimmed:
   (`clamped_date_flag`, unit D). Its WARNING therefore reads
   `<n> out-of-range date/datetime values clamped (datetime to [...], date to
   [...]) in table <db>.<table>`. The ClickHouse side has no DATE clamp to count,
-  so its WARNING keeps the datetime-only wording. A clamp on either side makes
-  the verdict DIFFERENT, as above (`TestClampedValuesMakeTheVerdictDifferent`);
-  the normalisation of the counted values is `test_checksum_fidelity.py::TestUnitDNormalisation`.
+  so its WARNING keeps the datetime-only wording. The normalisation of the
+  counted values is `test_checksum_fidelity.py::TestUnitDNormalisation`.
 
 ### 3.5 Aggregate (the actual algorithm)
 The checksum is **not** `MD5(groupArray(cityHash64(*)))` and there is no
@@ -904,11 +918,12 @@ the operator cannot read. Each is checked by
     and `timetz` types are rendered by explicit branches, and a
     `timestamp without time zone` is no longer shifted as if it were UTC.
 
-Not changed, on purpose: the clamp notice still makes the verdict `DIFFERENT`
-(§3.4), the `--fail_on_different` exit code is unchanged (FM-11.02-1), and a
-WARNING a side script prints is still relayed at INFO by the driver, as §3.9
-requires. A `hex`-mode binary column already renders as `lower(hex(...))` on
-both sides.
+Not changed, on purpose: the `--fail_on_different` exit code is unchanged
+(FM-11.02-1), and a WARNING a side script prints is still relayed at INFO by
+the driver, as §3.9 requires. The clamp no longer changes the verdict by
+itself: it is an INFO line unless `--fail_on_clamped` is given, which restores
+the strict rule (§3.4). A `hex`-mode binary column already renders as
+`lower(hex(...))` on both sides.
 
 ---
 
@@ -1157,7 +1172,7 @@ connect to a database.
 
 - **FM-11.02-4 A huge table: no time bound, and the source lock is held throughout**
   - **Trigger**: a multi-hundred-GB table, or a slow replica under `FINAL` over a whole table.
-  - **Behaviour**: `run_quick_safe_command()` calls `Popen.communicate()` with no timeout. The replica query carries only `max_memory_usage` (the driver passes 80 GB), with no `max_execution_time`. The MySQL session sets `wait_timeout=28000` and nothing else. With `--lock_tables_on_source` the `READ` lock is held from `LOCK TABLES` until the slowest side returns (`compute_checksum()`), so every writer of that table on that MySQL server waits for the whole duration.
+  - **Behaviour**: `run_quick_safe_command()` calls `Popen.communicate()` with no timeout. The replica query carries only `max_memory_usage` (the driver passes 80 GB), with no `max_execution_time`. The MySQL session sets `wait_timeout=28000` and a session `max_execution_time` of `0` (unlimited), so a server-wide statement timeout cannot cut the query short; nothing bounds the run in wall-clock time either (`--mysql_max_execution_time N` sets a finite session bound, but the driver still waits for the side to return). With `--lock_tables_on_source` the `READ` lock is held from `LOCK TABLES` until the slowest side returns (`compute_checksum()`), so every writer of that table on that MySQL server waits for the whole duration.
   - **Detection**: none from the tool. The source shows sessions waiting on the table lock (`SHOW PROCESSLIST`).
   - **Blast radius**: if run against a primary, application writes to that table stall for hours. If run against a replica, its applier stalls and it lags. The connector itself is not affected.
   - **Recovery**: kill the driver. MySQL releases table locks when the session ends (MySQL server behaviour, not verified here). Then checksum the table in bounded slices: `--partition_date YYYY-MM-DD` (§6 item 5 limits), or a per-table `where` override in the YAML (`tables: - db.t: where: "id between A and B"`) repeated per range. `--threads_per_table N` parallelises only the MySQL side (by integer primary key).

@@ -203,12 +203,14 @@ from `sink-connector/python` with that directory on `PYTHONPATH` (§3.1). A miss
 | `--sleep_after_lock` | int, 3 | Seconds slept after the lock, before the sides start | yes |
 | `--source_timezone` | str, required (no default, no server query) | 11.02 §3.2 step 1. Forwarded to both sides | yes |
 | `--binary_encoding` | `hex`/`base64`/`raw`, `base64` | Forwarded to both sides. The default is the connector's own default (`binary.handling.mode=base64`, 07.05 §3.2) and the loader's default (`--binary_handling_mode base64`, 13.04 §3.2), so a default connector, a default load and a default compare agree with no flags; a connector on `binary.handling.mode=bytes` needs `--binary_encoding hex` (11.02 §3.6). With `raw`, `--hex_columns` is derived per table | yes |
-| `--min_datetime_value`, `--max_datetime_value` | str (UTC instant `YYYY-MM-DD[ HH:MM:SS[.ffffff]]`), none | Not passed by default, so each side clamps to the full DateTime64 range. When given: canonicalised and confined by `canonical_datetime_bound` in `main` (`resolve_datetime_bounds`; a non-datetime value or min >= max is a `parser.error`, exit 2) and forwarded as identical text to both sides (11.02 §3.4). `--max_datetime_value 2299-12-31` clamps every value on 2299-12-31 and so makes its table DIFFERENT, as any clamped value does (11.02 §3.4); the saturated last day (11.02 §3.4) does the same with the default range | yes |
+| `--min_datetime_value`, `--max_datetime_value` | str (UTC instant `YYYY-MM-DD[ HH:MM:SS[.ffffff]]`), none | Not passed by default, so each side clamps to the full DateTime64 range. When given: canonicalised and confined by `canonical_datetime_bound` in `main` (`resolve_datetime_bounds`; a non-datetime value or min >= max is a `parser.error`, exit 2) and forwarded as identical text to both sides (11.02 §3.4). `--max_datetime_value 2299-12-31` clamps every value on 2299-12-31, which is an INFO line and leaves the verdict unchanged unless `--fail_on_clamped` is given, as for any clamped value (11.02 §3.4); the saturated last day (11.02 §3.4) does the same with the default range | yes |
 | `--include_floating_point_columns`, `--include_json_columns` | flag | Forwarded to both sides | yes |
 | `--lock_wait_timeout` | int, 30 | `SET SESSION lock_wait_timeout` before `LOCK TABLES` | yes |
 | `--fail_on_lock_timeout` | flag | A lock timeout aborts the run (that table gets no verdict, exit 1) instead of skip-and-warn | yes |
 | `--allow_coverage_gap` | flag | Accepts a COVERAGE GAP (a table skipped for a lock timeout): still named, at INFO (the driver log keeps WARNING for differences only), exit 0. Default: the skipped table makes the run exit 1 (11.02 §3.2) | yes |
 | `--fail_on_different` | flag | A table with verdict `DIFFERENT` makes the run exit 1. Default: logged, exit 0 (FM-11.02-1;) | yes |
+| `--fail_on_clamped` | flag, off | Treats a clamped out-of-range date/datetime value as `DIFFERENT` (and logs the clamp at WARNING) even when checksums and row counts match (11.02 §3.4). Default: an INFO line per clamping side, verdict unchanged, so a table whose only defect is a `9999-12-31 23:59:59` sentinel clamped by design still passes | n/a (driver verdict only) |
+| `--mysql_max_execution_time` | int ≥ 0, 0 | Session statement timeout in milliseconds for the MySQL side; `0` (default) is unlimited and clears a server-wide statement timeout that would otherwise fail a checksum query with errno 3024 (§3.6.1). Forwarded as `--max_execution_time <N>` only when non-zero, so a default run's argv is unchanged | yes, only when non-zero |
 | `--fail_on_empty` | flag | A table with verdict `EMPTY` (zero rows on both sides) makes the run exit 1. Default: INFO only, exit 0 (§3.8) | yes |
 | `--recheck_differences` | int ≥ 0, 1 | How many more times a `DIFFERENT` table is checksummed before its difference is reported; 0 restores the single pass (§3.7.3) | yes |
 | `--recheck_delay_seconds` | int ≥ 0, 60 | Seconds slept before each re-check (§3.7.3) | yes |
@@ -337,6 +339,7 @@ python db_compare/mysql_table_checksum.py --threads_per_table <N> --threads=<T>
   --where " 1=1 [ and (<where>) ][ and {partition_expression}=YYYYMMDD]" --source_timezone <tz>
   --binary_encoding <enc> [--include_floating_point_columns] [--include_json_columns]
   [--min_datetime_value <min>] [--max_datetime_value <max>]
+  [--max_execution_time <ms>]  # only when --mysql_max_execution_time is non-zero
   [--exclude_columns a,b] [--debug_output] [--defaults_file=<file>]
 
 python db_compare/clickhouse_table_checksum.py --max_memory_usage 80000000000 --threads=<T>
@@ -689,8 +692,9 @@ Outcome table (`exit` is the process exit code of the driver):
 | Side exits 0 but prints no checksum line (table missing on the replica) | `ERROR`, exit 1 (before the fix the legacy driver reported `Checksum difference`, exit 0, for a missing replica table) | same |
 | Side logs an ERROR or CRITICAL line but exits 0 | `ERROR`, exit 1 | same |
 | Side logs a WARNING (columns not compared, SQL or client-library warnings) | INFO side note, verdict unchanged; a floating point `Not compared` line is an INFO side note too (11.02 §3.9) | same |
-| Side logs a clamp WARNING (`<n> out-of-range ... values clamped ...`) | WARNING `Clamped values on <host> for <table>` in the driver log, and the verdict is DIFFERENT (11.02 §3.4); on a re-check pass it is INFO | same |
-| A table is DIFFERENT, for any cause (drift, a clamp, or a table written in another zone) | one run-summary INFO line `Mixed-zone limit for <table>: DIFFERENT, ... in <zone> (--source_timezone)` (11.02 §3.2 step 1); the exit code is unchanged | same |
+| Side logs a clamp WARNING (`<n> out-of-range ... values clamped ...`) | default: one INFO line `Clamped values on <host> for <table>: <n> out-of-range value(s) were clamped to the datetime bounds; hashes compared on clamped values`, no WARNING, verdict unchanged (a matching table is MATCH, exit 0). With `--fail_on_clamped`: WARNING and DIFFERENT (11.02 §3.4); on a re-check pass it is INFO | same |
+| A table is DIFFERENT, for any cause (drift, a `--fail_on_clamped` clamp, or a table written in another zone) | one run-summary INFO line `Mixed-zone limit for <table>: DIFFERENT, ... in <zone> (--source_timezone)` (11.02 §3.2 step 1); the exit code is unchanged | same |
+| The server has a global statement timeout (MySQL `max_execution_time`, MariaDB `max_statement_time`) | none: the MySQL side sets its own session `max_execution_time` (default `0`, unlimited; `--mysql_max_execution_time` on the driver, `--max_execution_time` on the side), so a long checksum query is never interrupted with errno 3024. A server that does not know the variable (errno 1193: MariaDB, MySQL before 5.7.8) keeps its own timeout and the run continues (§3.6.1) | same |
 
 Unit D adds one run-level INFO line after the per-table lines, `NOT COMPARED (named, left out of the verdicts by default): N column(s) in T table(s): ...`, which names every float or JSON hole the run found and the flag that compares it (11.02 §3.9). Each side WARNING gives the count and the names (`N floating point column(s) [...]`), and the driver relays every such line at INFO as a side note (11.02 §3.9); the default skip is unchanged. A table whose only difference lies in a named hole reports MATCH by design, and the INFO line is the record of it.
 | `--debug_output` | normal verdict, per-row files written by both sides (before the fix: `ERROR` for every table, D-13.06-27) | same |
@@ -729,7 +733,7 @@ Unit D adds one run-level INFO line after the per-table lines, `NOT COMPARED (na
 | `--debug_output` | flag | Also writes the per-row strings to `out.<table>.mysql.txt` (truncated per run, appended per chunk; `--debug_limit` applies to this query only). The checksum line is still printed. Before the fix it printed **no** checksum (D-13.06-27, fixed) | yes |
 | `--debug_limit` | none | `limit N` on the debug query only | yes |
 | `--binary_encoding` | `base64` (choices `hex`/`base64`/`raw`) | §3.11. The default is the connector's own (`binary.handling.mode=base64`, 07.05 §3.2) and the loader's (`--binary_handling_mode base64`, 13.04 §3.2) | yes |
-| `--min_date_value` / `--max_date_value` | `1900-01-01` / `2299-12-31` | DATE clamp: counted and warned like the DATETIME clamp, so a clamped DATE makes its table DIFFERENT (11.02 §3.4; supersedes D-13.06-34's "not counted") | yes |
+| `--min_date_value` / `--max_date_value` | `1900-01-01` / `2299-12-31` | DATE clamp: counted and warned like the DATETIME clamp, so a clamped DATE follows the same rule — INFO and verdict unchanged by default, DIFFERENT only with `--fail_on_clamped` (11.02 §3.4; supersedes D-13.06-34's "not counted") | yes |
 | `--source_timezone` | none: required, refused without it | DATETIME clamp bounds shifted into the zone. The zone is trusted, not validated, for checksum runs (11.02 §3.4); each DIFFERENT table's run-summary WARNING names it | yes |
 | `--min_datetime_value` / `--max_datetime_value` | `DATETIME_MIN` / `DATETIME_MAX` | canonicalised and confined (11.02 §3.4) | yes |
 | `--debug` | flag | DEBUG logging | yes |
@@ -770,7 +774,8 @@ from ( select @md5sum := md5(convert(concat_ws('#', <pieces>) using utf8mb4)) as
 
 5. The chunk tuples are summed in Python (arbitrary precision). `checksum_from_aggregate(cnt, a, b, c, d)` is
    computed, and `INFO Checksum for table <db>.<table> = <md5> count <cnt>` is printed. A `WARNING <n>
-   out-of-range datetime values clamped ...` is printed when `clamped > 0`, and the driver makes that side's table DIFFERENT (11.02 §3.4). The MySQL side prints `out-of-range date/datetime values clamped (datetime to [...], date to [...])` (unit D: its `clamped` also counts DATE values, 11.02 §3.4).
+   out-of-range datetime values clamped ...` is printed when `clamped > 0`; by default the driver relays it at INFO and
+   the verdict is unchanged, and only `--fail_on_clamped` makes that side's table DIFFERENT (11.02 §3.4). The MySQL side prints `out-of-range date/datetime values clamped (datetime to [...], date to [...])` (unit D: its `clamped` also counts DATE values, 11.02 §3.4).
 
 `<db>.<table>` in the aggregate is **not quoted**. Only the unused `query` string (LM184) is backticked. A table
 named with `-`, or a reserved word, fails here even though the lock path quotes it (D-13.06-28). Column names

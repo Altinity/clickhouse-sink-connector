@@ -20,7 +20,8 @@ from ch_sink_tools.db.mysql import (
     execute_mysql, is_binary_datatype, get_tables_from_regex,
     get_mysql_connection, mysql_pk_columns, get_table_partition_key,
     divide_table_into_even_chunks, resolve_credentials_from_config,
-    quote_identifier, sql_literal,
+    quote_identifier, sql_literal, ER_UNKNOWN_SYSTEM_VARIABLE, mysql_error_code,
+    validated_max_execution_time,
 )
 from ch_sink_tools.db_compare._sql_text import substitute_partition_expression
 from ch_sink_tools.db.checksum_common import (checksum_from_aggregate, DATETIME_MIN, DATETIME_MAX, datetime_bounds,
@@ -28,6 +29,36 @@ from ch_sink_tools.db.checksum_common import (checksum_from_aggregate, DATETIME_
                                 validate_timezone, resolve_source_zone, check_source_timezone_flag, shift_datetime_bounds, saturation_floor,
                                 warn_not_compared, parse_exclude_columns, mysql_escape_piece_sql, mysql_decimal_text)
 runTime = datetime.datetime.now().strftime("%Y.%m.%d-%H.%M.%S")
+
+
+# The session statement that clears (or sets) the server-side statement
+# timeout; it is the one statement a server may not know at all (spec 13.02
+# section 3.2).
+MAX_EXECUTION_TIME_STATEMENT = "set session max_execution_time="
+
+
+def is_max_execution_time_statement(statement):
+    """True for the session statement select_table_statements() adds for the
+    statement timeout."""
+    return str(statement).strip().lower().startswith(MAX_EXECUTION_TIME_STATEMENT)
+
+
+def run_checksum_statement(conn, statement):
+    """Execute one statement of select_table_statements(); (rows, rowcount).
+
+    A server that does not know the max_execution_time variable (errno 1193,
+    ER_UNKNOWN_SYSTEM_VARIABLE: MariaDB, MySQL before 5.7.8) keeps its own
+    statement timeout: that one case is logged at DEBUG and the statement is
+    skipped. Every other error -- a real query error, or the timeout this
+    setting exists to prevent (3024) -- propagates."""
+    try:
+        return execute_mysql(conn, statement)
+    except Exception as e:
+        if not is_max_execution_time_statement(statement) or mysql_error_code(e) != ER_UNKNOWN_SYSTEM_VARIABLE:
+            raise
+        logging.debug(f"MySQL server does not support max_execution_time (errno "
+                      f"{ER_UNKNOWN_SYSTEM_VARIABLE}); the checksum runs with the server's statement timeout")
+        return (None, -1)
 
 
 def compute_checksum(table, statements, conn):
@@ -39,7 +70,7 @@ def compute_checksum(table, statements, conn):
     returned, so the checksum line is printed as well (spec 13.06 D-13.06-27)."""
     result = None
     for statement in statements:
-        (rows, rowcount) = execute_mysql(conn, statement)
+        (rows, rowcount) = run_checksum_statement(conn, statement)
         if rowcount != -1:
             logging.debug("Rows affected "+str(rowcount))
         if rows is None or rows.returns_rows != True:
@@ -238,10 +269,23 @@ def fstr(template, partition_expression):
         return template
 
 
-def select_table_statements(table, query, select_query, order_by, external_column_types, _where, clamped_expression="0"):
+def select_table_statements(table, query, select_query, order_by, external_column_types, _where, clamped_expression="0",
+                            max_execution_time=None):
     # time_zone = '+00:00': TIMESTAMP columns are printed as UTC instants
     # (spec 11.02 section 3.4); DATETIME is unaffected by the session zone.
     statements = ['set names utf8mb4', 'set session wait_timeout=28000', "set time_zone = '+00:00'"]
+    # A server-wide statement timeout (max_statement_time on MariaDB,
+    # max_execution_time on MySQL) would interrupt a long checksum query with
+    # error 3024, so the session sets its own value: 0 (the default) is
+    # unlimited. ``max_execution_time`` is None when the caller passes none,
+    # which reads --max_execution_time from the options (a direct unit call
+    # keeps working); an option of None leaves the server's value alone
+    # (spec 13.02 section 3.2).
+    if max_execution_time is None:
+        max_execution_time = getattr(args, "max_execution_time", 0)
+    statement_timeout = validated_max_execution_time(max_execution_time)
+    if statement_timeout is not None:
+        statements.append(f"set session max_execution_time={statement_timeout}")
     # todo make sure the fifo is there
     limit = ""
     if args.debug_limit:
@@ -399,7 +443,8 @@ def calculate_sql_checksum(conn, table, where, excluded_columns,  include_floati
 
 
 def calculate_checksum_single_thread(mysql_table, mysql_user, mysql_password, chunk, pk, where, excluded_columns,  include_floating_point_columns, include_json_columns):
-    conn = get_mysql_connection(args.mysql_host, mysql_user, mysql_password, args.mysql_port, args.mysql_database)
+    conn = get_mysql_connection(args.mysql_host, mysql_user, mysql_password, args.mysql_port, args.mysql_database,
+                                max_execution_time=getattr(args, "max_execution_time", 0))
     _where = "1=1"
     if where:
         _where += f" and ({where})"
@@ -469,7 +514,8 @@ def calculate_checksum(mysql_table, mysql_user, mysql_password, excluded_columns
 
     # This connection only serves the metadata queries and the chunk boundaries;
     # every chunk opens its own. It is closed on every path, including an error.
-    conn = get_mysql_connection(args.mysql_host, mysql_user, mysql_password, args.mysql_port, args.mysql_database)
+    conn = get_mysql_connection(args.mysql_host, mysql_user, mysql_password, args.mysql_port, args.mysql_database,
+                                max_execution_time=getattr(args, "max_execution_time", 0))
     try:
         result = collect_chunk_results(conn, mysql_table, mysql_user, mysql_password, excluded_columns,
                                        include_floating_point_columns, include_json_columns)
@@ -556,6 +602,12 @@ def build_argument_parser():
                         help='With --consistent_snapshot: after logging the snapshot position, hold the snapshot and read one JSON line {"column": ..., "keys": [...]} from stdin; those keys are left out of the checksum (the driver\'s version fence).')
     parser.add_argument('--threads', type=int,
                         help='number of tables in parallel to compute', default=1)
+    parser.add_argument('--max_execution_time', type=int, default=0,
+                        help='Session statement timeout in milliseconds for this checksum (SET SESSION '
+                             'max_execution_time); 0 (the default) is unlimited, which clears a server-wide '
+                             'statement timeout that would otherwise interrupt the query with error 3024. '
+                             'A server that does not know the variable (MariaDB, MySQL before 5.7.8) keeps its '
+                             'own value and the run continues.')
     parser.add_argument('--include_floating_point_columns', action='store_true', default=False,
                         help='Floating point data types like float or double can not be compared, we do not include them by default', required=False)
     parser.add_argument('--include_json_columns', action='store_true', default=False,
@@ -589,6 +641,10 @@ def main():
     (args.min_datetime_value, args.max_datetime_value) = datetime_bounds(args)
     (args.source_timezone, zone_source) = resolve_source_zone(args.source_timezone)
     logging.info(f"source time zone: {args.source_timezone} (source={zone_source})")
+    if args.max_execution_time < 0:
+        # 0 is the unlimited value; a negative one is meaningless, and is
+        # refused before any connection is opened.
+        parser.error("--max_execution_time must be 0 (unlimited) or more milliseconds")
     if args.consistent_snapshot and args.threads_per_table > 1:
         # PK chunks run on separate connections, each with its own read view.
         parser.error("--consistent_snapshot reads through one connection: use --threads_per_table 1")
@@ -608,7 +664,8 @@ def main():
 
     try:
         conn = get_mysql_connection(args.mysql_host, mysql_user,
-                                mysql_password, args.mysql_port, args.mysql_database)
+                                mysql_password, args.mysql_port, args.mysql_database,
+                                max_execution_time=getattr(args, "max_execution_time", 0))
         tables = get_tables_from_regexp(conn, args.tables_regex)
         with concurrent.futures.ThreadPoolExecutor(max_workers=args.threads) as executor:
             futures = []

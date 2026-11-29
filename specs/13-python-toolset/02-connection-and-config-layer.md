@@ -155,8 +155,23 @@ legacy `db/` and `db_compare/` trees.
 
 ### 3.2 MySQL connection factory `get_mysql_connection`
 
-Signature (both copies): `get_mysql_connection(mysql_host, mysql_user, mysql_passwd, mysql_port, mysql_database)`.
+Signature (both copies): `get_mysql_connection(mysql_host, mysql_user, mysql_passwd, mysql_port, mysql_database, max_execution_time=0)`.
 It returns a `sqlalchemy.engine.Connection` that is already connected.
+
+`max_execution_time` is the session statement timeout in milliseconds: `0`
+(the default) is unlimited, `None` leaves the server's own setting in place,
+and a negative value raises `ValueError` before an engine is built. The value
+is applied with `SET SESSION max_execution_time = <N>` from a SQLAlchemy
+`connect` event listener (`apply_max_execution_time`), never from
+`init_command`: pymysql connects with `MULTI_STATEMENTS` off, so a second
+statement there would not run at all. The listener catches **only** MySQL
+error 1193 (`ER_UNKNOWN_SYSTEM_VARIABLE`, a server that does not know the
+variable: MariaDB, MySQL before 5.7.8) and logs it at `logging.debug`; every
+other database error propagates, so a real failure such as 3024
+(`ER_QUERY_TIMEOUT`), 1045 (`ER_ACCESS_DENIED_ERROR`) or 2006
+(`CR_SERVER_GONE_ERROR`) is never hidden. The point of the default is a
+server carrying a global statement timeout: without the session override a
+checksum query over a large table is interrupted with errno 3024.
 
 | Aspect | Legacy `db/mysql.py:28-34` | Packaged `ch_sink_tools/db/mysql.py:20-26` |
 |---|---|---|
@@ -518,7 +533,7 @@ in 13.07, and it is not a defect claim here.
 | Time zone | not set (server default) | legacy checksum: `set time_zone = '+00:00'` (`db_compare/mysql_table_checksum.py:210`); packaged checksum: none (`ch_sink_tools/db_compare/mysql_table_checksum.py:174`); legacy orchestrator reads `@@session.time_zone`/`@@system_time_zone` to resolve `--source_timezone` (`db_compare/top_level_table_checksum.py:333`) | not set; the driver converts returned DateTime values with the server zone (`use_client_time_zone` off) | not set (server `TimeZone`); the checksum uses explicit `AT TIME ZONE 'UTC'` for timestamptz (13.07) |
 | Charset/collation | `charset=utf8mb4`, `SET NAMES utf8mb4` | both checksums: `set names utf8mb4` | n/a (native protocol, UTF-8 strings) | client encoding default |
 | Idle timeout | `wait_timeout=28000` (init_command) | both checksums repeat `set session wait_timeout=28000` | n/a | n/a |
-| Statement timeout | none | none | none (`max_execution_time` unset); 300 s per socket read | `statement_timeout=0` (unbounded) |
+| Statement timeout | `0` (unlimited) by default, via a `connect` listener (`max_execution_time` argument, 1193 tolerated at DEBUG); `None` leaves the server value | legacy MySQL checksum: `set session max_execution_time=<N>` after `set time_zone` (`--max_execution_time`, default `0`); legacy driver: every own connection carries `--mysql_max_execution_time` | none (`max_execution_time` unset); 300 s per socket read | `statement_timeout=0` (unbounded) |
 | Connect timeout | 10 s (PyMySQL default) | n/a | 20 s | 20 s |
 | Transactions | autocommit off + autobegin; never committed; rollback on close | `LOCK TABLES` (legacy) implicitly commits; `FLUSH TABLE ... WITH READ LOCK` (packaged) | n/a | `autocommit=True` |
 | TLS | none, not configurable | n/a | `secure` flag only; no CA/cert options | libpq default (`prefer`) |
