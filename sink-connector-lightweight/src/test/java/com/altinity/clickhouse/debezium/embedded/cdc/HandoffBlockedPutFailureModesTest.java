@@ -1,11 +1,11 @@
 package com.altinity.clickhouse.debezium.embedded.cdc;
 
+import com.altinity.clickhouse.debezium.embedded.ZoneFixtures;
 import com.altinity.clickhouse.sink.connector.ClickHouseSinkConnectorConfig;
 import com.altinity.clickhouse.sink.connector.executor.DebeziumOffsetManagement;
 import com.altinity.clickhouse.sink.connector.model.ClickHouseStruct;
 import com.altinity.clickhouse.sink.connector.model.RoutedBatch;
 import org.junit.jupiter.api.AfterEach;
-import org.junit.jupiter.api.Disabled;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
@@ -32,11 +32,12 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  *
  * <p>{@code appendToRecords} first waits at the hard cap (bounded by
  * {@code sink.connector.handoff.wait.timeout.ms}, with the dead-worker check
- * between 50 ms slices), then registers the unit and calls
- * {@code LinkedBlockingQueue.put} on the owning worker's queue. The queue is
- * bounded in BATCHES ({@code sink.connector.max.queue.size}) and a routed group
- * can hold a single row, so a queue can be full while the row and byte caps are
- * not met -- and {@code put} has neither a timeout nor a liveness check.</p>
+ * between 50 ms slices), then registers the unit and enqueues it through
+ * {@code enqueueWithWorkerLivenessCheck}. The queue is bounded in BATCHES
+ * ({@code sink.connector.max.queue.size}) and a routed group can hold a single
+ * row, so a queue can be full while the row and byte caps are not met; the
+ * enqueue's bounded offer plus the liveness check between waits is what keeps a
+ * full queue whose consumer has died from waiting forever (FM-01.05-4).</p>
  */
 public class HandoffBlockedPutFailureModesTest {
 
@@ -55,7 +56,7 @@ public class HandoffBlockedPutFailureModesTest {
     private static ClickHouseSinkConnectorConfig config() {
         Map<String, String> props = new HashMap<>();
         ClickHouseSinkConnectorConfig.setDefaultValues(props);
-        return new ClickHouseSinkConnectorConfig(props);
+        return new ClickHouseSinkConnectorConfig(ZoneFixtures.withZones(props));
     }
 
     private static void setField(Object target, String name, Object value) throws Exception {
@@ -123,9 +124,6 @@ public class HandoffBlockedPutFailureModesTest {
     }
 
     @Test
-    @Disabled("DEFECT FM-01.05-4: LinkedBlockingQueue.put in appendToRecordsWithHashRouting has no timeout "
-            + "and no dead-worker check; a worker that dies while the reader is blocked on its full queue "
-            + "leaves the Debezium thread blocked forever with no error from the capture loop")
     @DisplayName("A worker that dies while the reader is blocked on its full queue stops the engine loudly")
     public void workerDeathWhileTheReaderIsBlockedInPutStopsTheEngine() throws Exception {
         DebeziumChangeEventCapture capture = new DebeziumChangeEventCapture();
