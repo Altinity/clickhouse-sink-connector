@@ -1,6 +1,7 @@
 package com.altinity.clickhouse.sink.connector.common;
 
 import com.altinity.clickhouse.sink.connector.db.batch.MissingTargetColumnException;
+import com.altinity.clickhouse.sink.connector.db.batch.StaleSchemaCacheException;
 import com.altinity.clickhouse.sink.connector.db.operations.ColumnTypeOverrideMismatchException;
 import com.altinity.clickhouse.sink.connector.executor.ClickHouseBatchWriter;
 import org.junit.jupiter.api.Disabled;
@@ -66,18 +67,54 @@ public class ClickHouseErrorClassifierFailureModesTest {
     }
 
     @Test
-    @DisplayName("the connector's own deterministic refusals carry no code and are retried forever (pinned)")
+    @DisplayName("the connector's own unregistered refusals carry no code and are retried forever (pinned)")
     public void connectorRefusalsAreUnknownAndRetried() {
-        // MissingTargetColumnException (spec 08.04), the IllegalStateException of a
-        // refused ReplacingMergeTree target or a refused delete marker (spec 08.01
-        // section 3.2): deterministic until the ClickHouse table is fixed, and
-        // retried with backoff so the fix is picked up without a restart.
-        assertEquals(ClickHouseErrorClassifier.ErrorCategory.UNKNOWN,
-                ClickHouseErrorClassifier.classify(new MissingTargetColumnException(
-                        "Column 'note' is carried by the source record but does not exist")));
+        // The IllegalStateException of a refused ReplacingMergeTree target or a
+        // refused delete marker (spec 08.01 section 3.2) carries no ClickHouse code
+        // and is not a registered terminal type, so it is retried with backoff until
+        // the ClickHouse table is fixed. Pinned here so a future registration is a
+        // reviewed change rather than a silent widening of the FATAL set.
         assertEquals(ClickHouseErrorClassifier.ErrorCategory.UNKNOWN,
                 ClickHouseErrorClassifier.classify(new IllegalStateException(
                         "ReplacingMergeTree table db.t has no usable version column")));
+        // StaleSchemaCacheException is retriable BY DESIGN: it means the metadata
+        // was inconclusive, not that the target is wrong (spec 08.04 section 3.1).
+        assertEquals(ClickHouseErrorClassifier.ErrorCategory.UNKNOWN,
+                ClickHouseErrorClassifier.classify(new StaleSchemaCacheException(
+                        "Re-read of db.t returned no columns while the record carries column 'note'")));
+    }
+
+    @Test
+    @DisplayName("a source column the target cannot store is terminal, so the batch stops instead of retrying")
+    public void missingTargetColumnIsFatal() {
+        // Spec 08.04 section 3.3. The throw carries no ClickHouse error code, so
+        // without the terminal-type registration it classifies UNKNOWN and its
+        // worker retries a condition only a schema change can settle -- the same
+        // shape as the missing-table loop of spec 08.07. Raising it requires a
+        // POSITIVE catalog answer; an inconclusive probe raises
+        // StaleSchemaCacheException, which stays retriable.
+        assertEquals(ClickHouseErrorClassifier.ErrorCategory.FATAL,
+                ClickHouseErrorClassifier.classify(new MissingTargetColumnException(
+                        "Column 'note' is carried by the source record but does not exist in "
+                                + "ClickHouse table db.t. Set schema.evolution=true to let the "
+                                + "connector add it, or add the column to the ClickHouse table.")),
+                "a column the target table cannot store cannot appear by retrying: stopping "
+                        + "names the column and the remedy, retrying hides both");
+    }
+
+    @Test
+    @DisplayName("the missing column is found through the batch-persistence wrapper the writer adds")
+    public void missingTargetColumnWrappedInBatchFailureIsFatal() {
+        // ClickHouseBatchWriter.persistRecords wraps anything that is not already
+        // a BatchPersistenceException, so the reason reaches the classifier as the
+        // cause of a wrapper with no code of its own.
+        assertEquals(ClickHouseErrorClassifier.ErrorCategory.FATAL,
+                ClickHouseErrorClassifier.classify(new ClickHouseBatchWriter.BatchPersistenceException(
+                        "Failed to persist a batch of records to ClickHouse (topics: s.db.t)",
+                        new MissingTargetColumnException(
+                                "Column 'note' is carried by the source record but does not exist "
+                                        + "in ClickHouse table db.t."))),
+                "hasTerminalCause walks the cause chain, so the wrapper must not hide the reason");
     }
 
     @Test

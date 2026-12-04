@@ -1,6 +1,7 @@
 package com.altinity.clickhouse.sink.connector.common;
 
 import com.altinity.clickhouse.sink.connector.converters.DebeziumConverter;
+import com.altinity.clickhouse.sink.connector.db.batch.MissingTargetColumnException;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
@@ -105,10 +106,15 @@ public class ClickHouseErrorClassifier {
     // Spec 08.07 section 3.6: so is a proven-missing target table. Its error code is absent
     // (the throw carries none), so without this entry it classified UNKNOWN and the engine
     // restarted into the same wall until the handoff hard cap stopped it.
+    // Spec 08.04 section 3.3: so is a source column the ClickHouse table cannot store (absent
+    // with schema evolution off, or refused by every automatic remediation). Only a positive
+    // catalog answer raises it; a probe that could not answer raises the retriable
+    // StaleSchemaCacheException instead, so a metadata outage keeps its retries.
     static final Set<Class<? extends Throwable>> TERMINAL_EXCEPTION_TYPES = Set.of(
             DebeziumConverter.ValueOutOfRangeException.class,
             BareReplacingMergeTreeDeleteRefusedException.class,
-            MissingTargetTableException.class);
+            MissingTargetTableException.class,
+            MissingTargetColumnException.class);
 
     public enum ErrorCategory {
         /** Error is transient — retry may succeed (network, timeout, etc.) */

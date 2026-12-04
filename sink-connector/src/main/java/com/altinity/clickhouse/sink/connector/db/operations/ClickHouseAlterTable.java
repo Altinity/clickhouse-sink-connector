@@ -164,7 +164,12 @@ public class ClickHouseAlterTable
                         + alterTableQuery);
                 try {
                     DBMetadata metadata = new DBMetadata(config);
-                    metadata.executeSystemQuery(connection,
+                    // Strict: a retry-exhausted ALTER must reach the catch
+                    // below. The lenient form returns normally once the retry
+                    // budget is spent, so a statement that never ran would be
+                    // reported to the re-read as one that ran and changed
+                    // nothing (spec 08.04 section 3.3).
+                    metadata.executeSystemQueryOrThrow(connection,
                             alterTableQuery);
                 } catch (Exception e) {
                     // Surface the failure to the caller (both callers catch and re-read the
