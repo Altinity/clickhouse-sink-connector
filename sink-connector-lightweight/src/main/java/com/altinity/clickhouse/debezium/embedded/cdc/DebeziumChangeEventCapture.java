@@ -161,6 +161,14 @@ public class DebeziumChangeEventCapture {
     private LinkedBlockingQueue<List<ClickHouseStruct>> records;
 
     /**
+     * How long one enqueue may block before the producer checks that the
+     * worker owning the queue is still alive (spec 01.05 section 3.3). Short
+     * enough that a dead worker is reported promptly, long enough that a
+     * healthy, busy queue costs one wakeup per second per group.
+     */
+    private static final long ENQUEUE_POLL_INTERVAL_MS = 1000L;
+
+    /**
      * One routed queue PER worker thread (index == thread id). Hash-based
      * routing sends every batch for a given table to a single thread's queue,
      * and that thread drains only its own queue in FIFO order, so same-table
@@ -4022,22 +4030,17 @@ public class DebeziumChangeEventCapture {
                 appendToRecordsWithHashRouting(convertedRecords);
             }
         } else {
-            // Legacy mode: single queue; the unit is its own single group.
-            synchronized (this.records) {
-                int remainingCapacity = this.records.remainingCapacity();
-                int currentSize = this.records.size();
-                int totalCapacity = remainingCapacity + currentSize;
-                if (totalCapacity > 0 && currentSize >= (0.9 * totalCapacity)) {
-                    log.warn("Queue is at 90% capacity! Current size: {}, Total capacity: {}", currentSize, totalCapacity);
-                }
-                if (remainingCapacity == 0) {
-                    log.warn("Queue is full! Current size: {}, Total capacity: {}", this.records.size(), totalCapacity);
-                }
-                long sequence = DebeziumOffsetManagement.registerHandoff(convertedRecords,
-                        java.util.Collections.singletonList(convertedRecords));
-                this.records.put(convertedRecords);
-                log.debug("Handed off {} records as sequence {}", convertedRecords.size(), sequence);
-            }
+            // Legacy mode: single queue; the unit is its own single group. The
+            // handoff goes through the same liveness-checked enqueue as the
+            // routed path (spec 01.05 section 3.2): there is one consumer here
+            // too, its scheduled task dies of the same FATAL classifications,
+            // and an unbounded put on a full queue would wait on that dead
+            // consumer forever -- the stall the routed path already closed.
+            long sequence = DebeziumOffsetManagement.registerHandoff(convertedRecords,
+                    java.util.Collections.singletonList(convertedRecords));
+            enqueueWithWorkerLivenessCheck(this.records, convertedRecords, "Queue",
+                    ENQUEUE_POLL_INTERVAL_MS);
+            log.debug("Handed off {} records as sequence {}", convertedRecords.size(), sequence);
         }
     }
 
@@ -4100,26 +4103,119 @@ public class DebeziumChangeEventCapture {
             String tableName = groupTableName.get(groupKey);
             LinkedBlockingQueue<RoutedBatch> queue = this.routedQueues.get(threadId);
 
-            synchronized (queue) {
-                int remainingCapacity = queue.remainingCapacity();
-                int currentSize = queue.size();
-                int totalCapacity = remainingCapacity + currentSize;
-                if (totalCapacity > 0 && currentSize >= (0.9 * totalCapacity)) {
-                    log.warn("Routed queue {} is at 90% capacity! Current size: {}, Total capacity: {}",
-                            threadId, currentSize, totalCapacity);
-                }
-                if (remainingCapacity == 0) {
-                    log.warn("Routed queue {} is full! Current size: {}, Total capacity: {}",
-                            threadId, currentSize, totalCapacity);
-                }
-                // A failure here (InterruptedException) propagates: the unit
-                // stays outstanding, nothing is acknowledged, the engine stops,
-                // and a restart redelivers from the last committed offset.
-                queue.put(new RoutedBatch(batch, threadId, tableName, sequence));
-                log.debug("Routed {} records for table {} to thread {} as sequence {}",
-                        batch.size(), tableName, threadId, sequence);
-            }
+            // A failure here (InterruptedException) propagates: the unit
+            // stays outstanding, nothing is acknowledged, the engine stops,
+            // and a restart redelivers from the last committed offset.
+            enqueueWithWorkerLivenessCheck(queue,
+                    new RoutedBatch(batch, threadId, tableName, sequence),
+                    threadId, ENQUEUE_POLL_INTERVAL_MS);
+            log.debug("Routed {} records for table {} to thread {} as sequence {}",
+                    batch.size(), tableName, threadId, sequence);
         }
+    }
+
+    /**
+     * Waits for room on a handoff queue and enqueues one item there, checking
+     * between waits that the worker which drains it is still alive (spec 01.05
+     * sections 3.2 and 3.7).
+     *
+     * <p><b>The stall this closes.</b> {@code LinkedBlockingQueue.put} has no
+     * timeout, so a producer blocked on a full queue waits for a consumer. The
+     * consumer is the worker's scheduled task, and
+     * {@code ScheduledThreadPoolExecutor} cancels a periodic task whose run
+     * throws: a worker that rethrows a FATAL classification (an absent target
+     * column or table, a value that cannot be stored) is dead for good. Its
+     * queue then has no reader at all, the producer waits in {@code put}
+     * forever, and because the dead-worker check runs only at the top of the
+     * next source batch, nothing ever reports it -- replication is over with
+     * one ERROR line, while the process stays up and {@code /status} reports
+     * the replica running.</p>
+     *
+     * <p>Bounded waits fix it: {@link java.util.concurrent.BlockingQueue#offer}
+     * with a timeout returns, the liveness check runs, and the dead worker's
+     * own cause -- the fatal exception its task died of -- ends the handoff.
+     * The wait itself is the same backpressure as before: the producer pauses
+     * until the consumer has room.</p>
+     *
+     * <p>Both handoff paths use this method. The routed path passes one group
+     * per worker queue ({@link #enqueueWithWorkerLivenessCheck(LinkedBlockingQueue,
+     * RoutedBatch, int, long)}); the legacy single-queue path
+     * ({@code thread.pool.size == 1}) passes the whole batch, because its one
+     * consumer's scheduled task dies of exactly the same classifications and
+     * its queue would otherwise be the one place where a dead consumer is
+     * waited on forever.</p>
+     *
+     * <p>{@code LinkedBlockingQueue} is thread-safe, so no external lock is
+     * needed around the capacity reads or the enqueue. The 90% and full
+     * warnings below are logged once, BEFORE the bounded offer loop is
+     * entered, from the capacity read taken at that moment: they describe the
+     * queue as this handoff found it, and the loop that follows waits for a
+     * slot without logging again.</p>
+     *
+     * @param <T>            the element type of the queue.
+     * @param queue          the queue owned by the consumer; never null.
+     * @param item           the item to enqueue.
+     * @param queueLabel     how the queue is named in the capacity warnings,
+     *                       e.g. {@code "Routed queue 3"} or {@code "Queue"}.
+     * @param pollIntervalMs how long one wait may block before the worker is
+     *                       checked again; must be positive.
+     * @throws InterruptedException   if the handoff is interrupted while waiting.
+     * @throws IllegalArgumentException when {@code pollIntervalMs} is not positive:
+     *                       a non-positive timeout would make the bounded
+     *                       {@code offer} return immediately without ever
+     *                       waiting, turning backpressure into a busy spin.
+     * @throws RuntimeException       carrying a dead worker's cause when the
+     *                                worker that owns {@code queue} has terminated.
+     */
+    @VisibleForTesting
+    <T> void enqueueWithWorkerLivenessCheck(LinkedBlockingQueue<T> queue, T item,
+                                            String queueLabel, long pollIntervalMs)
+            throws InterruptedException {
+        if (pollIntervalMs <= 0) {
+            throw new IllegalArgumentException(
+                    "pollIntervalMs must be positive: " + pollIntervalMs);
+        }
+        int remainingCapacity = queue.remainingCapacity();
+        int currentSize = queue.size();
+        int totalCapacity = remainingCapacity + currentSize;
+        if (totalCapacity > 0 && currentSize >= (0.9 * totalCapacity)) {
+            log.warn("{} is at 90% capacity! Current size: {}, Total capacity: {}",
+                    queueLabel, currentSize, totalCapacity);
+        }
+        if (remainingCapacity == 0) {
+            log.warn("{} is full! Current size: {}, Total capacity: {}",
+                    queueLabel, currentSize, totalCapacity);
+        }
+        // A dead worker can never drain its queue, so waiting on one is the
+        // permanent stall this check exists to prevent. Checked before the
+        // first wait as well: if the worker died earlier, the queue may never
+        // free a slot at all.
+        failIfWorkerDied();
+        while (!queue.offer(item, pollIntervalMs, TimeUnit.MILLISECONDS)) {
+            failIfWorkerDied();
+        }
+    }
+
+    /**
+     * The routed path's enqueue: one group, on its owning worker's queue, with
+     * that worker's identity in the capacity warnings (spec 01.05 section 3.3).
+     *
+     * @param queue          the owning worker's queue; never null.
+     * @param routedBatch    the group to enqueue.
+     * @param threadId       the worker the group is routed to, for messages.
+     * @param pollIntervalMs how long one wait may block before the worker is
+     *                       checked again; must be positive.
+     * @throws InterruptedException   if the handoff is interrupted while waiting.
+     * @throws IllegalArgumentException when {@code pollIntervalMs} is not positive.
+     * @throws RuntimeException       carrying a dead worker's cause when the
+     *                                worker that owns {@code queue} has terminated.
+     */
+    @VisibleForTesting
+    void enqueueWithWorkerLivenessCheck(LinkedBlockingQueue<RoutedBatch> queue,
+                                        RoutedBatch routedBatch, int threadId,
+                                        long pollIntervalMs) throws InterruptedException {
+        enqueueWithWorkerLivenessCheck(queue, routedBatch, "Routed queue " + threadId,
+                pollIntervalMs);
     }
 
 

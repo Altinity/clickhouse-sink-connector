@@ -2,6 +2,7 @@ package com.altinity.clickhouse.sink.connector.db.batch;
 
 import com.altinity.clickhouse.sink.connector.ClickHouseSinkConnectorConfig;
 import com.altinity.clickhouse.sink.connector.ClickHouseSinkConnectorConfigVariables;
+import com.altinity.clickhouse.sink.connector.common.ClickHouseErrorClassifier;
 import com.altinity.clickhouse.sink.connector.converters.ClickHouseConverter;
 import com.altinity.clickhouse.sink.connector.db.CacheInvalidationManager;
 import com.altinity.clickhouse.sink.connector.db.DBMetadata;
@@ -19,6 +20,7 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
 import java.sql.Connection;
+import java.sql.SQLException;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 
@@ -766,7 +768,14 @@ public class GroupInsertQueryWithBatchRecords {
                 // reject the INSERT), or the replica simply does not have it.
                 // Its default_kind tells the three cases apart, and they are
                 // NOT equivalent (Spec 08.04 section 3.1).
-                String kind = new DBMetadata(config).getColumnDefaultKind(
+                //
+                // The STRICT probe: a kind of null means the catalog answered
+                // "no such column". A catalog that could not answer throws, and
+                // that throw is not a missing column -- it is caught below and
+                // turned into a retriable StaleSchemaCacheException, so a
+                // metadata outage can never be reported as a permanent,
+                // operator-owned defect (Spec 08.04 section 3.1).
+                String kind = new DBMetadata(config).getColumnDefaultKindOrThrow(
                         tableName, databaseName, unknown, connection);
 
                 if ("ALIAS".equalsIgnoreCase(kind)) {
@@ -801,7 +810,13 @@ public class GroupInsertQueryWithBatchRecords {
                     // the kind under the lock, so only the first issues the
                     // ALTER and the rest find the column already writable
                     // (Spec 08.04 section 3.4).
-                    boolean writable;
+                    //
+                    // The enforcement is transient-aware: a catalog probe or an
+                    // ALTER that did not answer throws SQLException out of it,
+                    // and the outer catch turns that into a retriable
+                    // StaleSchemaCacheException. Only a positive, deterministic
+                    // refusal returns false (Spec 08.04 section 3.3).
+                    boolean writable = false;
                     synchronized (enforcementLock(fullyQualifiedTableName)) {
                         writable = enforceSourceColumnIsWritable(unknown, tableName,
                                 databaseName, fullyQualifiedTableName, connection,
@@ -821,18 +836,32 @@ public class GroupInsertQueryWithBatchRecords {
                             invalidation.invalidateTable(fullyQualifiedTableName);
                             return enforced;
                         }
+                        if (enforced == null || enforced.isEmpty()) {
+                            // No column list at all: the read did not answer,
+                            // so whether the conversion took effect is unknown.
+                            // Failing as a missing column would claim a
+                            // deterministic defect on no evidence.
+                            throw new StaleSchemaCacheException(String.format(
+                                    "The column list of %s.%s came back empty right after "
+                                            + "converting column '%s' to DEFAULT, so the effect of "
+                                            + "the conversion cannot be confirmed. The batch is "
+                                            + "failed and retried against freshly read metadata.",
+                                    databaseName, tableName, unknown));
+                        }
                     }
-                    // Enforcement could not be performed (the type or the
-                    // expression could not be read, the DDL was rejected or
-                    // had no effect) or the re-read still lacks the column.
-                    // Reporting is the fallback when enforcement fails, but
-                    // reporting AND continuing is not: building the INSERT
-                    // from the stale map writes the row with ClickHouse's
-                    // computed value in place of the source's and advances
-                    // the offset past it -- the same silent divergence as a
-                    // missing column, and marking it proven-absent would
-                    // repeat that for every later record. Fail the batch
-                    // instead, naming the remediation (Spec 08.04 section 3.3).
+                    // The conversion was refused deterministically -- the
+                    // declared type or expression is positively absent, the
+                    // DDL failed with a FATAL error, or the column read back
+                    // as something other than DEFAULT -- or the non-empty
+                    // re-read still lacks the column. Reporting is the
+                    // fallback when enforcement fails, but reporting AND
+                    // continuing is not: building the INSERT from the stale
+                    // map writes the row with ClickHouse's computed value in
+                    // place of the source's and advances the offset past it --
+                    // the same silent divergence as a missing column, and
+                    // marking it proven-absent would repeat that for every
+                    // later record. Fail the batch instead, naming the
+                    // remediation (Spec 08.04 section 3.3).
                     throw new MissingTargetColumnException(String.format(
                             "Column '%s' is carried by the source record but is MATERIALIZED "
                                     + "in ClickHouse table %s.%s, so the source value cannot be "
@@ -866,6 +895,19 @@ public class GroupInsertQueryWithBatchRecords {
                         invalidation.invalidateTable(fullyQualifiedTableName);
                         return reread;
                     }
+                    if (reread == null || reread.isEmpty()) {
+                        // An empty re-read is not an answer: it does not show
+                        // that the column is absent. Failing as a missing
+                        // column here would name a deterministic defect on no
+                        // evidence, so the batch is retried instead.
+                        invalidation.invalidateTable(fullyQualifiedTableName);
+                        throw new StaleSchemaCacheException(String.format(
+                                "Column '%s' of %s.%s reads as writable (default_kind '%s') but "
+                                        + "the re-read column list came back empty, so whether the "
+                                        + "column is present cannot be determined. The batch is "
+                                        + "failed and retried against freshly read metadata.",
+                                unknown, databaseName, tableName, kind));
+                    }
                 }
 
                 // Neither ALIAS nor MATERIALIZED: the column does not exist in
@@ -887,10 +929,15 @@ public class GroupInsertQueryWithBatchRecords {
                                     + "batch is written.",
                             unknown, fullyQualifiedTableName,
                             kind == null ? "not found" : "'" + kind + "'");
+                    // The failure -- if any -- is kept for the verdict below:
+                    // a timeout or a busy server may leave the column in place
+                    // on a later attempt, while an ACCESS_DENIED will not.
+                    Exception alterFailure = null;
                     try {
                         new ClickHouseAlterTable().alterTable(struct.schema().fields(),
                                 tableName, connection, fresh, config);
                     } catch (Exception e) {
+                        alterFailure = e;
                         log.error("ALTER TABLE ... ADD COLUMN for '{}' on {} failed",
                                 unknown, fullyQualifiedTableName, e);
                     }
@@ -906,7 +953,48 @@ public class GroupInsertQueryWithBatchRecords {
                         invalidation.invalidateTable(fullyQualifiedTableName);
                         return added;
                     }
+                    if (added == null || added.isEmpty()) {
+                        // No column list at all: the read did not answer, so it
+                        // is no evidence about the column or about the ALTER.
+                        throw new StaleSchemaCacheException(String.format(
+                                "The column list of %s.%s came back empty after the automatic "
+                                        + "ALTER TABLE ... ADD COLUMN for column '%s', so whether "
+                                        + "the column now exists cannot be determined. The batch "
+                                        + "is failed and retried against freshly read metadata.",
+                                databaseName, tableName, unknown));
+                    }
+                    if (alterFailure != null
+                            && ClickHouseErrorClassifier.classify(alterFailure)
+                            != ClickHouseErrorClassifier.ErrorCategory.FATAL) {
+                        // The ALTER did not answer and the column is still
+                        // missing. A transient cause (a timeout, a busy server,
+                        // a dropped connection) may well let the same statement
+                        // through on the next attempt, so the batch is retried
+                        // rather than reported as an unfixable column.
+                        invalidation.invalidateTable(fullyQualifiedTableName);
+                        throw new StaleSchemaCacheException(String.format(
+                                "The automatic ALTER TABLE ... ADD COLUMN for column '%s' of %s.%s "
+                                        + "failed with a non-fatal error, so whether the column now "
+                                        + "exists is unknown. The batch is failed and retried "
+                                        + "against freshly read metadata.",
+                                unknown, databaseName, tableName), alterFailure);
+                    }
+                    // The re-read answered, the column is still absent, and the
+                    // ALTER either succeeded or was refused deterministically:
+                    // no further attempt of this batch can change the outcome.
+                    throw new MissingTargetColumnException(String.format(
+                            "Column '%s' is carried by the source record but does not exist in "
+                                    + "ClickHouse table %s.%s (default_kind %s). Writing the row "
+                                    + "without it would silently drop the source value with row "
+                                    + "counts intact. The automatic ALTER TABLE ... ADD COLUMN "
+                                    + "did not produce a writable column; add it to the ClickHouse "
+                                    + "table. Failing the batch instead.",
+                            unknown, databaseName, tableName,
+                            kind == null ? "not found" : "'" + kind + "'"), alterFailure);
                 }
+                // schema.evolution is off, and the kind read positively answered
+                // that the column is not there (no system.columns row, or a
+                // writable kind whose re-read above still lacked it).
                 throw new MissingTargetColumnException(String.format(
                         "Column '%s' is carried by the source record but does not exist in "
                                 + "ClickHouse table %s.%s (default_kind %s). Writing the row without "
@@ -914,12 +1002,9 @@ public class GroupInsertQueryWithBatchRecords {
                                 + "Failing the batch instead.",
                         unknown, databaseName, tableName,
                         kind == null ? "not found" : "'" + kind + "'",
-                        evolve
-                                ? "The automatic ALTER TABLE ... ADD COLUMN did not produce a "
-                                        + "writable column; add it to the ClickHouse table."
-                                : "Set " + ClickHouseSinkConnectorConfigVariables
-                                        .ENABLE_SCHEMA_EVOLUTION + "=true to let the connector add "
-                                        + "it, or add the column to the ClickHouse table."));
+                        "Set " + ClickHouseSinkConnectorConfigVariables
+                                .ENABLE_SCHEMA_EVOLUTION + "=true to let the connector add "
+                                + "it, or add the column to the ClickHouse table."));
             }
             // An empty re-read is not an answer: it does not show that the
             // column is absent or present. Keeping the cached map here would
@@ -981,9 +1066,10 @@ public class GroupInsertQueryWithBatchRecords {
      *       <expr>}. The source value now lands as sent, and the replica
      *       still derives the column whenever the connector omits it.
      *       Returns true on success.</li>
-     *   <li><b>unknown</b> -- the kind could not be read, so there is nothing
-     *       safe to alter. Logged at warn rather than assumed benign;
-     *       returns false.</li>
+     *   <li><b>unknown</b> -- the catalog could not answer, so there is nothing
+     *       safe to alter. The {@link SQLException} propagates: the outcome is
+     *       undetermined, and the caller retries the batch rather than
+     *       reporting a column it never proved missing.</li>
      * </ul>
      *
      * <p><b>Enforcement fixes the write path forward, not history.</b> Rows
@@ -1018,16 +1104,20 @@ public class GroupInsertQueryWithBatchRecords {
      * table around this call.</p>
      *
      * @return true when the column is now writable and the caller should
-     *         re-read the schema; false when there was nothing to enforce or
-     *         enforcement did not succeed.
+     *         re-read the schema; false when the conversion was refused
+     *         deterministically and the caller must fail the batch.
+     * @throws SQLException when an outcome is undetermined -- a catalog probe
+     *         failed, or the ALTER failed with a non-fatal error. The caller
+     *         retries the batch against fresh metadata; the column is NOT
+     *         reported as missing on this evidence.
      */
     private boolean enforceSourceColumnIsWritable(
             String columnName, String tableName, String databaseName,
             String fullyQualifiedTableName, Connection connection,
-            ClickHouseSinkConnectorConfig config) {
+            ClickHouseSinkConnectorConfig config) throws SQLException {
 
         DBMetadata metadata = new DBMetadata(config);
-        String kind = metadata.getColumnDefaultKind(
+        String kind = metadata.getColumnDefaultKindOrThrow(
                 tableName, databaseName, columnName, connection);
 
         if ("ALIAS".equalsIgnoreCase(kind)) {
@@ -1039,9 +1129,11 @@ public class GroupInsertQueryWithBatchRecords {
         }
 
         if ("MATERIALIZED".equalsIgnoreCase(kind)) {
-            String columnType = metadata.getColumnType(
+            String columnType = metadata.getColumnTypeOrThrow(
                     tableName, databaseName, columnName, connection);
             if (columnType == null || columnType.isEmpty()) {
+                // The catalog answered: the column has no readable declared
+                // type, so no faithful MODIFY COLUMN can be built from it.
                 log.warn("SOURCE VALUE SHADOWED: {} defines column '{}' as MATERIALIZED, "
                                 + "so ClickHouse stores its own computed value and the "
                                 + "source's value is never written -- but the column's "
@@ -1063,7 +1155,7 @@ public class GroupInsertQueryWithBatchRecords {
                             + "it.",
                     fullyQualifiedTableName, columnName, columnName, columnType);
 
-            if (metadata.makeColumnWritable(tableName, databaseName, columnName,
+            if (metadata.makeColumnWritableOrThrow(tableName, databaseName, columnName,
                     columnType, connection)) {
                 log.warn("ENFORCED: '{}' on {} now stores the source value. Rows written "
                                 + "BEFORE this point still hold ClickHouse's computed "
@@ -1088,7 +1180,7 @@ public class GroupInsertQueryWithBatchRecords {
 
         log.warn("Column '{}' on {} is no longer MATERIALIZED (default_kind now {}); nothing "
                         + "to convert. The caller decides how a missing column is handled.",
-                columnName, fullyQualifiedTableName, kind == null ? "unknown" : kind);
+                columnName, fullyQualifiedTableName, kind == null ? "absent" : kind);
         return false;
     }
 
