@@ -3148,9 +3148,12 @@ public class DebeziumChangeEventCapture {
                                                       boolean lastRecordInBatch,
                                                       VersionSequencer.VersionAssignment assignment) {
         ClickHouseStruct chStruct = null;
+        // Declared before the try so the catch-all below can tell a control
+        // record from a row record when an unexpected failure arrives.
+        SourceRecord sr = null;
 
         try {
-            SourceRecord sr = record.value();
+            sr = record.value();
             rejectUnrepresentableValue(record);
             Struct struct = sr == null ? null : (Struct) sr.value();
 
@@ -3175,105 +3178,132 @@ public class DebeziumChangeEventCapture {
                     .findAny()
                     .orElse(null);
             if (matchingDDLField != null) {
-                String DDL = (String) struct.get("ddl");
-                log.debug("Source DB DDL: " + DDL);
-
-                if (DDL != null && !DDL.isEmpty()) {
-                    // A DDL the connector will not apply takes no barrier (spec
-                    // 06.01 section 3.5, spec 06.08 section 3.3). The drain below
-                    // exists so that every row read BEFORE the DDL is written
-                    // under the pre-DDL schema before that schema changes; a
-                    // statement that is ignored changes nothing, so there is
-                    // nothing for the barrier to protect. Deciding this FIRST
-                    // matters: the ignore rules cost regexes and list lookups,
-                    // the drain costs the whole queued backlog -- measured at
-                    // 6 min 28 s for one CREATE OR REPLACE ... SQL SECURITY
-                    // DEFINER VIEW that matched ignore.ddl.regex while 1,356
-                    // batches were queued, long enough for the binlog client's
-                    // keepalive to declare the source connection lost and
-                    // reconnect (a re-delivery), all of it spent deciding to do
-                    // nothing. The record's offset is still committed only once
-                    // the pipeline is quiescent, like any record that produces
-                    // no row (spec 09.04).
-                    if (checkIfDDLNeedsToBeIgnored(DDL, props, sr, new AtomicBoolean(false))) {
-                        // The rule that rejected the statement has already logged
-                        // it once at INFO, naming the rule (spec 06.08 section
-                        // 3.3). A second INFO copy here would repeat the whole
-                        // statement -- a multi-KB view definition, several times
-                        // an hour on a deployment whose application re-creates
-                        // its views -- so this line is DEBUG.
-                        log.debug("Ignored source DDL (no drain taken: nothing is applied): {} Snapshot: {}",
-                                DDL, isSnapshotDDL(sr));
-                        return null;
+                // Everything that classifies a DDL lives inside a guard that turns
+                // any failure into DDLReplicationException: a statement that cannot
+                // even be read or classified has to stop the pipeline just as loudly
+                // as one that failed to apply, because the caller would otherwise
+                // treat the DDL as handled and let the next committed position pass
+                // it. The inner try/finally below still covers only the barrier and
+                // the apply, so the pool is resumed exactly when it was paused.
+                try {
+                    // Struct.get is case-SENSITIVE: read the field by the name
+                    // that matched, not a hard-coded spelling.
+                    Object rawDdl = struct.get(matchingDDLField.name());
+                    if (rawDdl != null && !(rawDdl instanceof String)) {
+                        throw new DDLReplicationException(String.format(
+                                "DDL field '%s' holds a %s, not a String: the schema-change "
+                                        + "statement cannot be read, so it cannot be applied "
+                                        + "or ignored; stopping the pipeline rather than "
+                                        + "acknowledging its offset. Record(%s)",
+                                matchingDDLField.name(), rawDdl.getClass().getName(), record),
+                                null);
                     }
-                    log.info("***** DDL received, Flush all existing records");
-                    // pause() stops NEW batches from starting; it does not drain
-                    // what is already queued or already running. Records read
-                    // under the pre-ALTER schema were therefore still being
-                    // written AFTER the ALTER had been applied to ClickHouse.
-                    //
-                    // For an ALTER TABLE ... CHANGE COLUMN (rename) that is
-                    // silent corruption: the buffered record still carries the
-                    // OLD field name while the ClickHouse table now has the NEW
-                    // column, so the writer finds no value for it and binds
-                    // NULL over the real one. Row counts are unaffected, so
-                    // count-based checksums report the table clean.
-                    //
-                    // Drain first, then apply the DDL.
-                    //
-                    // The resume MUST be in a finally: drainBeforeDDL() and
-                    // performDDLOperation() can both throw (a drain that does
-                    // not reach quiescence now aborts rather than applying the
-                    // DDL over in-flight writes), and on that path the pool
-                    // would stay paused forever -- replication stops dead with
-                    // no error after the first one. Resuming unconditionally
-                    // keeps a failed DDL a retryable event instead of a stall.
-                    //
-                    // A DDL failure must escape this method LOUDLY. The
-                    // catch-all at the bottom of processEveryChangeRecord
-                    // exists to stop one bad DML record from killing the
-                    // stream; a DDL failure is the opposite case -- skipping
-                    // the schema change but continuing the stream writes every
-                    // later row against a schema that no longer matches MySQL,
-                    // a silent count-clean divergence. So any failure here is
-                    // wrapped in DDLReplicationException, which is re-thrown
-                    // ahead of that catch-all (see below) and halts the engine:
-                    // offsets are not committed past the unapplied DDL, and on
-                    // restart Debezium re-delivers it from the last committed
-                    // position -- the genuine retry the drain abort was always
-                    // meant to enable.
-                    //
-                    // In single-threaded mode there is no worker pool: rows are
-                    // persisted inline by singleThreadedWriter before this DDL
-                    // record is ever handled, so there is nothing to drain and
-                    // no executor to pause/resume. Guard both against the null
-                    // executor -- dereferencing it here dropped the FIRST DDL in
-                    // that mode with an NPE straight into the catch-all.
-                    try {
-                        drainBeforeDDL();
+                    String DDL = (String) rawDdl;
+                    log.debug("Source DB DDL: " + DDL);
 
-                        Map<String, Object> sourceObjStruct = new ClickHouseConverter().convertValue(sr);
-
-                        ClickHouseStruct ddlStruct = new ClickHouseStruct();
-                        ddlStruct.setAdditionalMetaData(sourceObjStruct);
-                        if (assignment != null) {
-                            ddlStruct.setSequenceNumber(assignment.sequenceNumber);
-                            ddlStruct.setVersionTs(assignment.effectiveTs);
+                    if (DDL != null && !DDL.isEmpty()) {
+                        // A DDL the connector will not apply takes no barrier (spec
+                        // 06.01 section 3.5, spec 06.08 section 3.3). The drain below
+                        // exists so that every row read BEFORE the DDL is written
+                        // under the pre-DDL schema before that schema changes; a
+                        // statement that is ignored changes nothing, so there is
+                        // nothing for the barrier to protect. Deciding this FIRST
+                        // matters: the ignore rules cost regexes and list lookups,
+                        // the drain costs the whole queued backlog -- measured at
+                        // 6 min 28 s for one CREATE OR REPLACE ... SQL SECURITY
+                        // DEFINER VIEW that matched ignore.ddl.regex while 1,356
+                        // batches were queued, long enough for the binlog client's
+                        // keepalive to declare the source connection lost and
+                        // reconnect (a re-delivery), all of it spent deciding to do
+                        // nothing. The record's offset is still committed only once
+                        // the pipeline is quiescent, like any record that produces
+                        // no row (spec 09.04).
+                        if (checkIfDDLNeedsToBeIgnored(DDL, props, sr, new AtomicBoolean(false))) {
+                            // The rule that rejected the statement has already logged
+                            // it once at INFO, naming the rule (spec 06.08 section
+                            // 3.3). A second INFO copy here would repeat the whole
+                            // statement -- a multi-KB view definition, several times
+                            // an hour on a deployment whose application re-creates
+                            // its views -- so this line is DEBUG.
+                            log.debug("Ignored source DDL (no drain taken: nothing is applied): {} Snapshot: {}",
+                                    DDL, isSnapshotDDL(sr));
+                            return null;
                         }
-                        performDDLOperation(DDL, props, sr, config, recordCommitter, record, lastRecordInBatch, ddlStruct);
-                    } catch (DDLReplicationException dre) {
-                        // Already the loud, terminal type -- do not re-wrap.
-                        throw dre;
-                    } catch (Exception ddlEx) {
-                        throw new DDLReplicationException(
-                                "DDL replication failed for [" + DDL + "]; stopping the pipeline "
-                                        + "rather than advancing offsets past an unapplied schema "
-                                        + "change and silently diverging from MySQL.", ddlEx);
-                    } finally {
-                        if (this.executor != null) {
-                            this.executor.resume();
+                        log.info("***** DDL received, Flush all existing records");
+                        // pause() stops NEW batches from starting; it does not drain
+                        // what is already queued or already running. Records read
+                        // under the pre-ALTER schema were therefore still being
+                        // written AFTER the ALTER had been applied to ClickHouse.
+                        //
+                        // For an ALTER TABLE ... CHANGE COLUMN (rename) that is
+                        // silent corruption: the buffered record still carries the
+                        // OLD field name while the ClickHouse table now has the NEW
+                        // column, so the writer finds no value for it and binds
+                        // NULL over the real one. Row counts are unaffected, so
+                        // count-based checksums report the table clean.
+                        //
+                        // Drain first, then apply the DDL.
+                        //
+                        // The resume MUST be in a finally: drainBeforeDDL() and
+                        // performDDLOperation() can both throw (a drain that does
+                        // not reach quiescence now aborts rather than applying the
+                        // DDL over in-flight writes), and on that path the pool
+                        // would stay paused forever -- replication stops dead with
+                        // no error after the first one. Resuming unconditionally
+                        // keeps a failed DDL a retryable event instead of a stall.
+                        //
+                        // A DDL failure must escape this method LOUDLY. The
+                        // catch-all at the bottom of processEveryChangeRecord
+                        // exists to stop one bad DML record from killing the
+                        // stream; a DDL failure is the opposite case -- skipping
+                        // the schema change but continuing the stream writes every
+                        // later row against a schema that no longer matches MySQL,
+                        // a silent count-clean divergence. So any failure here is
+                        // wrapped in DDLReplicationException, which is re-thrown
+                        // ahead of that catch-all (see below) and halts the engine:
+                        // offsets are not committed past the unapplied DDL, and on
+                        // restart Debezium re-delivers it from the last committed
+                        // position -- the genuine retry the drain abort was always
+                        // meant to enable.
+                        //
+                        // In single-threaded mode there is no worker pool: rows are
+                        // persisted inline by singleThreadedWriter before this DDL
+                        // record is ever handled, so there is nothing to drain and
+                        // no executor to pause/resume. Guard both against the null
+                        // executor -- dereferencing it here dropped the FIRST DDL in
+                        // that mode with an NPE straight into the catch-all.
+                        try {
+                            drainBeforeDDL();
+
+                            Map<String, Object> sourceObjStruct = new ClickHouseConverter().convertValue(sr);
+
+                            ClickHouseStruct ddlStruct = new ClickHouseStruct();
+                            ddlStruct.setAdditionalMetaData(sourceObjStruct);
+                            if (assignment != null) {
+                                ddlStruct.setSequenceNumber(assignment.sequenceNumber);
+                                ddlStruct.setVersionTs(assignment.effectiveTs);
+                            }
+                            performDDLOperation(DDL, props, sr, config, recordCommitter, record, lastRecordInBatch, ddlStruct);
+                        } catch (DDLReplicationException dre) {
+                            // Already the loud, terminal type -- do not re-wrap.
+                            throw dre;
+                        } catch (Exception ddlEx) {
+                            throw new DDLReplicationException(
+                                    "DDL replication failed for [" + DDL + "]; stopping the pipeline "
+                                            + "rather than advancing offsets past an unapplied schema "
+                                            + "change and silently diverging from MySQL.", ddlEx);
+                        } finally {
+                            if (this.executor != null) {
+                                this.executor.resume();
+                            }
                         }
                     }
+                } catch (DDLReplicationException ddlEx) {
+                    // Already the loud, terminal type -- do not re-wrap.
+                    throw ddlEx;
+                } catch (Exception ddlEx) {
+                    throw new DDLReplicationException(
+                            "Failed to process DDL record: " + ddlEx.getMessage(), ddlEx);
                 }
             } else {
                 // Schema drift detection: check before writing to ClickHouse so that
@@ -3403,6 +3433,19 @@ public class DebeziumChangeEventCapture {
             // catch-all below, which would otherwise absorb it.
             throw dre;
         } catch (Exception e) {
+            if (chStruct != null || !isControlRecord(sr)) {
+                // Never turn a row-processing failure into a silent skip or an
+                // unversioned write: a non-null chStruct here was parsed and not
+                // versioned (returning it would hand the writers an unordered
+                // row), and a non-control record here is a row that produced
+                // nothing, whose offset the caller would commit as if it were a
+                // heartbeat. Both are terminal; the original failure is kept as
+                // the cause. Only unexpected failures on control records (which
+                // carry no row by contract) fall through to the log below.
+                throw new RecordReplicationException(String.format(
+                        "Unexpected exception processing record; refusing to skip or emit "
+                                + "unversioned row. Record(%s)", record), e);
+            }
             log.error("Exception processing record", e);
         }
 

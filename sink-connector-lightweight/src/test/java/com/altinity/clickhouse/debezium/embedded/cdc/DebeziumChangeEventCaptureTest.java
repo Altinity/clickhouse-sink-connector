@@ -1,9 +1,13 @@
 package com.altinity.clickhouse.debezium.embedded.cdc;
 
 import com.altinity.clickhouse.debezium.embedded.ZoneFixtures;
+import com.altinity.clickhouse.debezium.embedded.config.SinkConnectorLightWeightConfig;
+import com.altinity.clickhouse.debezium.embedded.parser.DebeziumRecordParserService;
 import com.altinity.clickhouse.debezium.embedded.parser.SourceRecordParserService;
 import com.altinity.clickhouse.sink.connector.ClickHouseSinkConnectorConfig;
+import com.altinity.clickhouse.sink.connector.ClickHouseSinkConnectorConfigVariables;
 import com.altinity.clickhouse.sink.connector.converters.ClickHouseConverter;
+import com.altinity.clickhouse.sink.connector.executor.ClickHouseBatchExecutor;
 import com.altinity.clickhouse.sink.connector.model.ClickHouseStruct;
 import com.altinity.clickhouse.sink.connector.model.SourcePosition;
 import com.github.shyiko.mysql.binlog.event.Event;
@@ -20,6 +24,9 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
 import java.io.IOException;
+import java.lang.reflect.Field;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -28,12 +35,17 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Properties;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.IntConsumer;
 
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertNull;
+import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
 public class DebeziumChangeEventCaptureTest {
 
@@ -48,17 +60,24 @@ public class DebeziumChangeEventCaptureTest {
     /** A committer that only records what it was asked to do. */
     private static final class RecordingCommitter
             implements DebeziumEngine.RecordCommitter<ChangeEvent<SourceRecord, SourceRecord>> {
+
+        private final List<ChangeEvent<SourceRecord, SourceRecord>> processed = new ArrayList<>();
+        private int batchesFinished = 0;
+
         @Override
         public void markProcessed(ChangeEvent<SourceRecord, SourceRecord> record) {
+            processed.add(record);
         }
 
         @Override
         public void markBatchFinished() {
+            batchesFinished++;
         }
 
         @Override
         public void markProcessed(ChangeEvent<SourceRecord, SourceRecord> record,
                                   DebeziumEngine.Offsets sourceOffsets) {
+            processed.add(record);
         }
 
         @Override
@@ -646,10 +665,14 @@ public class DebeziumChangeEventCaptureTest {
      * case-sensitive, so both spellings must resolve.
      */
     private static ChangeEvent<SourceRecord, SourceRecord> ddlEvent(String ddl, String fieldName) {
+        // Debezium's envelope always carries ts_ms; the batch loop reads it to
+        // anchor the record's version before the DDL branch is reached.
         Schema schema = SchemaBuilder.struct()
                 .field(fieldName, Schema.OPTIONAL_STRING_SCHEMA)
+                .field("ts_ms", Schema.INT64_SCHEMA)
                 .build();
         Struct value = new Struct(schema);
+        value.put("ts_ms", 1_758_000_000_000L);
         if (ddl != null) {
             value.put(fieldName, ddl);
         }
@@ -675,6 +698,25 @@ public class DebeziumChangeEventCaptureTest {
                 return null;
             }
         };
+    }
+
+    /**
+     * Builds a row-change event (it carries {@code op}, so it is not a control
+     * record) with an envelope {@code ts_ms}, the field every version assignment
+     * reads.
+     */
+    private static ChangeEvent<SourceRecord, SourceRecord> rowEventWithTs(long tsMs) {
+        Schema schema = SchemaBuilder.struct()
+                .field("op", Schema.STRING_SCHEMA)
+                .field("ts_ms", Schema.INT64_SCHEMA)
+                .field("id", Schema.INT32_SCHEMA)
+                .build();
+        Struct value = new Struct(schema);
+        value.put("op", "c");
+        value.put("ts_ms", tsMs);
+        value.put("id", 1);
+        SourceRecord record = new SourceRecord(partition(), offset(), "db1.orders", schema, value);
+        return changeEvent(record);
     }
 
     /** Builds a row-change event with no DDL field at all. */
@@ -869,5 +911,440 @@ public class DebeziumChangeEventCaptureTest {
             DebeziumChangeEventCapture.MAX_RETRIES = savedMaxRetries;
             DebeziumChangeEventCapture.SLEEP_TIME = savedSleep;
         }
+    }
+
+    // ------------------------------------------------------------------
+    // DDL record handling: the field is read by the name that matched, and a
+    // DDL that cannot be read or classified is terminal instead of skipped.
+    // ------------------------------------------------------------------
+
+    private static final ThreadFactory DDL_REPORT_FACTORY = r -> {
+        Thread t = new Thread(r, "ddl-record-handling-test");
+        t.setDaemon(true);
+        return t;
+    };
+
+    private static void setField(Object target, String name, Object value) throws Exception {
+        Field f = DebeziumChangeEventCapture.class.getDeclaredField(name);
+        f.setAccessible(true);
+        f.set(target, value);
+    }
+
+    /** The executor's pause flag lives in another package. */
+    private static boolean isPaused(ClickHouseBatchExecutor executor) throws Exception {
+        Field f = ClickHouseBatchExecutor.class.getDeclaredField("isPaused");
+        f.setAccessible(true);
+        return f.getBoolean(executor);
+    }
+
+    private static RecordingCommitter runBatchIn(DebeziumChangeEventCapture capture,
+                                                 List<ChangeEvent<SourceRecord, SourceRecord>> batch,
+                                                 Properties props) throws InterruptedException {
+        RecordingCommitter committer = new RecordingCommitter();
+        capture.handleChangeEventBatch(batch, committer, props,
+                new SourceRecordParserService(), config());
+        return committer;
+    }
+
+    /**
+     * A DDL event whose DDL field carries a raw value of any type. Struct
+     * validates on put, so the field schema is declared to match the value.
+     */
+    private static ChangeEvent<SourceRecord, SourceRecord> ddlEventWithRawValue(
+            String fieldName, Schema fieldSchema, Object value) {
+        Schema schema = SchemaBuilder.struct()
+                .field(fieldName, fieldSchema)
+                .field("ts_ms", Schema.INT64_SCHEMA)
+                .build();
+        Struct struct = new Struct(schema);
+        struct.put("ts_ms", 1_758_000_000_000L);
+        struct.put(fieldName, value);
+        return changeEvent(new SourceRecord(null, null, "topic", schema, struct));
+    }
+
+    /** Drives the real {@code processEveryChangeRecord} with no parser and no config. */
+    private static Object invokeProcess(DebeziumChangeEventCapture capture,
+                                        ChangeEvent<SourceRecord, SourceRecord> record,
+                                        Properties props) throws Exception {
+        return invokeProcess(capture, record, props, null);
+    }
+
+    private static Object invokeProcess(DebeziumChangeEventCapture capture,
+                                        ChangeEvent<SourceRecord, SourceRecord> record,
+                                        Properties props,
+                                        DebeziumEngine.RecordCommitter<ChangeEvent<SourceRecord, SourceRecord>> committer)
+            throws Exception {
+        return invokeProcess(capture, record, props, null,
+                new VersionSequencer.VersionAssignment(1_000_000_001L, 1_000L), committer);
+    }
+
+    private static Object invokeProcess(DebeziumChangeEventCapture capture,
+                                        ChangeEvent<SourceRecord, SourceRecord> record,
+                                        Properties props,
+                                        DebeziumRecordParserService parser,
+                                        VersionSequencer.VersionAssignment assignment,
+                                        DebeziumEngine.RecordCommitter<ChangeEvent<SourceRecord, SourceRecord>> committer)
+            throws Exception {
+        Method m = DebeziumChangeEventCapture.class.getDeclaredMethod(
+                "processEveryChangeRecord",
+                Properties.class,
+                ChangeEvent.class,
+                DebeziumRecordParserService.class,
+                ClickHouseSinkConnectorConfig.class,
+                DebeziumEngine.RecordCommitter.class,
+                boolean.class,
+                VersionSequencer.VersionAssignment.class);
+        m.setAccessible(true);
+        try {
+            return m.invoke(capture, props, record, parser, null, committer, true, assignment);
+        } catch (InvocationTargetException ite) {
+            Throwable cause = ite.getCause();
+            if (cause instanceof Exception) {
+                throw (Exception) cause;
+            }
+            throw ite;
+        }
+    }
+
+    /**
+     * A default-valued config that never opens a ClickHouse pool, so a DDL
+     * whose execution fails in a unit test cannot try to reach a real server.
+     */
+    private static ClickHouseSinkConnectorConfig noPoolConfig() {
+        Map<String, String> props = new HashMap<>();
+        ClickHouseSinkConnectorConfig.setDefaultValues(props);
+        props.put(ClickHouseSinkConnectorConfigVariables.CONNECTION_POOL_DISABLE.toString(), "true");
+        props.put(ClickHouseSinkConnectorConfigVariables.DDL_SCHEMA_CHANGE_TIMEOUT_MS.toString(), "200");
+        return new ClickHouseSinkConnectorConfig(ZoneFixtures.withZones(props));
+    }
+
+    /**
+     * Debezium spells the statement field {@code "ddl"} on most MySQL streams
+     * but {@code "DDL"} on others. The field is located case-insensitively, so
+     * it must then be read back by the name that actually matched: reading the
+     * hard-coded {@code "ddl"} threw {@code DataException} for every uppercase
+     * event, and the catch-all logged and dropped the statement -- no apply,
+     * no ignore, no barrier, and the row stream kept advancing.
+     */
+    @Test
+    @DisplayName("An uppercase DDL field matched by ignore.ddl.regex is ignored, and the stream advances")
+    public void uppercaseDdlFieldIsIgnoredByItsMatchingRule() throws Exception {
+        DebeziumChangeEventCapture capture = new DebeziumChangeEventCapture();
+        String statement = "ALTER TABLE orders ADD COLUMN note VARCHAR(64)";
+        Properties props = new Properties();
+        props.setProperty(SinkConnectorLightWeightConfig.IGNORE_DDL_REGEX, ".*ADD COLUMN.*");
+
+        RecordingCommitter committer = runBatchIn(capture,
+                Arrays.asList(ddlEvent(statement), heartbeatAt(1_758_000_000_000L)), props);
+
+        assertEquals("the ignore rule must be evaluated for an uppercase field; pre-fix the statement "
+                        + "could not even be read, so it was logged and dropped",
+                statement, capture.getLastIgnoredDDL());
+        assertEquals("the trailing heartbeat's offset is committed once nothing is in flight; the DDL "
+                        + "itself is ignored, so it applies nothing and takes no barrier",
+                1, committer.processed.size());
+        assertEquals(1, committer.batchesFinished);
+    }
+
+    /**
+     * The same uppercase field, with no ignore rule: the statement reaches the
+     * apply path, where a failure must escape as {@link DDLReplicationException}
+     * and leave the offset behind it. Pre-fix the {@code DataException} from
+     * reading the field was swallowed, the method returned null, and the caller
+     * treated the DDL as handled.
+     */
+    @Test
+    @DisplayName("An uppercase DDL field that is not ignored halts the pipeline instead of being dropped")
+    public void uppercaseDdlFieldThatIsNotIgnoredIsLoud() throws Exception {
+        DebeziumChangeEventCapture capture = new DebeziumChangeEventCapture();
+        setField(capture, "executor", null);
+        setField(capture, "pgConfig", new PostgresConnectorConfig(new Properties()));
+        capture.setWriter(new com.altinity.clickhouse.sink.connector.db.BaseDbWriter(
+                "localhost", 8123, "system", "default", "", noPoolConfig(),
+                rejectingConnection()));
+        String statement = "ALTER TABLE orders ADD COLUMN total INT";
+        RecordingCommitter committer = new RecordingCommitter();
+
+        DDLReplicationException thrown = assertThrows(DDLReplicationException.class,
+                () -> capture.handleChangeEventBatch(Collections.singletonList(ddlEvent(statement)),
+                        committer, new Properties(), new SourceRecordParserService(), noPoolConfig()),
+                "a DDL that cannot be applied must halt the engine, not be acknowledged and skipped");
+
+        assertTrue("the loud failure names the statement it refused: " + thrown.getMessage(),
+                thrown.getMessage().contains(statement));
+        assertTrue("no offset may be staged for a DDL that never reached ClickHouse",
+                committer.processed.isEmpty());
+        assertEquals(0, committer.batchesFinished);
+    }
+
+    /**
+     * An {@code ignore.ddl.regex} that does not compile makes every DDL
+     * unclassifiable: the statement cannot be applied AND cannot be ignored, so
+     * skipping it is a silent schema divergence. This is a regression guard,
+     * not a bug reproduction -- the rule compiler already raises
+     * {@link DDLReplicationException}, which the outer re-throw preserves, so
+     * it passed before the fix as well. It pins the two properties the fix
+     * must keep: the syntax error stays the cause, and the trailing heartbeat
+     * does not commit past the refused DDL.
+     */
+    @Test
+    @DisplayName("An ignore.ddl.regex that does not compile halts the pipeline with its syntax error as cause")
+    public void malformedIgnoreRuleHaltsThePipelineEvenWithATrailingHeartbeat() throws Exception {
+        DebeziumChangeEventCapture capture = new DebeziumChangeEventCapture();
+        String statement = "ALTER TABLE orders ADD COLUMN note VARCHAR(64)";
+        Properties props = new Properties();
+        props.setProperty(SinkConnectorLightWeightConfig.IGNORE_DDL_REGEX, "[unclosed");
+        RecordingCommitter committer = new RecordingCommitter();
+
+        DDLReplicationException thrown = assertThrows(DDLReplicationException.class,
+                () -> capture.handleChangeEventBatch(
+                        Arrays.asList(ddlEvent(statement, "ddl"), heartbeatAt(1_758_000_000_000L)),
+                        committer, props, new SourceRecordParserService(), config()),
+                "a DDL that cannot be classified must stop the engine, not be logged and "
+                        + "dropped while the trailing heartbeat commits past it");
+
+        assertTrue("the syntax error must be preserved as the cause, so the log names the bad rule",
+                thrown.getCause() instanceof java.util.regex.PatternSyntaxException);
+        assertTrue("the heartbeat that follows the refused DDL must not commit either",
+                committer.processed.isEmpty());
+        assertEquals(0, committer.batchesFinished);
+    }
+
+    /**
+     * A valid rule against a lowercase field is ignored with no barrier at
+     * all: the statement changes nothing, so there is nothing for the drain to
+     * protect. Its offset is still committed once the pipeline is quiescent.
+     */
+    @Test
+    @DisplayName("A lowercase DDL matched by a valid ignore.ddl.regex is skipped without draining")
+    public void validIgnoreRuleOnLowercaseFieldSkipsWithoutADrain() throws Exception {
+        String statement = "ALTER TABLE orders ADD COLUMN note VARCHAR(64)";
+        Properties props = new Properties();
+        props.setProperty(SinkConnectorLightWeightConfig.IGNORE_DDL_REGEX, ".*ADD COLUMN.*");
+
+        ClickHouseBatchExecutor executor = new ClickHouseBatchExecutor(1, DDL_REPORT_FACTORY);
+        LinkedBlockingQueue<List<ClickHouseStruct>> records = new LinkedBlockingQueue<>();
+        records.put(new ArrayList<>());
+        try {
+            DebeziumChangeEventCapture capture = new DebeziumChangeEventCapture();
+            setField(capture, "executor", executor);
+            setField(capture, "records", records);
+
+            Object result = assertDoesNotThrow(
+                    () -> invokeProcess(capture, ddlEvent(statement, "ddl"), props),
+                    "an ignored DDL is not applied, so it must not fail either");
+            assertNull("an ignored DDL produces no row", result);
+            assertEquals(statement, capture.getLastIgnoredDDL());
+            assertEquals("the queued batch is left for the writers; an ignored DDL drains nothing",
+                    1, records.size());
+            assertFalse("the pool must not be paused for a statement that is not applied",
+                    isPaused(executor));
+        } finally {
+            executor.shutdownNow();
+        }
+
+        RecordingCommitter committer = runBatchIn(new DebeziumChangeEventCapture(),
+                Arrays.asList(ddlEvent(statement, "ddl"), heartbeatAt(1_758_000_000_000L)), props);
+        assertEquals("with nothing in flight the ignored DDL's successor commits the position",
+                1, committer.processed.size());
+        assertEquals(1, committer.batchesFinished);
+    }
+
+    /**
+     * A statement field that does not hold a String cannot be read as DDL.
+     * Pre-fix the {@code ClassCastException} was swallowed; because the value
+     * was not a String, the record was not recognised as DDL either, so it fell
+     * through to the control-record path and its offset was committed -- the
+     * schema change was lost with the durable position moved past it.
+     */
+    @Test
+    @DisplayName("A non-String DDL value halts the pipeline instead of being committed as a control record")
+    public void nonStringDdlValueIsLoudAndCommitsNothing() throws Exception {
+        DebeziumChangeEventCapture capture = new DebeziumChangeEventCapture();
+        ChangeEvent<SourceRecord, SourceRecord> event =
+                ddlEventWithRawValue("ddl", Schema.INT32_SCHEMA, 42);
+        RecordingCommitter committer = new RecordingCommitter();
+
+        DDLReplicationException thrown = assertThrows(DDLReplicationException.class,
+                () -> capture.handleChangeEventBatch(Collections.singletonList(event), committer,
+                        new Properties(), new SourceRecordParserService(), config()),
+                "a schema-change field that is not a String must stop the engine; pre-fix the "
+                        + "record was treated as a control record and its offset committed");
+
+        assertTrue("the failure names the field: " + thrown.getMessage(),
+                thrown.getMessage().contains("ddl"));
+        assertTrue("no offset may be staged for a record that was never applied",
+                committer.processed.isEmpty());
+        assertEquals(0, committer.batchesFinished);
+    }
+
+    /**
+     * Classifying a DDL reads the record's source offset (its {@code snapshot}
+     * state) before the barrier and before the apply. A failure there is not a
+     * {@link DDLReplicationException} by type, so without a guard around the
+     * whole DDL branch it reached the catch-all, was logged, and the method
+     * returned null -- the statement was acknowledged and skipped. Every
+     * classification failure must reach the caller as
+     * {@link DDLReplicationException}, keeping the original cause.
+     */
+    @Test
+    @DisplayName("A failure while classifying a DDL halts the pipeline with its cause instead of dropping it")
+    public void classificationFailureIsWrappedAndHalts() throws Exception {
+        String statement = "ALTER TABLE orders ADD COLUMN note VARCHAR(64)";
+        Schema schema = SchemaBuilder.struct()
+                .field("ddl", Schema.OPTIONAL_STRING_SCHEMA)
+                .field("ts_ms", Schema.INT64_SCHEMA)
+                .build();
+        Struct value = new Struct(schema);
+        value.put("ddl", statement);
+        value.put("ts_ms", 1_758_000_000_000L);
+        SourceRecord unreadableOffset = new SourceRecord(partition(), offset(), "db1.orders",
+                schema, value) {
+            @Override
+            public java.util.Map<String, ?> sourceOffset() {
+                throw new IllegalStateException("test: the source offset is unreadable");
+            }
+        };
+
+        DebeziumChangeEventCapture capture = new DebeziumChangeEventCapture();
+        RecordingCommitter committer = new RecordingCommitter();
+
+        DDLReplicationException thrown = assertThrows(DDLReplicationException.class,
+                () -> capture.handleChangeEventBatch(Collections.singletonList(changeEvent(unreadableOffset)),
+                        committer, new Properties(), new SourceRecordParserService(), config()),
+                "a DDL that cannot be classified must stop the engine, not be acknowledged");
+
+        assertTrue("the original failure must be preserved as the cause: " + thrown.getCause(),
+                thrown.getCause() instanceof IllegalStateException);
+        assertTrue(committer.processed.isEmpty());
+        assertEquals(0, committer.batchesFinished);
+    }
+
+    /**
+     * A Struct whose schema is not available is not a control record and not a
+     * row that can be written. Any unexpected failure on such a record must
+     * leave as {@link RecordReplicationException} with the original failure as
+     * its cause -- never as a quiet skip (the caller would then acknowledge the
+     * offset) and never as an unversioned row returned to the writers.
+     */
+    @Test
+    @DisplayName("An unexpected failure on a non-control record is terminal and keeps its cause")
+    public void unexpectedFailureOnNonControlRecordIsTerminalWithItsCause() throws Exception {
+        Schema schema = SchemaBuilder.struct()
+                .field("op", Schema.STRING_SCHEMA)
+                .field("ts_ms", Schema.INT64_SCHEMA)
+                .build();
+        // Struct validates the schema at construction and every accessor goes
+        // through schema(); this stub reports no schema, so the first field read
+        // fails with an NPE -- the shape the failing path must handle rather
+        // than skip.
+        Struct schemaLess = new Struct(schema) {
+            @Override
+            public Schema schema() {
+                return null;
+            }
+        };
+        ChangeEvent<SourceRecord, SourceRecord> event =
+                changeEvent(new SourceRecord(partition(), offset(), "db1.orders", schema, schemaLess));
+
+        DebeziumChangeEventCapture capture = new DebeziumChangeEventCapture();
+        RecordingCommitter committer = new RecordingCommitter();
+        Properties props = new Properties();
+        VersionSequencer.VersionAssignment assignment =
+                new VersionSequencer.VersionAssignment(1_000_000_001L, 1_000L);
+
+        RecordReplicationException thrown = assertThrows(RecordReplicationException.class,
+                () -> invokeProcess(capture, event, props, null, assignment, committer),
+                "an unexpected failure on a non-control record must not be swallowed and returned as "
+                        + "a null row, which the caller acknowledges like a heartbeat");
+
+        assertTrue("the original failure must be preserved as the cause: " + thrown.getCause(),
+                thrown.getCause() instanceof NullPointerException);
+        assertTrue("no offset may be staged for a record that produced no row",
+                committer.processed.isEmpty());
+        assertEquals(0, committer.batchesFinished);
+    }
+
+    /**
+     * The same rule for a failure AFTER the row was parsed: a horizon that
+     * cannot be persisted must not leave an unversioned row behind. Pre-fix the
+     * failure was logged and the parsed-but-unversioned row was returned to the
+     * writers, out of order and without a version.
+     */
+    @Test
+    @DisplayName("A post-parse failure throws instead of returning an unversioned row")
+    public void postParseFailureIsTerminalInsteadOfReturningAnUnversionedRow() throws Exception {
+        ChangeEvent<SourceRecord, SourceRecord> event = rowEventWithTs(1_000L);
+        DebeziumChangeEventCapture capture = new DebeziumChangeEventCapture();
+        // A real horizon with no usable connection: one write attempt, no
+        // retries, so persisting fails at once with the connection error.
+        setField(capture, "versionHighWaterMark",
+                new VersionHighWaterMark(() -> null, "db.replica_source_info",
+                        System::currentTimeMillis, 1, 0L));
+        RecordingCommitter committer = new RecordingCommitter();
+
+        RecordReplicationException thrown = assertThrows(RecordReplicationException.class,
+                () -> invokeProcess(capture, event, new Properties(), parserReturningRow(), null, committer),
+                "a parsed row that could not be versioned must not be handed to the writers");
+
+        assertTrue("the original failure must be preserved as the cause: " + thrown.getCause(),
+                thrown.getCause() instanceof IllegalStateException);
+        assertTrue("the message must say the record was not skipped",
+                thrown.getMessage().contains("Unexpected exception processing record"));
+        assertTrue(committer.processed.isEmpty());
+        assertEquals(0, committer.batchesFinished);
+    }
+
+    /** A parser that produces a row for any record, as a successful parse would. */
+    private static DebeziumRecordParserService parserReturningRow() {
+        return (record, committer, lastRecordInBatch) -> {
+            ClickHouseStruct row = new ClickHouseStruct();
+            row.setTopic("db1.orders");
+            row.setTs_ms(1_000L);
+            row.setFile("mysql-bin.000020");
+            row.setPos(450L);
+            return row;
+        };
+    }
+
+    /** The JDBC default value for a proxied method that has no behaviour here. */
+    private static Object defaultValue(Class<?> type) {
+        if (type == boolean.class) {
+            return false;
+        }
+        if (type == int.class) {
+            return 0;
+        }
+        if (type == long.class) {
+            return 0L;
+        }
+        return null;
+    }
+
+    /** A JDBC connection that rejects every statement it is asked to prepare or run. */
+    private static java.sql.Connection rejectingConnection() {
+        java.lang.reflect.InvocationHandler handler = (proxy, method, args) -> {
+            switch (method.getName()) {
+                case "isClosed":
+                    return false;
+                case "close":
+                    return null;
+                case "prepareStatement":
+                case "createStatement":
+                    throw new java.sql.SQLException(
+                            "Code: 62. DB::Exception: Syntax error: failed at position 1");
+                case "toString":
+                    return "rejecting-connection";
+                case "hashCode":
+                    return System.identityHashCode(proxy);
+                case "equals":
+                    return proxy == args[0];
+                default:
+                    return defaultValue(method.getReturnType());
+            }
+        };
+        return (java.sql.Connection) java.lang.reflect.Proxy.newProxyInstance(
+                java.sql.Connection.class.getClassLoader(),
+                new Class<?>[]{java.sql.Connection.class}, handler);
     }
 }
