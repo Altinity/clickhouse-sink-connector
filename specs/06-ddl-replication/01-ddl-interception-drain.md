@@ -180,6 +180,10 @@ lost and reconnect (a re-delivery). Every one of those seconds was spent
 deciding to do nothing; the twenty-two view statements that followed in the
 same minute were then cheap only because the queue had already been emptied.
 
+The ignore rules see the statement read from the field name that matched
+case-insensitively, so a stream that spells the field `DDL` takes the same
+no-barrier path as one that spells it `ddl` (spec 06.08 §3.1 item 5).
+
 `disable.drop.truncate` (spec 06.08 §3.5) is NOT part of this pre-barrier
 decision: its flag is computed by the parser, after the drain, and a suppressed
 `DROP TABLE`/`TRUNCATE` is rare.
@@ -220,6 +224,8 @@ decision: its flag is computed by the parser, after the drain, and a suppressed
   recorded in `lastIgnoredDDL`, the batch is still queued and the pool was never
   paused. Fails on the pre-fix code, which drained first and waited until
   interrupted.
+- `DebeziumChangeEventCaptureTest.validIgnoreRuleOnLowercaseFieldSkipsWithoutADrain()` — §3.5: a lowercase statement field matching a valid ignore rule returns through `processEveryChangeRecord` with no drain, no pause and nothing executed (the no-barrier path this section specifies, exercised on the spelling every stream carries today).
+- `DebeziumChangeEventCaptureTest.uppercaseDdlFieldIsIgnoredByItsMatchingRule()` — §3.5: the same no-barrier path for a field spelled `DDL`, whose statement is now read by the matched field name, recorded in `lastIgnoredDDL`, and followed only by the trailing heartbeat's offset commit.
 - `DdlIgnoreRulesTest.appliedDdlStillDrainsThePipeline` — §3.5 control: the
   same setup with an applied `ALTER TABLE` is still waiting on the barrier
   after a second, has discarded nothing, and ends only on interrupt with

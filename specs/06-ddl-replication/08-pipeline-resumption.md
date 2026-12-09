@@ -60,6 +60,19 @@ count-clean divergence (violates the Prime Directive and Invariant I9).
 4. **Single-threaded mode**: `drainBeforeDDL()` returns immediately when
    `executor == null` (no worker pool; rows are persisted inline before the DDL
    record is handled), so the first DDL is applied rather than dropped by an NPE.
+5. **The DDL field is located case-insensitively and read by the matched name.**
+   Debezium spells the statement field `ddl` on most MySQL streams but `DDL` on
+   others. The branch finds the field by `equalsIgnoreCase` and then reads it
+   back as `matchingDDLField.name()`, because `Struct.get` is case-sensitive: the
+   pre-fix hard-coded `"ddl"` threw `DataException` for every uppercase event, the
+   catch-all logged and dropped the statement, and the row stream kept advancing
+   past a schema change nothing had applied, ignored or barred. A DDL value that
+   is present but not a `String` throws `DDLReplicationException` naming the
+   field: it cannot be read, so it can be neither applied nor ignored. The whole
+   DDL branch — extract, classify, ignore-rule evaluation, drain, apply — sits
+   inside a guard that turns every failure that is not already a
+   `DDLReplicationException` into one (keeping the original as cause), ahead of
+   the catch-all, so nothing on this path is ever skipped as a control record.
 
 ### 3.2 `ddl.retry` decides whether to RETRY, never whether a failure is loud
 
@@ -115,6 +128,9 @@ loop to be left normally after a failure.
 ---
 
 ### 3.3 Which DDL is ignored before execution (`checkIfDDLNeedsToBeIgnored`)
+The DDL string handed to `checkIfDDLNeedsToBeIgnored` is read from the field
+name that matched case-insensitively, so the ignore rules apply identically on a
+stream that spells the field `DDL` and on one that spells it `ddl` (§3.1 item 5).
 Before the pre-DDL drain and before translation, the DDL branch of
 `processEveryChangeRecord` drops a DDL — logging it once at INFO from the rule
 that rejects it (the line names the rule; the branch itself adds only a DEBUG
@@ -258,6 +274,12 @@ Then, **after** `parseSql` (which is what computes the statement kind):
 - `DdlIgnoreRulesTest.skippedTruncateWithoutPositionSaysSo` — §3.3 item 5: a skipped TRUNCATE whose event carries no source offset says the position is `not available`, it is not guessed.
 - `DdlIgnoreRulesTest.skippedDropTableStaysAtWarn` — §3.3 item 5: a skipped `DROP TABLE` stays at WARN (only TRUNCATE is raised).
 - `DdlIgnoreRulesTest.disableDropTruncateExemptsSnapshotDdl` — §3.5 snapshot exemption: a snapshot `DROP TABLE` (source offset `snapshot=INITIAL`, `enable.snapshot.ddl=true`) reaches execution despite `disable.drop.truncate=true`, so the snapshot schema bootstrap is not frozen.
+- `DebeziumChangeEventCaptureTest.uppercaseDdlFieldIsIgnoredByItsMatchingRule()` — §3.1 item 5: a schema-change record whose field is spelled `DDL` is read by the matched name, the `ignore.ddl.regex` rule sees the statement and records it in `lastIgnoredDDL`, and only the trailing heartbeat's offset is committed (pre-fix: the statement could not be read, was logged and dropped).
+- `DebeziumChangeEventCaptureTest.uppercaseDdlFieldThatIsNotIgnoredIsLoud()` — §3.1 item 5: the same uppercase field with no ignore rule reaches the apply path, whose failure escapes as `DDLReplicationException` naming the statement, with no offset staged.
+- `DebeziumChangeEventCaptureTest.validIgnoreRuleOnLowercaseFieldSkipsWithoutADrain()` — §3.3 control: a lowercase field matching a valid ignore rule is skipped with no drain taken and no offset of its own.
+- `DebeziumChangeEventCaptureTest.malformedIgnoreRuleHaltsThePipelineEvenWithATrailingHeartbeat()` — §3.3 rule 2: an `ignore.ddl.regex` that does not compile halts the pipeline with the `PatternSyntaxException` as cause, and the trailing heartbeat commits nothing past the refused DDL.
+- `DebeziumChangeEventCaptureTest.nonStringDdlValueIsLoudAndCommitsNothing()` — §3.1 item 5: a DDL field whose value is not a `String` throws `DDLReplicationException` naming the field, and nothing is acknowledged.
+- `DebeziumChangeEventCaptureTest.classificationFailureIsWrappedAndHalts()` — §3.1 item 5: a failure while classifying the DDL (reading its source offset) is wrapped in `DDLReplicationException` with the original `IllegalStateException` as cause, ahead of the catch-all.
 - `DdlFailureLoudTest.ddlFailurePropagatesInsteadOfBeingSwallowed()` — a DDL whose drain aborts throws `DDLReplicationException` out of `processEveryChangeRecord` rather than returning null.
 - `DdlFailureLoudTest.drainIsNoOpWhenExecutorIsNull()` — single-threaded mode drains as a no-op instead of an NPE.
 - `DdlFailureLoudTest.ddlExecutionFailureWithoutRetryIsLoud()` — `ddl.retry`
@@ -357,4 +379,13 @@ The contract of this spec is binary: a DDL is either applied on ClickHouse and t
   - **RTO**: `MAX_RETRIES` x `ddlRetryBackoffMs` (10 s) with `ddl.retry=true`, otherwise immediate, plus the operator's repair time.
   - **Test**: `DdlRetryAndMetricsTest.postDdlFailureDoesNotReExecuteTheDdl`.
 
-Summary: 8 failure modes, 4 DEFECT, 3 GAP.
+- **FM-06.08-9 An unreadable or non-String DDL field cannot be applied, ignored or acknowledged (fixed)**
+  - **Trigger**: a schema-change record whose statement field is spelled `DDL` rather than `ddl` (Debezium does on some streams), or whose statement field holds a value that is not a `String` (a numeric or binary column bound to the same name).
+  - **Behaviour**: the branch finds the field case-insensitively and reads it back by the matched name, so an uppercase field is applied or ignored exactly like a lowercase one (§3.1 item 5); a non-String value throws `DDLReplicationException` naming the field. Every extract/classify/ignore-rule failure is wrapped in `DDLReplicationException` ahead of the catch-all, so the DDL can never fall through as a control record. Before the fix the hard-coded `"ddl"` read threw `DataException`, the catch-all logged it, the method returned `null`, and the caller committed the record's offset as if it were a heartbeat — the statement was applied nowhere, ignored nowhere and its position was durably passed.
+  - **Detection**: ERROR `DDL replication failed for [<ddl>]; ...` or `Failed to process DDL record: ...` at the DDL, then `Engine stopped with an error:`; for a non-String value, the message names the field (`DDL field '<name>' holds a <class>, not a String`). Pre-fix: ERROR `Exception processing record` once per DDL with the pipeline reporting healthy.
+  - **Blast radius**: all tables stop at the DDL; no loss; the durable offset stays behind the refused statement, so a restart re-delivers it. Pre-fix it was silent schema divergence — every later row was written against a ClickHouse schema that no longer matched MySQL, count-clean.
+  - **Recovery**: the redelivered DDL is applied once its cause is fixed, or skipped deliberately with a matching `ignore.ddl.regex` entry after aligning the ClickHouse schema by hand (§3.3); restart per FM-06.08-1.
+  - **RTO**: after the fix, one restart plus redelivery of the batch holding the DDL; unmeasured.
+  - **Test**: `DebeziumChangeEventCaptureTest.uppercaseDdlFieldIsIgnoredByItsMatchingRule()`, `DebeziumChangeEventCaptureTest.uppercaseDdlFieldThatIsNotIgnoredIsLoud()`, `DebeziumChangeEventCaptureTest.nonStringDdlValueIsLoudAndCommitsNothing()`, `DebeziumChangeEventCaptureTest.classificationFailureIsWrappedAndHalts()`.
+
+Summary: 9 failure modes, 4 DEFECT, 3 GAP.

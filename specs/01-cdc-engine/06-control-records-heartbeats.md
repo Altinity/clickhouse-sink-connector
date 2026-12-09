@@ -86,6 +86,16 @@ The rule is now:
 4. A value that is neither a Struct nor null is rejected before the version
    sequence is touched (`rejectUnrepresentableValue`), with a message naming
    the value's class and topic instead of a bare `ClassCastException`.
+5. The outer catch-all in `processEveryChangeRecord` no longer converts any
+   failure into a skip. It checks `chStruct != null || !isControlRecord(sr)`
+   first: an unexpected failure on a non-control record throws
+   `RecordReplicationException` keeping the original exception as cause, and a
+   parsed-but-unversioned `chStruct` is never returned to the writers. Only an
+   unexpected failure on a genuine control record — no row by contract — falls
+   through to the `Exception processing record` log. A DDL record whose
+   statement field holds a non-String value is a terminal `DDLReplicationException`
+   on the DDL path and is never classified as a control record; a trailing
+   heartbeat after a refused DDL therefore never commits an offset past it.
 
 **Redelivery and late commit.** The offset is not committed past the refused
 record (nothing in this batch is acknowledged, including an earlier heartbeat
@@ -98,8 +108,10 @@ completion callback retries the start up to `MAX_RETRIES` and then terminates
 (spec 10.04).
 
 **Version sequence.** A control record is never run through the version
-sequence: `handleChangeEventBatch` calls `nextSequenceNumber` only for DDL and
-row records, so a heartbeat's envelope `ts_ms` — the connector's wall clock —
+sequence: `handleChangeEventBatch` calls `VersionSequencer.nextVersionAssignment`
+only for DDL and row records (its `chStruct`-free gate is
+`ddlRecord || !isControlRecord(record.value())`), so a heartbeat's envelope
+`ts_ms` — the connector's wall clock —
 cannot raise the floor, move the anchor, reset the counter or advance the
 high-water position (spec 02.02 §3.2; `Replication.VersionFloor.dispatch_control_preserves_state`).
 
@@ -166,6 +178,10 @@ committing a control offset past rows not yet in ClickHouse (issue #1285).
 - `ControlRecordLogLevelTest.unparseableRowRecordIsTerminal` — INVERTED from `unparseableRowRecordStillWarns`: a record WITH `op` for which `parse` returns null is terminal, not a WARN skip.
 - `UnparseableRecordProgressIT` — end to end: the control records a real pipeline produces (transaction markers, heartbeats) are skipped at DEBUG and rows keep landing; its former "WARN row-record skip" leg is removed because that outcome is now a defect.
 - `DebeziumChangeEventCaptureTest.heartbeatAndTransactionMetadataDoNotTouchTheSequenceState` — a heartbeat-only and a transaction-metadata-only batch leave the version-sequence statics unchanged (§3.1, "Version sequence").
+- `DebeziumChangeEventCaptureTest.unexpectedFailureOnNonControlRecordIsTerminalWithItsCause()` — §3.1 rule 5: an unexpected failure on a record that is not a control record throws `RecordReplicationException` with the original failure as cause; it is never absorbed as a control-record skip.
+- `DebeziumChangeEventCaptureTest.postParseFailureIsTerminalInsteadOfReturningAnUnversionedRow()` — §3.1 rule 5: a failure after the row was parsed throws rather than returning the parsed-but-unversioned `ClickHouseStruct`.
+- `DebeziumChangeEventCaptureTest.nonStringDdlValueIsLoudAndCommitsNothing()` — §3.1 rule 5: a DDL record whose statement field holds a non-String value halts as `DDLReplicationException`, and its offset is not committed as a control record's.
+- `DebeziumChangeEventCaptureTest.malformedIgnoreRuleHaltsThePipelineEvenWithATrailingHeartbeat()` — §3.1 rule 5: an ignore rule that cannot be evaluated halts the pipeline with its syntax error as cause, and the trailing heartbeat commits no offset past the refused DDL.
 
 ---
 

@@ -60,10 +60,18 @@ Debezium `handleBatch` consumer and halt the engine. The offset is not committed
 past the failed record, so a restart redelivers it — the same
 loud-but-recoverable contract as §3.2. This mirrors `ClickHouseBatchRunnable`'s
 FATAL rethrow, which stops the scheduled executor rather than retrying a doomed
-batch forever. The catch-all that remains is reached only by exceptions raised
-BEFORE classification (a record whose schema cannot even be read); for a
-non-control record that path still ends in `RecordReplicationException`, thrown
-by `handleChangeEventBatch` when the null reaches it (spec 01.06 §3.1 rule 3).
+batch forever. The catch-all that remains is narrow: it fires only when
+`chStruct == null` **and** `isControlRecord(sr)` is true, i.e. an unexpected
+failure on a heartbeat, a transaction marker or a tombstone, which carries no
+row by contract. Any exception raised BEFORE or DURING classification on
+anything else — a record whose schema cannot even be read, a parsed row that
+could not be versioned — makes `processEveryChangeRecord` throw
+`RecordReplicationException` directly, keeping the original exception as its
+cause, instead of returning the null or the unversioned row it used to
+(spec 01.06 §3.1 rule 5, spec 01.03 §6). The previous description of this
+paragraph — that a pre-classification failure on a non-control record would fall
+through the catch-all and only be caught later, as a null, by
+`handleChangeEventBatch` — no longer holds.
 
 Records that carry no row by contract — heartbeats, transaction markers,
 Debezium tombstones — are classified as control records before this rule
@@ -486,6 +494,8 @@ and halts (spec 01.03 FM-01.03-2).
 - `DdlFailureLoudTest.ddlFailurePropagatesInsteadOfBeingSwallowed()` — §3.3: a DDL failure escapes the catch-all as `DDLReplicationException`.
 - `UnparseableRowRecordIsTerminalTest.insertWhoseParserThrowsIsTerminal()`, `UnparseableRowRecordIsTerminalTest.updateWhoseParserReturnsNullIsTerminal()` — §3.3: a row record whose parse throws / returns null escapes the catch-all as `RecordReplicationException`; nothing is acknowledged.
 - `NullParsedRowRecordIsTerminalTest.unconvertibleRowRecordIsTerminal()` — §3.3 at the `processEveryChangeRecord` seam (inverted from the former NullParsedRecordSkipTest, which asserted the skip).
+- `DebeziumChangeEventCaptureTest.unexpectedFailureOnNonControlRecordIsTerminalWithItsCause()` — §3.3: an unexpected failure on a record that is not a control record throws `RecordReplicationException` with the original failure as cause; the catch-all no longer turns it into a skip.
+- `DebeziumChangeEventCaptureTest.postParseFailureIsTerminalInsteadOfReturningAnUnversionedRow()` — §3.3: a failure after the row was parsed throws instead of returning the parsed-but-unversioned row, so no unordered row reaches the writers.
 - `Replication.Snapshot.unparsed_row_halts`, `Replication.Snapshot.unparsed_row_never_committed` — the row half of §3.3 in the offset-commit model.
 - `ClickHouseErrorClassifierTest.testIsFatal()`, `ClickHouseErrorClassifierTest.testClassifyFatal()` — the FATAL set that triggers the rethrow.
 - `ClickHouseBatchWriterMissingTableTest` — a missing target table fails the batch loudly instead of being skipped.
@@ -646,14 +656,22 @@ A FATAL classification, a dead worker and an exhausted engine budget all end in 
 - **FM-10.04-10 A DDL that rewrites stored values, or an invalid ignore rule, halts instead of being skipped (fixed)**
   - **Trigger**: an `ALTER TABLE` on a captured table carrying `CONVERT TO
     CHARACTER SET`, `DISCARD TABLESPACE`, `IMPORT TABLESPACE`, `EXCHANGE
-    PARTITION`, `DISCARD PARTITION` or `IMPORT PARTITION` (section 3.11); or an
-    `ignore.ddl.regex` entry that is blank or does not compile.
+    PARTITION`, `DISCARD PARTITION` or `IMPORT PARTITION` (section 3.11); an
+    `ignore.ddl.regex` entry that is blank or does not compile; a schema-change
+    record whose statement field is spelled `DDL` (readable only by its matched
+    name) or whose statement field holds a non-String value.
   - **Behaviour**: `MySqlDDLParserListenerImpl` throws `DDLReplicationException`
     naming the clause and the statement. `IgnoreDdlRegexPreflight.check`
     refuses the start with `IllegalStateException` ("Refusing to start"), and
     a rule that fails at evaluation throws `DDLReplicationException` naming the
-    rule. Before the fix the clause was skipped as a no-op, and the rule failure
-    dropped the DDL and let the offset pass it.
+    rule. The DDL field is located case-insensitively and read by the matched
+    name, and a non-String value throws `DDLReplicationException` naming the
+    field; the whole DDL branch wraps every extract/classify/ignore-rule failure
+    the same way, ahead of the catch-all (section 3.3). Before the fix the clause
+    was skipped as a no-op, the rule failure dropped the DDL and let the offset
+    pass it, and an uppercase or non-String field threw inside the catch-all,
+    which dropped the statement and let the caller commit its offset as a
+    control record's.
   - **Detection**: at start, the "Refusing to start" message; during replication,
     the engine stops with `DDLReplicationException` and the ERROR/FATAL sequence
     of FM-10.04-1.
@@ -666,6 +684,10 @@ A FATAL classification, a dead worker and an exhausted engine budget all end in 
   - **RTO**: detection immediate; restart as FM-10.04-1; unmeasured.
   - **Test**: `DdlTranslationFailureModesTest.dataChangingPartitionOperationIsLoud()`,
     `MySqlDDLParserListenerImplTest.testAlterConvertCharsetIsRefusedNotSkipped()`,
-    `IgnoreDdlRegexPreflightTest`, `DdlIgnoreRuleFailureIsLoudTest.invalidIgnoreRegexDoesNotSilentlySkipTheDdl()`.
+    `IgnoreDdlRegexPreflightTest`, `DdlIgnoreRuleFailureIsLoudTest.invalidIgnoreRegexDoesNotSilentlySkipTheDdl()`,
+    `DebeziumChangeEventCaptureTest.uppercaseDdlFieldIsIgnoredByItsMatchingRule()`,
+    `DebeziumChangeEventCaptureTest.uppercaseDdlFieldThatIsNotIgnoredIsLoud()`,
+    `DebeziumChangeEventCaptureTest.nonStringDdlValueIsLoudAndCommitsNothing()`,
+    `DebeziumChangeEventCaptureTest.classificationFailureIsWrappedAndHalts()`.
 
 Summary: 10 failure modes, 2 DEFECT, 2 GAP.
