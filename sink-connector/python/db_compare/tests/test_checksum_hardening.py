@@ -438,7 +438,9 @@ class TestIdentifierQuoting(unittest.TestCase):
     def test_mysql_identifier_and_literal_helpers(self):
         self.assertEqual(db_mysql.quote_identifier("id"), "`id`")
         self.assertEqual(db_mysql.quote_identifier("we`ird"), "`we``ird`")
-        self.assertEqual(db_mysql.sql_literal("it's"), "'it\\'s'")
+        # A quote is doubled, not backslash-escaped: under NO_BACKSLASH_ESCAPES a
+        # backslash escapes nothing and a value containing one could break out.
+        self.assertEqual(db_mysql.sql_literal("it's"), "'it''s'")
         self.assertEqual(db_mysql.sql_literal("a\\b"), "'a\\\\b'")
 
     def test_primary_key_and_table_are_quoted_in_every_statement(self):
@@ -475,8 +477,9 @@ class TestIdentifierQuoting(unittest.TestCase):
             db_mysql.mysql_columns_by_data_type(object(), "d'b", "t'1", ("time'stamp",))
         for sql in seen:
             self.assertNotIn("'d'b'", sql)
-            self.assertIn("'d\\'b'", sql)
-            self.assertIn("'t\\'1'", sql)
+            # Doubled, not backslash-escaped: safe under NO_BACKSLASH_ESCAPES too.
+            self.assertIn("'d''b'", sql)
+            self.assertIn("'t''1'", sql)
 
     def test_mysql_row_expression_quotes_column_names(self):
         my.args = mysql_args()
@@ -569,7 +572,7 @@ class TestConnectionsAreClosed(unittest.TestCase):
         with mock.patch.object(ch_count, "get_connection", side_effect=new_connection), \
                 mock.patch.object(ch_count, "execute_sql", side_effect=execute_sql):
             with self.assertRaises(RuntimeError):
-                ch_count.calculate_table_count("t", "", "u", "p")
+                ch_count.calculate_table_count("t", "u", "p")
         self.assertEqual(len(connections), 2)
         for conn in connections:
             conn.close.assert_called_once()
@@ -631,9 +634,32 @@ class TestClickHouseCount(unittest.TestCase):
         sql = ch_count.build_count_sql("db1", "t", "a = 1 or b = 2", "_sign", False)
         self.assertEqual(sql, 'select count(*) cnt from "db1"."t" final where 1=1 and (a = 1 or b = 2) and _sign > 0')
 
-    def test_partition_value_is_a_quoted_literal(self):
-        sql = ch_count.build_count_sql("db1", "t", None, "", False, "toYYYYMM(dt)", "2026'09")
-        self.assertIn("toYYYYMM(dt) = '2026\\'09'", sql)
+    def test_every_partition_shape_builds_a_parseable_count_statement(self):
+        """CS-9: the FULL statement, not a substring, for every partition-key shape.
+
+        system.parts.partition is a display string: a String scalar shows the raw
+        value (a'b), so the old verbatim emission built "where 1=1 s = a'b"
+        (Code: 62). The count filters on _partition_id, the id ClickHouse derives
+        from the partition value; the display string is never an expression.
+        """
+        cases = [
+            ("202609", "and _partition_id = '202609'"),
+            # String scalar: partition_id is a hash, never the raw value.
+            ("c6c1b3aa8499f0ef0cec2451b80e7eb4", "and _partition_id = 'c6c1b3aa8499f0ef0cec2451b80e7eb4'"),
+            # Composite tuple: ditto.
+            ("c1607ab10e51789e00848157ca11f659", "and _partition_id = 'c1607ab10e51789e00848157ca11f659'"),
+        ]
+        for partition_id, tail in cases:
+            with_where = ch_count.build_count_sql("db1", "t", "x > 0", "", False, partition_id=partition_id)
+            self.assertEqual(with_where,
+                             'select count(*) cnt from "db1"."t" final where 1=1 ' + tail + " and (x > 0)")
+            without_where = ch_count.build_count_sql("db1", "t", None, "", False, partition_id=partition_id)
+            self.assertEqual(without_where,
+                             'select count(*) cnt from "db1"."t" final where 1=1 ' + tail)
+
+    def test_a_partition_id_with_a_quote_cannot_break_out_of_the_literal(self):
+        sql = ch_count.build_count_sql("db1", "t", None, "", False, partition_id="a'b\\c")
+        self.assertEqual(sql, 'select count(*) cnt from "db1"."t" final where 1=1 and _partition_id = \'a\\\'b\\\\c\'')
 
     def test_partition_key_check_over_catalog_rows(self):
         def run(rows):
@@ -662,7 +688,7 @@ class TestClickHouseCount(unittest.TestCase):
         with mock.patch.object(ch_count, "get_connection", return_value=mock.MagicMock()), \
                 mock.patch.object(ch_count, "execute_sql", side_effect=execute_sql), \
                 self.assertLogs(level="INFO"):
-            ch_count.calculate_table_count("t", "", "u", "p")
+            ch_count.calculate_table_count("t", "u", "p")
         return [sql for sql in executed if sql.startswith("select count(*)")][0]
 
     def test_collapsing_engine_counts_live_rows_only(self):
@@ -674,10 +700,20 @@ class TestClickHouseCount(unittest.TestCase):
         self.assertIn("and live > 0", self.count("MergeTree ORDER BY id", [], sign_column="live"))
 
     def test_setting_follows_the_catalog_in_the_full_run(self):
+        # A ReplacingMergeTree, because the setting only rides along with a FINAL
+        # read and a plain MergeTree cannot carry one (engine_supports_final).
         columns_within = [("dt", "Date", 0, 0, 1, 1)]
         columns_outside = [("dt", "Date", 0, 0, 1, 0)]
-        self.assertIn("do_not_merge_across_partitions_select_final=1", self.count("MergeTree ORDER BY dt", columns_within))
-        self.assertNotIn("do_not_merge_across_partitions_select_final", self.count("MergeTree ORDER BY id", columns_outside))
+        within = self.count("ReplacingMergeTree(_version) ORDER BY dt", columns_within)
+        self.assertIn("do_not_merge_across_partitions_select_final=1", within)
+        self.assertNotIn("do_not_merge_across_partitions_select_final",
+                         self.count("ReplacingMergeTree(_version) ORDER BY id", columns_outside))
+
+    def test_a_plain_merge_tree_carries_neither_final_nor_the_setting(self):
+        columns_within = [("dt", "Date", 0, 0, 1, 1)]
+        sql = self.count("MergeTree ORDER BY dt", columns_within)
+        self.assertNotIn(" final ", sql)
+        self.assertNotIn("do_not_merge_across_partitions_select_final", sql)
 
 
 # ---------------------------------------------------------------------------

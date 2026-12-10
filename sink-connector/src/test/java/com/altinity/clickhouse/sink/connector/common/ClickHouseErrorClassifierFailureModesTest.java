@@ -67,16 +67,25 @@ public class ClickHouseErrorClassifierFailureModesTest {
     }
 
     @Test
-    @DisplayName("the connector's own unregistered refusals carry no code and are retried forever (pinned)")
-    public void connectorRefusalsAreUnknownAndRetried() {
-        // The IllegalStateException of a refused ReplacingMergeTree target or a
-        // refused delete marker (spec 08.01 section 3.2) carries no ClickHouse code
-        // and is not a registered terminal type, so it is retried with backoff until
-        // the ClickHouse table is fixed. Pinned here so a future registration is a
-        // reviewed change rather than a silent widening of the FATAL set.
+    @DisplayName("a refused ReplacingMergeTree version column is terminal; an inconclusive re-read is not")
+    public void connectorRefusalsSeparateRefusalFromInconclusiveRead() {
+        // Spec 08.01 section 3.2 / 08.07 section 3.1. This refusal used to be a
+        // plain IllegalStateException: it carries no ClickHouse code, so it
+        // classified UNKNOWN and its worker retried a condition only a table
+        // recreate could settle, filling the handoff FIFO until the hard cap
+        // stopped the engine. It is now the typed, registered terminal
+        // UnversionedReplacingMergeTreeException.
+        assertEquals(ClickHouseErrorClassifier.ErrorCategory.FATAL,
+                ClickHouseErrorClassifier.classify(new UnversionedReplacingMergeTreeException(
+                        "ReplacingMergeTree table db.t has no usable version column")),
+                "the engine clause decides this and ALTER cannot change it: no retry can succeed");
+        // A plain IllegalStateException -- any OTHER invariant -- is still not
+        // terminal. Only the typed refusal was registered, so the terminal set
+        // did not silently widen (spec 10.01 section 3.1).
         assertEquals(ClickHouseErrorClassifier.ErrorCategory.UNKNOWN,
                 ClickHouseErrorClassifier.classify(new IllegalStateException(
-                        "ReplacingMergeTree table db.t has no usable version column")));
+                        "some other invariant")),
+                "registering a type must not make every IllegalStateException terminal");
         // StaleSchemaCacheException is retriable BY DESIGN: it means the metadata
         // was inconclusive, not that the target is wrong (spec 08.04 section 3.1).
         assertEquals(ClickHouseErrorClassifier.ErrorCategory.UNKNOWN,

@@ -47,6 +47,80 @@ func runAgainst(t *testing.T, server *httptest.Server, stdin string, command ...
 	return newApp().Run(args)
 }
 
+// runCountingPauses is runAgainst with a pause that records its calls instead of sleeping, so a test can assert
+// whether an error path waited before returning.
+func runCountingPauses(t *testing.T, server *httptest.Server, stdin string, command ...string) (*int, error) {
+	t.Helper()
+	u, err := url.Parse(server.URL)
+	assert.NoError(t, err)
+	pauses := 0
+	oldInput, oldPause := input, pause
+	input, pause = strings.NewReader(stdin), func(time.Duration) { pauses++ }
+	t.Cleanup(func() { input, pause = oldInput, oldPause })
+	args := append([]string{"cli", "--host", u.Hostname(), "--port", u.Port()}, command...)
+	return &pauses, newApp().Run(args)
+}
+
+// A request with no deadline hangs forever on a half-open connection, so every request option set must carry one.
+func TestRequestOptionsCarryATimeout(t *testing.T) {
+	assert.Greater(t, requestOptions.RequestTimeout, time.Duration(0),
+		"the package-level request options need a request timeout")
+}
+
+// postJSON builds its own options (so a request body is not carried into later calls); those must carry the
+// timeout too, or every POST is unbounded. A server that never answers proves the deadline is real.
+func TestPostJSONTimesOutOnASilentServer(t *testing.T) {
+	release := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+	}))
+	defer server.Close()
+	defer close(release)
+
+	old := requestOptions.RequestTimeout
+	requestOptions.RequestTimeout = 100 * time.Millisecond
+	t.Cleanup(func() { requestOptions.RequestTimeout = old })
+
+	started := time.Now()
+	_, err := postJSON(server.URL, map[string]string{"ddl": "x"})
+	assert.Error(t, err, "an unanswered POST must fail rather than hang")
+	assert.Less(t, time.Since(started), 10*time.Second, "the request deadline must bound the call")
+}
+
+// A failing request has nothing to let settle: the handler must return the error without sleeping first.
+func TestErrorPathsDoNotPause(t *testing.T) {
+	cases := []struct {
+		name    string
+		stdin   string
+		command []string
+	}{
+		{"delete_offsets", "y\n", []string{DELETE_OFFSETS_COMMAND}},
+		{"delete_schema_history", "y\n", []string{DELETE_SCHEMA_HISTORY_COMMAND}},
+		{"ddl_translate", "create table t (id int)\n", []string{DDL_TRANSLATE_COMMAND}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			status := http.StatusInternalServerError
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(status)
+			}))
+			defer server.Close()
+			pauses, err := runCountingPauses(t, server, tc.stdin, tc.command...)
+			assert.Error(t, err)
+			assert.Equal(t, 0, *pauses, "a failed request must not sleep before returning")
+
+			// The same command on a 2xx still settles before reporting success.
+			status = http.StatusOK
+			pauses, err = runCountingPauses(t, server, tc.stdin, tc.command...)
+			assert.NoError(t, err)
+			assert.Greater(t, *pauses, 0, "a successful request keeps its settle pause")
+		})
+	}
+}
+
 func TestActionReturnsErrorOnNon2xxStatus(t *testing.T) {
 	for _, status := range []int{400, 404, 500, 503} {
 		code := status

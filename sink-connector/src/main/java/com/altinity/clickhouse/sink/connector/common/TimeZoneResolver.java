@@ -117,9 +117,17 @@ public final class TimeZoneResolver {
         }
     }
 
-    /** The region ids this JVM knows. Empty or missing {@value #TZDATA_PROBE_ID} means no tzdata. */
+    /**
+     * The region ids this JVM knows, copied ONCE. {@link ZoneId#getAvailableZoneIds()} builds a new
+     * ~600-entry {@code HashSet} on every call, and {@link #resolve} runs once per temporal VALUE in
+     * the bind hot path, so calling it per value allocated a fresh set per cell. Empty or missing
+     * {@value #TZDATA_PROBE_ID} means no tzdata.
+     */
+    private static final Set<String> AVAILABLE_ZONE_IDS = Set.copyOf(ZoneId.getAvailableZoneIds());
+
+    /** The region ids this JVM knows, as an unmodifiable set. Empty means the JVM has no tzdata. */
     public static Set<String> availableZoneIds() {
-        return ZoneId.getAvailableZoneIds();
+        return AVAILABLE_ZONE_IDS;
     }
 
     /**

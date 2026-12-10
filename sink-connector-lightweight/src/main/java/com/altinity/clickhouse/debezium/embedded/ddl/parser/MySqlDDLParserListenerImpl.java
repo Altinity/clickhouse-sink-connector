@@ -230,6 +230,17 @@ public class MySqlDDLParserListenerImpl extends MySQLDDLParserBaseListener {
     private final Set<String> tableLevelUniqueKeyColumns = new HashSet<>();
 
     /**
+     * Columns the emitted {@code PARTITION BY} of the CREATE TABLE being parsed
+     * names (lower-cased, backticks stripped). They are kept by the column
+     * filter for the same reason as the key columns -- the emitted statement
+     * would otherwise partition by a column it never declares (Code: 47) -- but
+     * they are deliberately a SEPARATE set: a partition-key column is not a key
+     * column, so it must not be forced NOT NULL the way a
+     * {@code PRIMARY KEY} member is (Spec 06.05 §3.3).
+     */
+    private final Set<String> partitionKeyColumnNames = new HashSet<>();
+
+    /**
      * Set for a CREATE TABLE whose every column the configured column list
      * excludes, so the filter is not applied to that statement at all. A list
      * is a projection of the replicated tables: Debezium never captures a
@@ -468,6 +479,11 @@ public class MySqlDDLParserListenerImpl extends MySQLDDLParserBaseListener {
      * and reported: the lists are a projection, not a re-keying of the
      * table.</p>
      *
+     * <p>Also always true for a column the emitted {@code PARTITION BY} names
+     * ({@link #partitionKeyColumnNames}). That is a separate set because a
+     * partition column is not a key column: keeping it must not make it NOT
+     * NULL, so only this filter consults it.</p>
+     *
      * @param columnName the column name as written in the statement.
      * @return true when the column is replicated and must be emitted.
      */
@@ -482,7 +498,8 @@ public class MySqlDDLParserListenerImpl extends MySQLDDLParserBaseListener {
             return true;
         }
         return keepsColumn(clean, tableLevelPrimaryKeyColumns.contains(clean.toLowerCase())
-                || tableLevelUniqueKeyColumns.contains(clean.toLowerCase()));
+                || tableLevelUniqueKeyColumns.contains(clean.toLowerCase())
+                || partitionKeyColumnNames.contains(clean.toLowerCase()));
     }
 
     /**
@@ -508,8 +525,118 @@ public class MySqlDDLParserListenerImpl extends MySQLDDLParserBaseListener {
     }
 
     /**
+     * The column names a partition-key expression can refer to: every
+     * identifier-shaped token that is not a function call.
+     *
+     * <p>The expression is the connector's own translation of the source
+     * {@code PARTITION BY} clause, so its identifiers are source column names
+     * wrapped in the ClickHouse functions the translator emits
+     * ({@code toYear(d)}, {@code cityHash64(h)}). A token immediately followed
+     * by {@code (} is a function and is dropped; every other one is a candidate
+     * column, and {@code keepsCreateColumn} only consults the answer for a name
+     * the statement actually declares, which is what makes an operator-supplied
+     * {@code partition_by} carrying an arbitrary expression harmless.</p>
+     *
+     * @param expression the emitted partition key, or null
+     * @return the candidate column names, backticks stripped
+     */
+    static Set<String> partitionKeyColumns(String expression) {
+        Set<String> columns = new LinkedHashSet<>();
+        if (expression == null || expression.isEmpty()) {
+            return columns;
+        }
+        Matcher identifier = PARTITION_KEY_IDENTIFIER.matcher(expression);
+        while (identifier.find()) {
+            int next = identifier.end();
+            while (next < expression.length() && Character.isWhitespace(expression.charAt(next))) {
+                next++;
+            }
+            if (next < expression.length() && expression.charAt(next) == '(') {
+                continue;
+            }
+            columns.add(stripBackticks(identifier.group()));
+        }
+        return columns;
+    }
+
+    /**
+     * Collects the ClickHouse {@code PARTITION BY} expression of a CREATE TABLE
+     * from the statement's {@code PartitionDefinitionsContext} children.
+     *
+     * <p>Run BEFORE the columns are emitted, never inside the emission loop:
+     * {@link #keepsCreateColumn} has to already know which columns the emitted
+     * partition key names, or a column the column lists exclude is dropped from
+     * the CREATE and the surviving {@code PARTITION BY} then names a column the
+     * statement never declares (Code: 47 UNKNOWN_IDENTIFIER). The CREATE never
+     * lands and every later event for the table fails.</p>
+     *
+     * @param definitions the statement's top-level parse children
+     * @param partitionByColumns receives the emitted partition-key expression
+     */
+    private void collectPartitionByColumns(List<ParseTree> definitions, StringBuilder partitionByColumns) {
+        for (ParseTree tree : definitions) {
+            if (!(tree instanceof MySqlParser.PartitionDefinitionsContext)) {
+                continue;
+            }
+            for (ParseTree partitionTree : ((MySqlParser.PartitionDefinitionsContext) tree).children) {
+                if (partitionTree instanceof MySqlParser.PartitionFunctionKeyContext) {
+                    for (ParseTree partitionKeyTree : ((MySqlParser.PartitionFunctionKeyContext) partitionTree).children) {
+                        if (partitionKeyTree instanceof MySqlParser.UidListContext) {
+                            partitionByColumns.append(partitionKeyTree.getText());
+                        }
+                    }
+                } else if (partitionTree instanceof MySqlParser.PartitionFunctionHashContext) {
+                    // PARTITION BY HASH(expr) -- the column list is an
+                    // expression here, not a uid list. MySQL hashes the
+                    // expression's value; ClickHouse has no plain "hash"
+                    // function (Code: 46 UNKNOWN_FUNCTION), so the
+                    // expression is wrapped in cityHash64, which is the
+                    // same idea. A bare column keeps a stable, evenly
+                    // spread partition key.
+                    MySqlParser.ExpressionContext expression =
+                            ((MySqlParser.PartitionFunctionHashContext) partitionTree).expression();
+                    if (expression != null) {
+                        String hashed = expression.getText();
+                        log.info("Found partition hash expression: " + hashed);
+                        partitionByColumns.append("cityHash64(").append(hashed).append(")");
+                    }
+                } else if (partitionTree instanceof MySqlParser.PartitionFunctionListContext) {
+                    // PARTITION BY LIST COLUMNS(a, b) -- same uid list
+                    // shape as KEY. LIST(expr) carries a bare expression
+                    // with no column list and is left alone: it has no
+                    // ClickHouse equivalent to translate to.
+                    MySqlParser.UidListContext listColumns =
+                            ((MySqlParser.PartitionFunctionListContext) partitionTree).uidList();
+                    if (listColumns != null) {
+                        partitionByColumns.append(listColumns.getText());
+                    }
+                } else if (partitionTree instanceof MySqlParser.PartitionFunctionRangeContext) {
+                    for (ParseTree partitionFunctionRangeTree : ((MySqlParser.PartitionFunctionRangeContext) partitionTree).children) {
+                        if (partitionFunctionRangeTree instanceof MySqlParser.UidListContext) {
+                            partitionByColumns.append("(").append(partitionFunctionRangeTree.getText()).append(")");
+                        } else if (partitionFunctionRangeTree instanceof MySqlParser.PredicateExpressionContext) {
+                            // Handle function-based partitioning like PARTITION BY RANGE( YEAR(order_date) )
+                            String functionExpression = partitionFunctionRangeTree.getText();
+                            log.info("Found partition function expression: " + functionExpression);
+                            // Convert MySQL function to ClickHouse equivalent
+                            String clickhousePartition = convertMySQLPartitionFunctionToClickHouse(functionExpression);
+                            if (clickhousePartition != null && !clickhousePartition.isEmpty()) {
+                                partitionByColumns.append(clickhousePartition);
+                                log.info("Converted partition to ClickHouse format: " + clickhousePartition);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /**
      * @param clean       the column name, backticks stripped.
-     * @param isKeyColumn whether the table's identity is built from it.
+     * @param isKeyColumn whether the emitted statement names it from a key
+     *                    clause ({@code ORDER BY} or {@code PARTITION BY}), so
+     *                    it cannot be removed without making that clause
+     *                    invalid.
      * @return true when the column is replicated and must be emitted.
      */
     private boolean keepsColumn(String clean, boolean isKeyColumn) {
@@ -518,10 +645,9 @@ public class MySqlDDLParserListenerImpl extends MySQLDDLParserBaseListener {
         }
         boolean kept = this.columnFilter.keeps(this.columnFilterDatabase, this.cleanTableName, clean);
         if (!kept && isKeyColumn) {
-            log.warn("Column {}.{}.{} is part of the table's primary/sorting key, so it is replicated "
-                            + "even though {} excludes it: it is in ORDER BY, and filtering it out would "
-                            + "either reference a missing column or change which source rows collapse "
-                            + "into one. Source DDL: [{}]",
+            log.warn("Column {}.{}.{} is named by the table's ORDER BY or PARTITION BY, so it is replicated "
+                            + "even though {} excludes it: filtering it out would either reference a "
+                            + "missing column or change which source rows collapse into one. Source DDL: [{}]",
                     this.columnFilterDatabase, this.cleanTableName, clean,
                     DdlColumnFilter.COLUMN_INCLUDE_LIST + " / " + DdlColumnFilter.COLUMN_EXCLUDE_LIST,
                     this.originalSql);
@@ -1261,6 +1387,33 @@ public class MySqlDDLParserListenerImpl extends MySQLDDLParserBaseListener {
             }
         }
 
+        // The emitted PARTITION BY is resolved BEFORE the columns are emitted,
+        // and every column it names joins the key sets so the column filter
+        // cannot remove it. A CREATE that emits PARTITION BY naming a column it
+        // never declares is rejected with Code: 47 UNKNOWN_IDENTIFIER, the
+        // table never lands, and every later event for it fails. The source DDL
+        // is the authority here: MySQL itself requires the columns of its own
+        // partition key to exist in the table.
+        collectPartitionByColumns(pt, partitionByColumns);
+        if (partitionByColumns.length() == 0 && originalSql != null) {
+            try {
+                // Use the original DDL text for regex parsing (handles MySQL comments)
+                String regexPartitioning = findPartitioningOptions(originalSql);
+                if (!regexPartitioning.isEmpty()) {
+                    // Extract only the partition columns part (remove "PARTITION BY " prefix)
+                    String partitionColumns = regexPartitioning.substring("PARTITION BY ".length());
+                    partitionByColumns.append(partitionColumns);
+                    log.info("Regex fallback found partitioning: " + partitionColumns);
+                }
+            } catch (Exception e) {
+                log.warn("Regex fallback for partition parsing failed: " + e.getMessage());
+            }
+        }
+        partitionKeyColumnNames.clear();
+        for (String partitionColumn : partitionKeyColumns(partitionByColumns.toString())) {
+            partitionKeyColumnNames.add(partitionColumn.toLowerCase());
+        }
+
         // Always emit CREATE TABLE IF NOT EXISTS. The ClickHouse side is a
         // replica of the source table, so a CREATE for a table that is already
         // present is a no-op by definition. A bare CREATE TABLE made replay of
@@ -1273,7 +1426,11 @@ public class MySqlDDLParserListenerImpl extends MySQLDDLParserBaseListener {
 
             if (tree instanceof TableNameContext) {
                 this.tableName = tree.getText();
-                this.cleanTableName = Utils.extractPlainTableName(this.tableName);
+                // The SAME clean-name extraction as enterAlterTable: splitting on
+                // every dot gave `1` for the table `t.1` of `` `db`.`t.1` ``, so
+                // the column filter decided one thing on CREATE and another on
+                // the ALTER that followed it.
+                this.cleanTableName = parseTableRef(this.tableName).table;
                 // A column list that matches NO column of this table would
                 // leave a CREATE with an empty column set, which cannot be
                 // translated at all: the sorting-key policy refuses it, and a
@@ -1291,14 +1448,16 @@ public class MySqlDDLParserListenerImpl extends MySQLDDLParserBaseListener {
                             DdlColumnFilter.COLUMN_INCLUDE_LIST, DdlColumnFilter.COLUMN_EXCLUDE_LIST,
                             this.columnFilterDatabase, this.cleanTableName, this.originalSql);
                 }
-                // If tableName already includes the database name, don't include database name in the query.
-                if (tableName.contains(".")) {
-                    // Split tableName into databaseName and tableName
-                    String[] tableNameSplit = tableName.split("\\.");
-                    this.query.append("`").append(this.databaseName).append("`").append(".").append(tableNameSplit[1]);
-                } else {
-                    this.query.append("`").append(databaseName).append("`").append(".").append(tree.getText());
-                }
+                // The table's OWN qualifier wins over the session database, the
+                // same way ALTER/DROP/TRUNCATE/RENAME already resolve it
+                // (Spec 06.04 section 3.4): `CREATE TABLE db2.t` created db1.t
+                // while the following `ALTER TABLE db2.t` targeted db2.t, so the
+                // ALTER failed with Code: 60 UNKNOWN_TABLE and stopped the
+                // stream. The qualifier also goes through the destination chain
+                // (prefix / schema suffix / override map) so a prefixed target
+                // database is not named as `db2`.
+                TableRef created = parseTableRef(this.tableName);
+                this.query.append(qualified(targetDatabase(created.database), created, true));
 
                 // If it's ReplicatedReplacingMergeTree, add ON CLUSTER {cluster} to the query.
                 boolean isReplicatedReplacingMergeTree = config.getBoolean(ClickHouseSinkConnectorConfigVariables
@@ -1353,74 +1512,6 @@ public class MySqlDDLParserListenerImpl extends MySQLDDLParserBaseListener {
                         }
                     }
                 }
-            } else if (tree instanceof MySqlParser.PartitionDefinitionsContext) {
-                for (ParseTree partitionTree: ((MySqlParser.PartitionDefinitionsContext) tree).children) {
-                    if (partitionTree instanceof MySqlParser.PartitionFunctionKeyContext) {
-                        for (ParseTree partitionKeyTree: ((MySqlParser.PartitionFunctionKeyContext) partitionTree).children) {
-                            if (partitionKeyTree instanceof MySqlParser.UidListContext) {
-                                String partitionColumn = partitionKeyTree.getText();
-                                partitionByColumns.append(partitionColumn);
-                            }
-                        }
-                    } else if (partitionTree instanceof MySqlParser.PartitionFunctionHashContext) {
-                        // PARTITION BY HASH(expr) -- the column list is an
-                        // expression here, not a uid list. MySQL hashes the
-                        // expression's value; ClickHouse has no plain "hash"
-                        // function (Code: 46 UNKNOWN_FUNCTION), so the
-                        // expression is wrapped in cityHash64, which is the
-                        // same idea. A bare column keeps a stable, evenly
-                        // spread partition key.
-                        MySqlParser.ExpressionContext expression =
-                                ((MySqlParser.PartitionFunctionHashContext) partitionTree).expression();
-                        if (expression != null) {
-                            String hashed = expression.getText();
-                            log.info("Found partition hash expression: " + hashed);
-                            partitionByColumns.append("cityHash64(").append(hashed).append(")");
-                        }
-                    } else if (partitionTree instanceof MySqlParser.PartitionFunctionListContext) {
-                        // PARTITION BY LIST COLUMNS(a, b) -- same uid list
-                        // shape as KEY. LIST(expr) carries a bare expression
-                        // with no column list and is left alone: it has no
-                        // ClickHouse equivalent to translate to.
-                        MySqlParser.UidListContext listColumns =
-                                ((MySqlParser.PartitionFunctionListContext) partitionTree).uidList();
-                        if (listColumns != null) {
-                            partitionByColumns.append(listColumns.getText());
-                        }
-                    } else if (partitionTree instanceof MySqlParser.PartitionFunctionRangeContext) {
-                        for (ParseTree partitionFunctionRangeTree: ((MySqlParser.PartitionFunctionRangeContext) partitionTree).children) {
-                            if (partitionFunctionRangeTree instanceof MySqlParser.UidListContext) {
-                                partitionByColumns.append("(").append(partitionFunctionRangeTree.getText()).append(")");
-                            } else if (partitionFunctionRangeTree instanceof MySqlParser.PredicateExpressionContext) {
-                                // Handle function-based partitioning like PARTITION BY RANGE( YEAR(order_date) )
-                                String functionExpression = partitionFunctionRangeTree.getText();
-                                log.info("Found partition function expression: " + functionExpression);
-                                // Convert MySQL function to ClickHouse equivalent
-                                String clickhousePartition = convertMySQLPartitionFunctionToClickHouse(functionExpression);
-                                if (clickhousePartition != null && !clickhousePartition.isEmpty()) {
-                                    partitionByColumns.append(clickhousePartition);
-                                    log.info("Converted partition to ClickHouse format: " + clickhousePartition);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // If ANTLR parser didn't find partition columns, try regex as fallback
-        if (partitionByColumns.length() == 0 && originalSql != null) {
-            try {
-                // Use the original DDL text for regex parsing (handles MySQL comments)
-                String regexPartitioning = findPartitioningOptions(originalSql);
-                if (!regexPartitioning.isEmpty()) {
-                    // Extract only the partition columns part (remove "PARTITION BY " prefix)
-                    String partitionColumns = regexPartitioning.substring("PARTITION BY ".length());
-                    partitionByColumns.append(partitionColumns);
-                    log.info("Regex fallback found partitioning: " + partitionColumns);
-                }
-            } catch (Exception e) {
-                log.warn("Regex fallback for partition parsing failed: " + e.getMessage());
             }
         }
 
@@ -1811,16 +1902,91 @@ public class MySqlDDLParserListenerImpl extends MySQLDDLParserBaseListener {
 
     /**
      * The destination database a statement's table lives in: the table's
-     * explicit database qualifier (through {@code clickhouse.database.override.map}
-     * when it lists it) -- the session {@link #databaseName} ONLY when the
-     * reference is unqualified. In replication-history mode every table lives
-     * in the configured history database, so the qualifier is ignored there.
+     * explicit database qualifier, resolved through the SAME chain the record
+     * path resolves a table's database with
+     * ({@link #destinationDatabase(String)}) -- the session
+     * {@link #databaseName} ONLY when the reference is unqualified. In
+     * replication-history mode every table lives in the configured history
+     * database, so the qualifier is ignored there.
      */
     private String targetDatabase(String explicitDatabase) {
         if (explicitDatabase == null || explicitDatabase.isEmpty() || isReplicationHistoryEnabled()) {
             return this.databaseName;
         }
-        return overrideDatabaseName(explicitDatabase);
+        return destinationDatabase(explicitDatabase);
+    }
+
+    /**
+     * Maps a SOURCE database name to the database its tables are mirrored in,
+     * applying the same chain the record path applies
+     * ({@code ClickHouseBatchWriter.resolveDatabaseName} and
+     * {@code DebeziumChangeEventCapture.getDatabaseName}):
+     * {@code clickhouse.common.database.prefix}, then the
+     * {@code clickhouse.database.schema.suffix} template, then
+     * {@code clickhouse.database.override.map} -- checked against the fully
+     * transformed name first and the raw source name second, exactly as the
+     * writer does.
+     *
+     * <p>Without this, a statement naming its own database
+     * ({@code ALTER TABLE db2.t ...}) emitted {@code db2.t} while the record
+     * path wrote that same table into {@code pre_db2}, so the ALTER failed
+     * with Code: 81 UNKNOWN_DATABASE and, being non-retryable, stopped
+     * replication for every table on the host.</p>
+     *
+     * @param sourceDatabase a database name as the SOURCE wrote it
+     * @return the destination database name
+     */
+    String destinationDatabase(String sourceDatabase) {
+        if (sourceDatabase == null || sourceDatabase.isEmpty()) {
+            return this.databaseName;
+        }
+        if (isReplicationHistoryEnabled()) {
+            return this.databaseName;
+        }
+        String source = stripBackticks(sourceDatabase);
+        if (source == null || source.isEmpty()) {
+            return this.databaseName;
+        }
+        String prefix = this.config == null ? null : this.config.getString(
+                ClickHouseSinkConnectorConfigVariables.CLICKHOUSE_COMMON_DATABASE_PREFIX.toString());
+        String name = Utils.applyDatabasePrefix(source, prefix);
+        name = name + resolvedDatabaseSchemaSuffix(source);
+        if (sourceToDestinationMap != null) {
+            // The writer checks the fully transformed name first, then the raw
+            // source name (ClickHouseBatchWriter.resolveDatabaseName).
+            if (sourceToDestinationMap.containsKey(name)) {
+                return sourceToDestinationMap.get(name);
+            }
+            if (sourceToDestinationMap.containsKey(source)) {
+                return sourceToDestinationMap.get(source);
+            }
+        }
+        return name;
+    }
+
+    /**
+     * The {@code clickhouse.database.schema.suffix} the record path appends to
+     * a database name, with the template's {@code {{ schema }}} resolved.
+     *
+     * <p>{@code DebeziumChangeEventCapture.getDatabaseName} resolves the
+     * placeholder from {@code Utils.extractSchemaFromTopic(topic)}, and the
+     * MySQL topic format is {@code {topic.prefix}.{database}.{table}}, so for
+     * this MySQL listener the schema IS the source database name. The suffix is
+     * therefore a pure function of the configuration and the source database,
+     * which is why an explicitly qualified table can be resolved per name.</p>
+     *
+     * @param sourceDatabase the database name as the SOURCE wrote it
+     * @return the resolved suffix, or {@code ""} when the option is off
+     */
+    private String resolvedDatabaseSchemaSuffix(String sourceDatabase) {
+        if (this.config == null
+                || !this.config.getBoolean(ClickHouseSinkConnectorConfigVariables
+                        .CLICKHOUSE_DATABASE_SCHEMA_SUFFIX.toString())) {
+            return "";
+        }
+        String template = this.config.getString(ClickHouseSinkConnectorConfigVariables
+                .CLICKHOUSE_COMMON_SCHEMA_TEMPLATE.toString());
+        return Utils.resolveSchemaTemplate(template, sourceDatabase);
     }
 
     /** {@code database.table} for ClickHouse; the table keeps the quoting it was written with. */
@@ -3594,7 +3760,7 @@ public class MySqlDDLParserListenerImpl extends MySQLDDLParserBaseListener {
      */
     private String renameSideQualifiedName(String sourceName) {
         TableRef side = parseTableRef(sourceName);
-        String database = side.database == null ? this.databaseName : overrideDatabaseName(side.database);
+        String database = side.database == null ? this.databaseName : targetDatabase(side.database);
         return qualified(database, side, false);
     }
 

@@ -150,7 +150,7 @@ setting `module.args` raises `NameError`. The unit tests set it by hand.
 | `--virtual_columns` | list (`nargs='+'`) | `` `_sign` `_version` `is_deleted` `_is_deleted` `` (backticked) | Names excluded from the INSERT column list and the input structure. The match is on the backticked spelling. It applies only to column dicts not marked `source_column`, i.e. the bookkeeping columns the regexp translator lists; a MySQL column from the ANTLR translator is always loaded (§3.7.1). | only for regexp-translated tables |
 | `--mysqlshell` | flag | False | Selects the MySQL Shell layout. Without it the mydumper layout is used. | yes; mydumper mode fails the zstd assertion (D-13.04-14) |
 | `--rmt_delete_support` | flag | False | `ReplacingMergeTree(_version, is_deleted)` plus an `is_deleted UInt8 DEFAULT 0` column. Without the flag: `ReplacingMergeTree(_version)` plus `_sign Int8 DEFAULT 1`. | yes |
-| `--clickhouse_datetime_timezone` | str | `None` | Appends `,'<tz>'` to every `DateTime64(p)` from DATETIME/TIMESTAMP (ANTLR only). Not used by the `--data_only` re-parse. | schema phase only |
+| `--clickhouse_datetime_timezone` | str | `None` | Appends `,'<tz>'` to every `DateTime64(p)` from DATETIME/TIMESTAMP (ANTLR only). Not used by the `--data_only` re-parse. **Target column type only**: it never decides the zone `input()` parses the dump's `TIMESTAMP` text in — that zone is the dump's own (§3.9, D-13.04-43). | schema phase only |
 | `--source_timezone` | str | `None` | IANA region name (`Area/Location`, or `UTC`) of the zone the source MySQL server stored the dump's `TIMESTAMP` text in, i.e. the connector's `database.connectionTimeZone`. Checked by `validate_timezone`, the rule the checksum tools' `--source_timezone` uses. Required on every run (exit 2 without it, §3.9); when the dump records a zone, the flag must name the same zone or the load is refused. | both layouts; resolved before any DDL |
 | `--binary_handling_mode` | `bytes`/`base64`/`hex` | `base64` | Mirror of the streaming connector's `binary.handling.mode`; set it to the value of the connector that streams into the tables when that connector runs a non-default mode. Selects how binary/varbinary/blob values of a MySQL Shell dump are rendered: base64 text, lower-case hex or upper-case hex. BIT and spatial values are hex under every mode (§3.7.1). The default is the connector's own default (base64, Spec 07.05 §3.2) and the checksum tools' default (Spec 11.02 §3.6), so a dump, the stream into the same tables and a checksum of them agree with no flags. | mysqlshell path |
 | `--persist_raw_bytes` | flag | False | Mirror of the connector's `persist.raw.bytes`: load the decoded bytes instead of lower-case hex (binary types only under `--binary_handling_mode bytes`; BIT and spatial always) | mysqlshell path |
@@ -215,12 +215,15 @@ Glob results are unsorted, in filesystem order, so table and chunk order are not
 1. A root logger handler is set up (INFO, stdout, format
    `%(asctime)s - %(name)s - %(threadName)s - %(levelname)s - %(message)s`). Arguments are parsed.
 2. Credentials (§3.3).
-3. Dependency checks, both of them `assert`s (L637-640/P605-608):
+3. Dependency checks (`check_dependencies`), explicit `RuntimeError`s, never `assert`s:
    - `check_program_exists('clickhouse-client')` (runs `/usr/bin/which`).
-   - `zstd` is checked only when `--mysqlshell` is set (`check_dependencies`). The old
+   - `zstd` is checked only when `--mysqlshell` is set. The old
      `assert args.mysqlshell and check_program_exists('zstd')` was false whenever `--mysqlshell` was absent, so
      the mydumper mode always stopped with `AssertionError: zstd should be in the PATH for util.dumpSchemas load`
-     (D-13.04-14, fixed by D-13.04-39). Under `python -O` both checks still disappear.
+     (D-13.04-14, fixed by D-13.04-39).
+   `assert` was itself the defect: an assertion is stripped under `python -O`, so the run continued and failed
+   later, inside the pipeline, with an error that named no missing program. The same rule the sibling
+   `mysql_dumper.py` states ("explicit checks, not assert").
 4. If not `--data_only`: `load_schema(dry_run=--dry_run, datetime_timezone=--clickhouse_datetime_timezone)`
    returns `(unix_tz, schema_map)`.
 5. If not `--schema_only`: if the schema phase was skipped, `load_schema(..., dry_run=True)` re-parses the
@@ -420,9 +423,10 @@ ambient zone of the load (`TZ`, `use_client_time_zone`) — §3.9.
 
 ### 3.8 Data phase, mydumper layout (`load_data`, L408-441 / P409-441)
 
-1. When `--mysqlshell` is set, `load_data` first calls `load_data_mysqlshell` and does **not return**
-   (L410-411/P411-412). It then runs the mydumper loop below over `*-schema.sql.gz`. That loop is empty for a
-   MySQL Shell dump, but loads twice if both layouts share the directory.
+1. When `--mysqlshell` is set, `load_data` calls `load_data_mysqlshell` and **returns its result**. It used to
+   fall through into the mydumper loop below over `*-schema.sql.gz`: that loop is empty for a MySQL Shell dump,
+   so the first caller shape was harmless, but a directory holding both layouts loaded every table twice. The
+   loader now dispatches to exactly one layout.
 2. The loop is sequential (no threads). For each schema file it prints the file path to **stdout** with
    `print`, then for each `.dat.gz` file:
 
@@ -483,8 +487,19 @@ of 100 applies).
 - **Resolution with `--source_timezone` (FM-13.04-27).** The zone is decided once, before any DDL, by
   `get_unix_timezone_from_mysql_timezone(timezone, source_timezone)`. Nothing else chooses a zone:
   - The dump records a zone and no flag is given: the recorded zone (`UTC` for `tzUtc: true`).
-  - The dump records a zone and the flag names the same zone: that zone. A flag naming a different zone is
-    refused, and the error names both values.
+  - The dump records a zone and the flag names the same zone: that zone.
+  - **The dump zone came from `tzUtc: true` and the flag names a different zone: the recorded `UTC` zone, and the
+    flag is accepted.** `--source_timezone` is the CONNECTOR's zone (`database.connectionTimeZone`), which is the
+    zone a zone-less `DATETIME` wall clock belongs to; it is not the zone of the dump's `TIMESTAMP` text, because
+    MySQL Shell forces `SET TIME_ZONE = '+00:00'` on its dump sessions whatever the connector's zone is. A
+    non-UTC connector against a `tzUtc` dump is therefore the normal case, not a contradiction
+    (`dump_timezone_and_kind` returns `dump_utc=True` and `get_unix_timezone_from_mysql_timezone` skips the
+    equality check; `load_timezone` still uses the flag for the load session's `TZ`, which is what a zone-less
+    target column parses `DATETIME` text in). Before this, every `ch-mysql-resync patch` of a non-UTC deployment
+    was refused, so the tool could not repair any non-UTC table.
+    Tests: `db_load/tests/test_timezone_and_resync_fixes.py`.
+  - A dump that merely RECORDS a zone (mydumper's `SET TIME_ZONE`) and a flag naming a different zone: refused,
+    and the error names both values. One of the two is then wrong, and loading either way shifts every `TIMESTAMP`.
   - The dump records no zone (`@.json` missing or without `tzUtc`; a mydumper dump without `SET TIME_ZONE`; or
     `None`, empty or `SYSTEM`) and the flag is given: the flag's zone, after `validate_timezone` (an IANA region
     name or `UTC`, the checksum tools' rule). This is the only way a zone comes from the flag alone.
@@ -504,10 +519,14 @@ of 100 applies).
     layouts).
 - **Application.** The resolved zone is exported as `TZ` in the shell command and clickhouse-client runs with
   `--use_client_time_zone 1`, but the parse no longer depends on either: the `input()` declaration of a `TIMESTAMP`
-  field carries the zone itself. `timestamp_input_datatype(datatype, timezone)` (`clickhouse_loader.py`, both
-  copies) turns the translator's zone-less `DateTime64(p)` into `DateTime64(p, '<timezone>')` — the zone resolved
-  from the dump or `--source_timezone`. A declaration that already names a zone is kept unchanged, so
-  `--clickhouse_datetime_timezone` still decides that one. Measured: a zone-less declaration parses the same
+  field carries the zone itself. `timestamp_input_datatype(datatype, timezone)` (`clickhouse_loader.py`) turns
+  the translator's `DateTime64(p)` into `DateTime64(p, '<timezone>')` — the zone resolved from the dump or
+  `--source_timezone`. **A zone the schema translator added from `--clickhouse_datetime_timezone` is a *target*
+  decision and is replaced by the dump zone for the parse**; only the precision of the declaration (and a
+  `Nullable` wrapper) is carried over, so `DateTime64(6,'America/Chicago')` is parsed as `DateTime64(6, '<dump
+  zone>')` and `DateTime('<zone>')` as `DateTime('<dump zone>')`. The flag cannot decide the parse zone: a
+  `tzUtc: true` dump writes its `TIMESTAMP` text in UTC whatever the flag says (§3.3), so keeping the flag's zone
+  would move every instant by that zone's offset (D-13.04-43). Measured: a zone-less declaration parses the same
   UTC text as UTC+0 under `TZ=UTC`, one hour earlier under `TZ=Europe/London` in summer and one hour later under
   `TZ=America/Chicago`, while the pinned declaration parses it identically under all three (D-13.04-37). This
   closes the §5.2 item 11 gap for `input()` parsing. DATETIME values travel as `String` and are converted by the
@@ -1475,7 +1494,8 @@ Python. No database was contacted: driver connections, `clickhouse-client` and `
   - **Test**: `db_load/tests/test_loader_timestamp_input_zone.py` — the emitted structure names the resolved zone,
     and `clickhouse local` stores the same instant under `TZ=UTC`, `America/Chicago` and `Europe/London`, while a
     zone-less declaration does not.
-  - **FIXED**: D-13.04-37 (this change).
+  - **FIXED**: D-13.04-37 (this change). A related failure mode, where the *target* column's zone leaked into the
+    declaration instead of the ambient zone, is D-13.04-43.
 
 Summary: 28 failure modes, 16 DEFECT, 17 GAP (FM-13.04-9 fixed by D-13.04-33; FM-13.04-27 fixed by D-13.04-36; FM-13.04-41 fixed by D-13.04-37).
 
@@ -1521,9 +1541,10 @@ Summary: 28 failure modes, 16 DEFECT, 17 GAP (FM-13.04-9 fixed by D-13.04-33; FM
 | D-13.04-34 | S1 | both | `db_load/clickhouse_loader.py` (`mysqlshell_column_expression`, `datetime_clamp_expression`); same in `ch_sink_tools/db_load/clickhouse_loader.py` | reproduced end to end (a snapshot verified by the checksum driver: two tables differed only in a DATETIME(6) column holding `9999-12-31 23:59:59` style open-ended values, loaded as `2299-12-31 00:00:00.000000` and, with a zone shift, `2299-12-31 05:59:00.000000`, while the connector's replicas of the same tables matched); offline `clickhouse local` 24.8 keeps `2299-12-31 23:59:59.999999` and moves below-range values parsed in America/Chicago to `1900-01-01 06:00:00` UTC | FIXED: a DATETIME field of the dump is saturated as the connector saturates it: at or above `2299-12-31 23:59:59` the instant `2299-12-31 23:59:59` UTC, below `1900-01-01 00:00:00.000001` the instant `1900-01-01 00:00:00` UTC (the connector's `DataTypeRange.DATETIME64_MIN/MAX`, the checksum tools' `DATETIME_MIN/DATETIME_MAX`), cast to the target table's own column type (read from `system.columns`) so neither `--clickhouse_datetime_timezone` nor the server zone moves the instant; in-range values are cast as before (§3.7.1). (The first version cast to the loader's own translation; for a `--data_only` load into a table created elsewhere, such as the resync scratch table, that moved in-range values by the server zone, caught end to end by `tests_e2e/mysql/test_mysql_04_resync.py::test_unlogged_change_is_reported_then_repaired_by_resync`.) Test: `test_loader_datetime_clamp.py` (both copies; the loader's own INSERT executed in `clickhouse local` under UTC and America/Chicago, with and without a column zone). Was: the text went to ClickHouse, which saturated to another value, so a loaded table could never verify equal to MySQL for such rows and differed from what streaming writes. |
 | D-13.04-35 | S1 | both | `db_load/clickhouse_loader.py` (`mysqlshell_column_expression`, `time_text_expression`); same in `ch_sink_tools/db_load/clickhouse_loader.py` | observed on a real replica: one TIME column held 2.69 M rows `01:15:00` from the initial load and 97 K rows `01:15:00.000000` streamed afterwards, and the snapshot verified by the job driver reported every row of such a table DIFFERENT; offline the loader stored the MySQL Shell text unchanged | FIXED: a TIME field of the dump is written into its String column as the connector's `MicroTimeConverter.convert` formats it (`[-]HH:MM:SS.ffffff`, six fraction digits, sign kept, hours unbounded): the fraction is padded to six digits, NULL stays NULL, a non-String target is left alone (§3.7.1). The checksum tools and the connector are unchanged. Tests: `test_loader_time_text.py` (both copies, the loader's INSERT in `clickhouse local`); e2e `tests_e2e/mysql/test_mysql_03_snapshot.py::test_loaded_values_equal_the_streamed_values[ledger]`, `::test_production_job_matches_the_loaded_snapshot`. Was: the dump text (`01:15:00`, `12:00:00.500`) was stored as is. |
 | D-13.04-36 | S3 | both | `ch_sink_tools/db/checksum_common.py` (`get_unix_timezone_from_mysql_timezone`); `db_load/clickhouse_loader.py` (`load_schema`, `load_schema_mysqlshell`, `main`); same in `ch_sink_tools/db_load/clickhouse_loader.py` | code-read: the undeterminable branch logged a WARNING and returned `UTC`, so a dump with no recorded zone loaded `TIMESTAMP` as UTC whatever the source server stored | FIXED: no implicit zone. A recorded zone is used and must match `--source_timezone` when one is given; an undeterminable zone is refused before any DDL unless `--source_timezone` names it (FM-13.04-27, §3.9). Tests: `test_loader_dump_zone_refusal.py`, `test_loader_s1_fixes.py::TestDumpTimezoneMapping`, `::TestMysqlShellDumpTimezone`. Was: `UTC` fallback. |
-| D-13.04-37 | S1 | both | `db_load/clickhouse_loader.py` (`load_data_mysqlshell` structure build, `timestamp_input_datatype`); same in `ch_sink_tools/db_load/clickhouse_loader.py` | reproduced with `clickhouse local` on the UTC text `2018-04-05 20:44:35.772929` (April) and `2018-12-01 00:18:03.545683` (December): the zone-less declaration `\`ts\`  Nullable( DateTime64(6))` stores `1522961075772929`/`1543623483545683` under `TZ=UTC`, `1522957475772929`/`1543623483545683` under `TZ=Europe/London` (April one hour early, December exact) and `1522979075772929`/`1543645083545683` under `TZ=America/Chicago` (five and six hours late); the pinned `DateTime64(6, 'UTC')` stores `1522961075772929`/`1543623483545683` under all three | FIXED: a `TIMESTAMP` field is declared with the zone the loader resolved from the dump or `--source_timezone` (`DateTime64(p, '<zone>')`), so the parsed instant no longer follows the ambient zone of the load; a declaration that already names a zone (`--clickhouse_datetime_timezone`) is kept. Test `test_loader_timestamp_input_zone.py` (structure + `clickhouse local` values under three ambient zones; mutation-checked — the fix reverted makes 5 of its 17 tests fail). Was: zone-less `DateTime64(p)`, so every `TIMESTAMP` of a load followed the load's ambient zone (FM-13.04-41). |
+| D-13.04-37 | S1 | both | `db_load/clickhouse_loader.py` (`load_data_mysqlshell` structure build, `timestamp_input_datatype`); same in `ch_sink_tools/db_load/clickhouse_loader.py` | reproduced with `clickhouse local` on the UTC text `2018-04-05 20:44:35.772929` (April) and `2018-12-01 00:18:03.545683` (December): the zone-less declaration `\`ts\`  Nullable( DateTime64(6))` stores `1522961075772929`/`1543623483545683` under `TZ=UTC`, `1522957475772929`/`1543623483545683` under `TZ=Europe/London` (April one hour early, December exact) and `1522979075772929`/`1543645083545683` under `TZ=America/Chicago` (five and six hours late); the pinned `DateTime64(6, 'UTC')` stores `1522961075772929`/`1543623483545683` under all three | FIXED: a `TIMESTAMP` field is declared with the zone the loader resolved from the dump or `--source_timezone` (`DateTime64(p, '<zone>')`), so the parsed instant no longer follows the ambient zone of the load. (The first version kept a declaration that already named a zone — `--clickhouse_datetime_timezone` — which let the TARGET column's zone decide the parse; fixed by D-13.04-43.) Test `test_loader_timestamp_input_zone.py` (structure + `clickhouse local` values under three ambient zones; mutation-checked — reverting the fix fails 28 of its 45 tests). Was: zone-less `DateTime64(p)`, so every `TIMESTAMP` of a load followed the load's ambient zone (FM-13.04-41). |
 | D-13.04-38 | S1 | both | `ch_sink_tools/db_load/clickhouse_loader.py` (`load_data_mysqlshell`, `truncate_table_statement`); same through `db_load/clickhouse_loader.py` | reproduced offline (`truncate table <mysql source schema>.<table>` with a differently named target database) | FIXED: `--truncate_tables` runs ``TRUNCATE TABLE `<clickhouse_database>`.`<table>` `` and never names the MySQL source schema. Tests: `sink-connector/python/db_load/tests/test_loader_d2_fixes.py::TestTruncateTargetsClickHouseDatabase`. |
 | D-13.04-39 | S2 | both | `ch_sink_tools/db_load/clickhouse_loader.py` (`check_dependencies`) | reproduced offline (`assert args.mysqlshell and check_program_exists('zstd')` is false for every mydumper run) | FIXED: `zstd` is required only with `--mysqlshell`. Tests: `sink-connector/python/db_load/tests/test_loader_d2_fixes.py::TestCheckDependencies`. |
 | D-13.04-40 | S1 | both | `ch_sink_tools/db_load/clickhouse_loader.py` (`mydumper_csv_unescape_filter`, `load_data`) | reproduced offline (a field ending in an escaped backslash, then the closing quote, was rewritten by the old `sed` into a doubled quote) | FIXED: the mydumper escapes are read as backslash pairs from left to right, so an escaped backslash followed by a quote keeps its closing quote; an escaped quote becomes a doubled quote and an escaped apostrophe becomes an apostrophe only when its backslash is not itself escaped. Tests: `sink-connector/python/db_load/tests/test_loader_d2_fixes.py::TestMydumperCsvUnescape`. |
 | D-13.04-41 | S3 | both | `ch_sink_tools/db_load/clickhouse_loader.py` (`load_schema_mysqlshell`) | reproduced offline (empty dump directory: `TypeError: cannot unpack non-iterable NoneType object`) | FIXED: raises `FileNotFoundError` naming the searched wildcard. Tests: `sink-connector/python/db_load/tests/test_loader_d2_fixes.py::TestNoSchemaFiles`. |
 | D-13.04-42 | S3 | both | `ch_sink_tools/db_load/clickhouse_loader.py` (`wait_for_loads`, `load_data_mysqlshell`) | reproduced offline (all queued chunks still ran after the first failure) | FIXED: the first failure cancels every queued load and is raised at once; running loads finish. Tests: `sink-connector/python/db_load/tests/test_loader_d2_fixes.py::TestWaitForLoads`. |
+| D-13.04-43 | S1 | both | `ch_sink_tools/db_load/clickhouse_loader.py` (`timestamp_input_datatype`) | reproduced end to end: a `tzUtc: true` MySQL Shell dump loaded with `--clickhouse_datetime_timezone America/Chicago` loaded 0 of 8 `TIMESTAMP` values equal to their `DATETIME` twin, while the same load without the flag matched 8 of 8; offline `clickhouse local` 24.8.14 stores the UTC text `2026-03-08 07:59:59` as `1772974799` under a `DateTime64(0,'America/Chicago')` declaration instead of `1772956799` (18 000 s = 5 h late) | FIXED: `--clickhouse_datetime_timezone` is a *target* column decision only. The `input()` declaration is parsed in the zone the loader resolved from the dump or `--source_timezone`, so a zone the schema translator stamped onto the declaration (`DateTime64(p, '<flag zone>')`, `DateTime('<flag zone>')`, `Nullable(...)` around either) is replaced by that zone; the precision `p` and the `Nullable` wrapper are preserved. `DATETIME` columns never passed through this function — their text travels as `String` and is cast into the target column — which is why the `DATETIME` side of the same load was correct. Tests: `test_loader_timestamp_input_zone.py` (declaration table over every shape, the `tzUtc` dump structure, and `clickhouse local` values under three ambient zones), `specs/hypothesis/test_timestamp_input_zone.py`. Was: `timestamp_input_datatype` returned any declaration that already named a zone unchanged, so the target column's zone was used to parse the dump's text and every `TIMESTAMP` instant moved by the CST/CDT offset. |

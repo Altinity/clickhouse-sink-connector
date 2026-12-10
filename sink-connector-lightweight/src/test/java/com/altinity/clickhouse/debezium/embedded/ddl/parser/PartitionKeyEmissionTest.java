@@ -246,6 +246,35 @@ public class PartitionKeyEmissionTest {
         assertEquals(null, MySqlDDLParserListenerImpl.parenIfCommaList(null));
     }
 
+    /**
+     * A column the emitted {@code PARTITION BY} names survives the column
+     * filter, because the alternative is a CREATE ClickHouse rejects.
+     *
+     * <p>With {@code column.exclude.list} covering the partition column, the
+     * filter used to drop it from the column list while the surviving
+     * {@code PARTITION BY} still named it: {@code Code: 47 UNKNOWN_IDENTIFIER},
+     * the CREATE never lands, and every later event for the table fails with
+     * it. The column is not a KEY column, so it must be kept without being
+     * forced NOT NULL.</p>
+     */
+    @Test
+    public void partitionColumnSurvivesTheColumnFilter() {
+        HashMap<String, String> props = new HashMap<>();
+        props.put("column.exclude.list", "t.d");
+        MySQLDDLParserService filtered = new MySQLDDLParserService(
+                new ClickHouseSinkConnectorConfig(ZoneFixtures.withZones(props)), "db");
+
+        StringBuffer out = new StringBuffer();
+        filtered.parseSql("CREATE TABLE t (id INT, d DATE) PARTITION BY RANGE(YEAR(d)) "
+                + "(PARTITION p0 VALUES LESS THAN (2000))", "t", out);
+        String emitted = out.toString().trim();
+
+        assertTrue(emitted.contains("PARTITION BY"), emitted);
+        assertTrue(emitted.contains("d Nullable(Date32)"),
+                "the partition column must stay declared, or PARTITION BY names a column the CREATE lacks: "
+                        + emitted);
+    }
+
     /** {@code namesNullableColumn} looks at identifiers, not at function names. */
     @Test
     public void namesNullableColumnFindsOnlyRealColumns() {

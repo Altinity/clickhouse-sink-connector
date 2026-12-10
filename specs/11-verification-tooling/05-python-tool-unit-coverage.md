@@ -58,6 +58,23 @@ offset to a fixed-offset zone, a named zone to itself, and `+00:00` to `UTC`; it
 unmatched offset and never falls back to `UTC` (FM-13.04-27). A dump that records no zone needs
 `--source_timezone`, and a flag that differs from the recorded zone is refused.
 
+The two zones are distinct. `--source_timezone` is the CONNECTOR's zone (its
+`database.connectionTimeZone`); a MySQL Shell dump with `tzUtc: true` (the
+default) always records `+00:00` because MySQL Shell forces
+`SET TIME_ZONE = '+00:00'` on its dump sessions. A non-UTC connector against
+such a dump is the normal case, not a contradiction: the recorded `+00:00`
+decides how the dump's TIMESTAMP text is read, and the flag decides the zone
+of the load session (`export TZ` + `--use_client_time_zone 1`, the zone a
+zone-less `DateTime64` target parses its DATETIME text in) and the target
+column's zone. It never decides the zone `input()` parses TIMESTAMP text in:
+`timestamp_input_datatype` replaces any zone the translator stamped on the
+declaration with the dump's own (spec 13.04 D-13.04-43). Only a dump that merely
+RECORDS a zone (mydumper's `SET TIME_ZONE`) still refuses a disagreeing flag,
+and a `tzUtc: false` dump records nothing, so there the flag is the only
+evidence. The `tzUtc` helpers must not call each other, and a dump without a
+readable `@.json` logs a WARNING naming the missing file before the refusal
+(`test_timezone_and_resync_fixes.py`).
+
 ### 3.4 MySQL→ClickHouse DDL translation preserves the shape
 `convert_to_clickhouse_table_antlr` maps `DATETIME(p)`/`TIMESTAMP` to
 `DateTime64`, preserves `DECIMAL(p,s)` precision/scale, emits a

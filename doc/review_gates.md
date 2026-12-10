@@ -81,7 +81,11 @@ fall short. A non-squash commit may also attest the count the counter of its
 own time produced: refining what counts as a site never invalidates a commit
 that was already published under the earlier rule. Commit 642b448058 stopped
 counting a Kubernetes ConfigMap's embedded configuration file as one site, so a
-commit that attested that older count keeps passing. When a commit adding
+commit that attested that older count keeps passing — but only that commit and
+its ancestors do. The allowance is scoped by ancestry (`LEGACY_COUNTER_REFINED_SHA`
+in `scripts/review_gates.py`), so a commit made after the refinement must attest
+the count the refined counter produces; otherwise a counter regression would
+pass silently. When a commit adding
 warned sites has already been published to a shared branch without a valid
 trailer, a strict descendant commit may attest it without rewriting history:
 

@@ -53,6 +53,18 @@ bytes` / `--binary_encoding hex` to the tools.
 reversal; `BIT(1)` is delivered as `BOOLEAN` (Spec 07.04 §3.1). Spatial values
 bound for a `String` column follow the first two rows as well (Spec 07.06 §3.2).
 
+**An inert `persist.raw.bytes=true` is reported at start.** The raw-bytes branch of
+`ClickHouseDataTypeMapper` is selected by the CONFIG FLAG, not by the carrier type, so a
+deployment that sets `persist.raw.bytes=true` while the effective mode is not `bytes`
+keeps the flag set and gets no raw bytes: under `base64` and `hex` Debezium has already
+rendered the value to text. Because this connector makes `base64` the default, an
+upgrade silently changes what such a deployment stores, and nothing else pairs the two
+settings — so `DebeziumChangeEventCapture.warnIfPersistRawBytesHasNoEffect`, called
+immediately after `ensureBinaryHandlingMode` (i.e. on the EFFECTIVE mode), logs a WARN
+naming `persist.raw.bytes`, the mode in force and the mode the flag needs. The warning
+does not refuse the start: the combination is a migration hazard to report, not a
+configuration that cannot work (`PersistRawBytesWarningTest`).
+
 ---
 
 ## 4. Invariants Preserved

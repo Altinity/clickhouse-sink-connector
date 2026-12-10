@@ -302,14 +302,22 @@ def binlog_position_key(file_name, position):
     return (int(file_name.rsplit(".", 1)[1]), int(position))
 
 
+def binlog_status_statement(version):
+    """SHOW BINARY LOG STATUS from MySQL 8.2 (8.4 removed SHOW MASTER STATUS), SHOW
+    MASTER STATUS before or on MariaDB. Same rule as the tool's own
+    binary_log_status_statement: MariaDB reports 11.x and never implements
+    SHOW BINARY LOG STATUS, so a version-number test alone picks the wrong statement."""
+    text = str(version or "")
+    if "mariadb" in text.lower():
+        return "SHOW MASTER STATUS"
+    match = re.match(r"(\d+)\.(\d+)", text)
+    if match and (int(match.group(1)), int(match.group(2))) >= (8, 2):
+        return "SHOW BINARY LOG STATUS"
+    return "SHOW MASTER STATUS"
+
+
 def mysql_binlog_position():
-    version = str(mysql_query("SELECT @@version")[0][0])
-    parts = version.split("-", 1)[0].split(".")
-    try:
-        modern = (int(parts[0]), int(parts[1])) >= (8, 2)
-    except (IndexError, ValueError):
-        modern = False
-    stmt = "SHOW BINARY LOG STATUS" if modern else "SHOW MASTER STATUS"
+    stmt = binlog_status_statement(str(mysql_query("SELECT @@version")[0][0]))
     row = mysql_query(stmt)[0]
     return row[0], int(row[1])
 

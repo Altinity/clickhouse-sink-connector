@@ -185,7 +185,5 @@ ORDER BY offset_key ASC"
 
 # Required for fixing bug with freeze in debezium loop.
 use.nongraceful.disconnect: "true"
-database.keep.alive.interval.`ms: "30000"  #Send keepalive every 30 seconds
-database.connection.reconnect.backoff.ms: "1000"
-database.connection.reconnect.backoff.max.ms: "10000"
+connect.keep.alive.interval.ms: "60000"
 database.ssl.mode: "disabled"

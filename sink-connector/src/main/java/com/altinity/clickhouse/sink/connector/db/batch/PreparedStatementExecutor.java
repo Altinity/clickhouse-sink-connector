@@ -197,7 +197,11 @@ public class PreparedStatementExecutor {
                         try {
                             historyHandler.executeHistoryBulkClose(conn, databaseName + "." + tableName,
                                     columnToDataTypeMap.containsKey(ClickHouseDbConstants.IS_DELETED_COLUMN),
-                                    truncateEvent.getTsSec(), historyHandler.resolveVersion(truncateEvent),
+                                    // effectiveEventTimestampSeconds(), not getTsSec(): the Kafka Connect
+                                    // path never populates source.ts_sec, so the bulk-close marker was
+                                    // stamped epoch 0.
+                                    truncateEvent.effectiveEventTimestampSeconds(),
+                                    historyHandler.resolveVersion(truncateEvent),
                                     ClickHouseConverter.CDC_OPERATION.TRUNCATE);
                         } catch (SQLException e) {
                             // The bulk close was NOT applied; the batch fails here.
@@ -621,7 +625,7 @@ public class PreparedStatementExecutor {
      * @param batchResult the driver's answer; may be null (nothing to check).
      * @throws SQLException naming the count when the driver flagged a failure.
      */
-    static void failOnExecuteFailed(int[] batchResult, String databaseName, String tableName)
+    public static void failOnExecuteFailed(int[] batchResult, String databaseName, String tableName)
             throws SQLException {
         if (batchResult == null) {
             return;

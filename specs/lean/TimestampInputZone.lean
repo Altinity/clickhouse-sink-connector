@@ -35,17 +35,21 @@ inductive Decl where
   | pinned (offset : Int)
   deriving DecidableEq, Repr
 
-/-- `timestamp_input_datatype(datatype, timezone)` in words. A declaration that
-already names a zone is returned unchanged, so `--clickhouse_datetime_timezone`
-still decides that column; otherwise the zone the loader resolved is pinned into
-it. A `none` resolved zone is the case the load refuses before any DDL, kept
-here only so the function is total. -/
+/-- `timestamp_input_datatype(datatype, timezone)` in words. The zone the loader
+resolved from the dump, or from `--source_timezone`, is pinned into the
+declaration, whatever zone the DDL translator stamped onto the datatype from
+`--clickhouse_datetime_timezone`: that flag decides the TARGET column's zone,
+and a `tzUtc: true` dump writes its TIMESTAMP text in UTC whatever the flag
+says, so keeping the declared zone would parse the text in the wrong zone. Only
+with no resolved zone is the declaration returned as it was handed in (a `none`
+resolved zone is the case the load refuses before any DDL, kept here only so the
+function is total). -/
 def timestampInputDatatype (declaredZone resolvedZone : Option Int) : Decl :=
-  match declaredZone with
-  | some c => .pinned c
+  match resolvedZone with
+  | some d => .pinned d
   | none =>
-    match resolvedZone with
-    | some d => .pinned d
+    match declaredZone with
+    | some c => .pinned c
     | none => .zoneLess
 
 /-- The instant ClickHouse stores for text whose offset-free reading is
@@ -94,20 +98,22 @@ theorem before_the_fix_followed_the_ambient (a w : Int) (h : a ≠ 0) :
   intro heq
   exact h (by omega)
 
-/-! ## Z4: the zone the flag names is kept, and a second pass changes nothing -/
+/-! ## Z4: the target column's zone is replaced by the dump zone -/
 
-/-- Z4a. A declaration that already names a zone is returned unchanged, so
-`--clickhouse_datetime_timezone` still decides that column, not the dump zone. -/
-theorem an_already_named_zone_is_kept (declaredZone resolvedZone a w : Int) :
+/-- Z4a. A declared zone is replaced by the resolved one, so a declaration the
+DDL translator stamped from `--clickhouse_datetime_timezone` does not decide how
+the dump's text is parsed: the resolved dump zone does. -/
+theorem a_declared_zone_is_replaced (declaredZone resolvedZone a w : Int) :
     stored (timestampInputDatatype (some declaredZone) (some resolvedZone)) a w
-      = w - declaredZone := by
+      = w - resolvedZone := by
   simp [timestampInputDatatype, stored]
 
-/-- Z4b. A second pass over the emitted declaration keeps the zone the first pass
-pinned, whatever zone a later run resolves, so declaring twice cannot drift. -/
-theorem a_second_pass_keeps_the_zone (resolvedZone laterZone a w : Int) :
+/-- Z4b. A second pass over the emitted declaration stores the same instant,
+whatever zone a later run resolves, so declaring twice cannot drift from the
+zone the later run resolved from its own dump. -/
+theorem a_second_pass_is_idempotent (resolvedZone laterZone a w : Int) :
     stored (timestampInputDatatype (some resolvedZone) (some laterZone)) a w
-      = stored (timestampInputDatatype none (some resolvedZone)) a w := by
+      = stored (timestampInputDatatype none (some laterZone)) a w := by
   simp [timestampInputDatatype, stored]
 
 /-! ## The measured vectors -/

@@ -9,10 +9,7 @@ docker/config.yml	topic.prefix	OK
 docker/config_keepermap_storage.yml	database.server.name	RENAMED
 docker/config_local.yml	database.server.name	RENAMED
 docker/config_oracle.yml	database.connection.adapter	UNKNOWN
-docker/config_oracle.yml	database.connection.reconnect.backoff.max.ms	UNKNOWN
-docker/config_oracle.yml	database.connection.reconnect.backoff.ms	UNKNOWN
 docker/config_oracle.yml	database.connection.url	UNKNOWN
-docker/config_oracle.yml	database.keep.alive.interval.`ms	UNKNOWN
 docker/config_oracle.yml	database.pdb.name	UNKNOWN
 docker/config_oracle.yml	database.server.name	RENAMED
 docker/config_postgres.yml	database.server.name	RENAMED

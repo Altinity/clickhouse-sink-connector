@@ -113,30 +113,36 @@ public class DataTypeRange {
             Instant.ofEpochSecond(DATETIME64_MAX, 0);
 
     /**
-     * Maximum {@link Instant} for supported DateTime64 in ClickHouse at the
-     * default scale 6: 2299-12-31 23:59:59.999999, the largest value a
-     * {@code DateTime64(6)} column accepts.
+     * The historical maximum supported DateTime64 {@link Instant}: 2299-12-31
+     * 23:59:59.000 UTC, the value every release before 2.11.1 stored for an
+     * out-of-range value.
      *
-     * <p>It is the scale-6 ACCEPTANCE bound and nothing else. It is not the
-     * saturation value ({@link #DATETIME64_SATURATION_MAX}), and it must not be
-     * used to bound a column whose scale is not 6: the write path asks
-     * {@link #dateTime64Max(int)} for the scale of the column it is writing.</p>
+     * <p>It is the saturation value ({@link #DATETIME64_SATURATION_MAX}) and
+     * nothing else. It is NOT an acceptance bound: the acceptance bound is per
+     * scale and is {@link #dateTime64Max(int)}, which the write path asks for
+     * with the column's own scale. Pointing this field at
+     * {@code dateTime64Max(6)} made a caller that still clamps with it store
+     * {@code .999999} for the same source value, a different
+     * ReplacingMergeTree sorting key and the very regression
+     * {@link #DATETIME64_SATURATION_MAX} documents (Spec 07.03 section 3.1.8).</p>
      *
      * @deprecated a constant only tells the reader about scale 6 while the bound
      *             is per column; keep the field for binary compatibility and
      *             call {@link #dateTime64Max(int)} with the column's own scale.
      */
     @Deprecated
-    public static final Instant CLICKHOUSE_MAX_SUPPORTED_DATETIME64 = dateTime64Max(DATETIME64_DEFAULT_SCALE);
+    @SuppressWarnings("deprecation")
+    public static final Instant CLICKHOUSE_MAX_SUPPORTED_DATETIME64 = DATETIME64_SATURATION_MAX;
 
     /**
      * {@link #CLICKHOUSE_MAX_SUPPORTED_DATETIME64} as a method, for callers that
-     * would rather not reference a deprecated constant.
+     * would rather not reference a deprecated constant. Same value, same rule:
+     * the historical saturation instant, not a per-scale acceptance bound.
      *
-     * @return the scale-6 acceptance bound, 2299-12-31 23:59:59.999999
+     * @return the saturation value, 2299-12-31 23:59:59.000 UTC
      */
     public static Instant clickHouseMaxSupportedDateTime64() {
-        return dateTime64Max(DATETIME64_DEFAULT_SCALE);
+        return DATETIME64_SATURATION_MAX;
     }
 
     /**

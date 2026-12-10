@@ -306,6 +306,56 @@ def find_mysqlshell_dump_timezone(dump_dir):
     return None
 
 
+def dump_timezone_and_kind(dump_dir):
+    """``(recorded_zone, is_utc_dump)`` of a dump directory, for either dump layout.
+
+    ``is_utc_dump`` is True only for a MySQL Shell dump whose ``@.json`` says ``tzUtc: true``: MySQL Shell forces
+    ``SET TIME_ZONE = '+00:00'`` on its dump sessions, so such a dump's TIMESTAMP text is UTC whatever the
+    connector's own zone is (``--source_timezone``). A mydumper dump records the zone it used in its schema files
+    (``SET TIME_ZONE``), which is the same zone the source server stored the values in, and is not forced to UTC.
+
+    Both layouts are decided before any statement runs (Spec 13.04 section 3.9).
+    """
+    mydumper_zone = find_mydumper_dump_timezone(dump_dir)
+    if mydumper_zone is not None:
+        return (mydumper_zone, False)
+    return (_mysqlshell_recorded_zone(dump_dir), _mysqlshell_dump_is_utc(dump_dir))
+
+
+def _mysqlshell_recorded_zone(dump_dir):
+    """The zone MySQL Shell's ``@.json`` records, '+00:00' for ``tzUtc: true``, or None.
+
+    Kept apart from ``find_mysqlshell_dump_timezone`` (its public, single-value form):
+    ``dump_timezone_and_kind`` reads the same file for the zone AND the tzUtc flag, and
+    calling the public form from it made the two functions call each other forever.
+    """
+    zone = _mysqlshell_tz_utc(dump_dir)
+    return '+00:00' if zone is True else None
+
+
+def _mysqlshell_tz_utc(dump_dir):
+    """The ``tzUtc`` entry of <dump_dir>/@.json: True, False, or None when the file or the entry is absent."""
+    path = os.path.join(dump_dir, '@.json')
+    if not os.path.isfile(path):
+        logging.warning(f"{path} not found: the time zone of the dump's TIMESTAMP values cannot be determined")
+        return None
+    try:
+        with open(path) as metadata_file:
+            tz_utc = json.load(metadata_file).get('tzUtc')
+    except (OSError, ValueError):
+        return None
+    if not isinstance(tz_utc, bool):
+        logging.warning(f"{path} has no boolean tzUtc entry (got {tz_utc!r}): the time zone of the dump's TIMESTAMP "
+                        f"values cannot be determined")
+        return None
+    return tz_utc
+
+
+def _mysqlshell_dump_is_utc(dump_dir):
+    """True when <dump_dir>/@.json records ``tzUtc: true``, the MySQL Shell dump that forces UTC TIMESTAMP text."""
+    return _mysqlshell_tz_utc(dump_dir) is True
+
+
 def find_mydumper_dump_timezone(dump_dir):
     """MySQL time_zone of a mydumper dump, from the SET TIME_ZONE statements of its schema files, or None.
 
@@ -330,7 +380,8 @@ def load_schema(args, clickhouse_user=None, clickhouse_password=None,  dry_run=F
 
     schema_map = {}
     # the zone is decided before any statement runs (Spec 13.04 section 3.9)
-    tz = get_unix_timezone_from_mysql_timezone(find_mydumper_dump_timezone(args.dump_dir), args.source_timezone)
+    (recorded, dump_utc) = dump_timezone_and_kind(args.dump_dir)
+    tz = get_unix_timezone_from_mysql_timezone(recorded, args.source_timezone, dump_utc)
     logging.info(f"Timezone {tz}")
     # create database
     with get_connection(args, clickhouse_user, clickhouse_password) as conn:
@@ -370,7 +421,8 @@ def load_schema(args, clickhouse_user=None, clickhouse_password=None,  dry_run=F
 def load_schema_mysqlshell(args, clickhouse_user, clickhouse_password, dry_run=False, datetime_timezone=None):
 
     # the zone is decided before any statement runs (Spec 13.04 section 3.9)
-    tz = get_unix_timezone_from_mysql_timezone(find_mysqlshell_dump_timezone(args.dump_dir), args.source_timezone)
+    (recorded, dump_utc) = dump_timezone_and_kind(args.dump_dir)
+    tz = get_unix_timezone_from_mysql_timezone(recorded, args.source_timezone, dump_utc)
     logging.info(f"Timezone {tz}")
     schema_map = {}
     # create database
@@ -561,6 +613,12 @@ def mysqlshell_column_expression(column, column_name, decode_columns, binary_han
         # true/false, under every binary mode (spec 13.04 D-13.04-10).
         return f"({raw}) != char(0)"
     if kind == 'binary' and binary_handling_mode == 'base64':
+        if persist_raw_bytes:
+            # --persist_raw_bytes is inert under this mode; say so instead of loading base64 text that the
+            # connector (persist.raw.bytes=true) will compare as raw bytes.
+            logging.warning(f"Column {bare_name}: --persist_raw_bytes is ignored with "
+                            f"--binary_handling_mode {binary_handling_mode} (it applies only to 'bytes'); "
+                            f"the value is loaded as {binary_handling_mode} text")
         return f"base64Encode({raw})"
     if kind == 'binary' and binary_handling_mode == 'hex':
         return f"hex({raw})"
@@ -618,10 +676,22 @@ def mydumper_csv_unescape_filter():
     return f"{shlex.quote(sys.executable)} -c {shlex.quote(MYDUMPER_ESCAPE_FILTER)}"
 
 
+def load_timezone(args, timezone):
+    """The zone the ``clickhouse-client`` load session runs in (``export TZ`` + ``--use_client_time_zone 1``).
+
+    It is the CONNECTOR's zone (``--source_timezone``, its ``database.connectionTimeZone``), not the zone of the
+    dump's TIMESTAMP text: a zone-less ``DateTime64`` target column parses its DATETIME text in the session zone,
+    and that text is the MySQL DATETIME wall clock, which the connector interpreted in its own zone (Spec 13.04
+    section 3.9). A MySQL Shell dump forced ``SET TIME_ZONE = '+00:00'`` on its dump sessions (``tzUtc: true``)
+    whatever the connector's zone was, so the dump zone and the connector zone are different values and only the
+    latter belongs here. ``timezone`` (the resolved dump zone) is the fallback for a caller that passes no flag."""
+    return getattr(args, "source_timezone", None) or timezone
+
+
 def load_data(args, timezone,schema_map, clickhouse_user=None, clickhouse_password=None, dry_run=False):
 
     if args.mysqlshell:
-        load_data_mysqlshell(args, timezone, schema_map, clickhouse_user=clickhouse_user, clickhouse_password=clickhouse_password, dry_run=dry_run)
+        return load_data_mysqlshell(args, timezone, schema_map, clickhouse_user=clickhouse_user, clickhouse_password=clickhouse_password, dry_run=dry_run)
 
     clickhouse_host = args.clickhouse_host
     clickhouse_port = args.clickhouse_port
@@ -630,6 +700,7 @@ def load_data(args, timezone,schema_map, clickhouse_user=None, clickhouse_passwo
     password = clickhouse_password
     password_option = shell_password_arg(password)
     config_file_option = shell_config_file_arg(args.clickhouse_config_file)
+    session_zone = load_timezone(args, timezone)
     schema_file = args.dump_dir + '/*-schema.sql.gz'
     for files in glob.glob(schema_file):
         (schema, table_name) = parse_schema_path(files)
@@ -647,7 +718,7 @@ def load_data(args, timezone,schema_map, clickhouse_user=None, clickhouse_passwo
             structure = columns.replace(
                 ",", " Nullable(String),")+" Nullable(String)"
             secure_option = "--secure" if clickhouse_secure else ""
-            cmd = f"""export TZ={timezone}; gunzip --stdout {data_file}  | {mydumper_csv_unescape_filter()} | clickhouse-client {config_file_option} --use_client_time_zone 1 -h {clickhouse_host} --port {clickhouse_port} {secure_option} --query="INSERT INTO {ch_schema}.{table_name}({columns})  SELECT {transformed_columns} FROM input('{structure}') FORMAT CSV" -u{clickhouse_user} {password_option} -mn """
+            cmd = f"""export TZ={session_zone}; gunzip --stdout {data_file}  | {mydumper_csv_unescape_filter()} | clickhouse-client {config_file_option} --use_client_time_zone 1 -h {clickhouse_host} --port {clickhouse_port} {secure_option} --query="INSERT INTO {ch_schema}.{table_name}({columns})  SELECT {transformed_columns} FROM input('{structure}') FORMAT CSV" -u{clickhouse_user} {password_option} -mn """
             execute_load(cmd)
 
 
@@ -708,7 +779,11 @@ def execute_load(cmd):
         raise AssertionError("command " + redact_password(cmd) + " failed")
 
 
-DATETIME_WITH_ZONE = re.compile(r"DateTime64\s*\([^()]*,\s*'[^']*'\s*\)|DateTime\s*\(\s*'[^']*'\s*\)", re.IGNORECASE)
+# A date-time declaration as the DDL translator emits it, and the Nullable wrapper the loader may be handed around
+# one. ``DateTime64(p)``/``DateTime64(p, '<zone>')`` carry a precision; ``DateTime``/``DateTime('<zone>')`` do not.
+NULLABLE_DECLARATION = re.compile(r"^Nullable\s*\((.*)\)$", re.IGNORECASE | re.DOTALL)
+DATETIME64_DECLARATION = re.compile(r"^DateTime64\s*\(\s*(\d+)\s*(?:,\s*'[^']*'\s*)?\)$", re.IGNORECASE)
+DATETIME_DECLARATION = re.compile(r"^DateTime\s*(?:\(\s*(?:'[^']*')?\s*\))?$", re.IGNORECASE)
 
 
 def timestamp_input_datatype(datatype, timezone):
@@ -719,16 +794,43 @@ def timestamp_input_datatype(datatype, timezone):
     changes, and a dump whose TIMESTAMP text is in one zone loads hours off in another. Declaring
     ``DateTime64(p, '<zone>')`` parses the text in ``<zone>``, the zone the loader resolved from the dump or from
     ``--source_timezone``, whatever the ambient zone is; the INSERT then converts that instant to the target
-    column's own type, which keeps it (Spec 13.04 section 3.9). A datatype that already names a zone keeps it:
-    ``--clickhouse_datetime_timezone`` decides that one.
+    column's own type, which keeps it (Spec 13.04 section 3.9).
+
+    Only the zone of the TEXT is decided here, so a zone the schema translator already put on the declaration from
+    ``--clickhouse_datetime_timezone`` is replaced, never kept: that flag decides the TARGET column's zone, and a
+    ``tzUtc: true`` dump writes its TIMESTAMP text in UTC whatever the flag says (Spec 13.04 section 3.9). Only the
+    precision of ``DateTime64(p)`` and a ``Nullable`` wrapper are carried over. A ``DATETIME`` column never reaches
+    this function: its text travels as ``String`` and the server casts it into the target column.
     """
     text = (datatype or '').strip()
-    if timezone is None or DATETIME_WITH_ZONE.search(text):
+    if timezone is None or not str(timezone).strip():
         return text
-    if text.endswith(')'):
-        return text[:-1] + f", '{timezone}')"
-    # the translator emits DateTime64(p) for TIMESTAMP; anything else zone-less is parsed at whole seconds
-    return f"DateTime64(0, '{timezone}')"
+    wrapper = NULLABLE_DECLARATION.match(text)
+    declaration = wrapper.group(1).strip() if wrapper else text
+    # an empty bracket (``Nullable()``) names no type: leave the declaration exactly as it was
+    pinned = None if (wrapper is not None and not declaration) else _input_datatype_in_zone(declaration, timezone)
+    if pinned is None:
+        return text
+    return f"Nullable({pinned})" if wrapper else pinned
+
+
+def _input_datatype_in_zone(declaration, timezone):
+    """``declaration`` with its zone argument set to ``timezone``, or None when it names no date-time type.
+
+    The precision of ``DateTime64(p)`` survives -- ``DateTime64(6, '<any zone>')`` becomes
+    ``DateTime64(6, '<timezone>')`` -- a ``DateTime`` keeps its whole seconds, and a declaration naming no zone at
+    all gains one.
+    """
+    match = DATETIME64_DECLARATION.match(declaration)
+    if match is not None:
+        # the pattern only accepts the shapes the translator emits; anything else falls through unchanged
+        return f"DateTime64({match.group(1)}, '{timezone}')"
+    if DATETIME_DECLARATION.match(declaration) is not None:
+        return f"DateTime('{timezone}')"
+    if declaration == '':
+        # the translator emits DateTime64(p) for TIMESTAMP; anything else zone-less is parsed at whole seconds
+        return f"DateTime64(0, '{timezone}')"
+    return None
 
 
 def load_data_mysqlshell(args, timezone, schema_map, clickhouse_user=None, clickhouse_password=None, dry_run=False):
@@ -742,6 +844,7 @@ def load_data_mysqlshell(args, timezone, schema_map, clickhouse_user=None, click
     password = clickhouse_password
     password_option = shell_password_arg(password)
     config_file_option = shell_config_file_arg(args.clickhouse_config_file)
+    session_zone = load_timezone(args, timezone)
     with concurrent.futures.ThreadPoolExecutor(max_workers=args.threads) as executor:
         futures = []
         for file in glob.glob(schema_files):
@@ -807,7 +910,7 @@ def load_data_mysqlshell(args, timezone, schema_map, clickhouse_user=None, click
                             structure += " String"
 
                 secure_option = "--secure" if clickhouse_secure else ""
-                cmd = f"""export TZ={timezone}; zstd -d --stdout {data_file}  | clickhouse-client {config_file_option} --use_client_time_zone 1 --throw_if_no_data_to_insert=0  --max_partitions_per_insert_block=1000 -h {clickhouse_host} --port {clickhouse_port} {secure_option} --query="INSERT INTO {ch_schema}.{table_name}({columns})  SELECT {transformed_columns} FROM input('{structure}') FORMAT TSV" -u{clickhouse_user} {password_option} -mn """
+                cmd = f"""export TZ={session_zone}; zstd -d --stdout {data_file}  | clickhouse-client {config_file_option} --use_client_time_zone 1 --throw_if_no_data_to_insert=0  --max_partitions_per_insert_block=1000 -h {clickhouse_host} --port {clickhouse_port} {secure_option} --query="INSERT INTO {ch_schema}.{table_name}({columns})  SELECT {transformed_columns} FROM input('{structure}') FORMAT TSV" -u{clickhouse_user} {password_option} -mn """
                 futures.append(executor.submit(execute_load, cmd))
 
         wait_for_loads(futures)
@@ -846,11 +949,14 @@ def check_program_exists(name):
 def check_dependencies(args):
     """clickhouse-client is always required; zstd only for a util.dumpSchemas (--mysqlshell) load, since a mydumper
     load reads gzip. (``assert args.mysqlshell and ...`` failed every mydumper run.)"""
-    assert check_program_exists(
-        'clickhouse-client'), "clickhouse-client should be in the PATH"
-    if args.mysqlshell:
-        assert check_program_exists(
-            'zstd'), "zstd should be in the PATH for util.dumpSchemas load"
+    # Explicit checks, not assert: assertions are stripped under python -O, and the
+    # run would then fail later inside the pipeline with a confusing error.
+    if not check_program_exists('clickhouse-client'):
+        logging.error("clickhouse-client should be in the PATH")
+        sys.exit(1)
+    if args.mysqlshell and not check_program_exists('zstd'):
+        logging.error("zstd should be in the PATH for util.dumpSchemas load")
+        sys.exit(1)
 
 
 def main():

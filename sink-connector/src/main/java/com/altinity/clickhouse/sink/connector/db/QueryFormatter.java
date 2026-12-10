@@ -361,8 +361,13 @@ public class QueryFormatter {
             upperDataType.startsWith("FIXEDSTRING") ||
             upperDataType.startsWith("ENUM") ||
             upperDataType.startsWith("UUID")) {
-            // Quote string types
-            return "'" + value.toString().replace("'", "''") + "'";
+            // Quote string types. A backslash is ClickHouse's escape introducer, so it must
+            // be doubled BEFORE the quote is doubled; otherwise the trailing '\' of a value
+            // like a\' escapes the closing quote, the literal denotes something other than the
+            // stored value, and the history close predicate matches nothing (or is shaped by
+            // source data). See clickhouse.com/docs/en/sql-reference/syntax, and
+            // DDLSchemaChangeWaiter.escapeSqlLiteral, which already did this.
+            return "'" + value.toString().replace("\\", "\\\\").replace("'", "''") + "'";
         }
         
         // Numeric and other types don't need quotes

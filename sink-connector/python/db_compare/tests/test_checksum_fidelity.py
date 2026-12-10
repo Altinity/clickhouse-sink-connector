@@ -30,9 +30,10 @@ from db.checksum_common import (  # noqa: E402
 
 
 def my_piece(expression):
-    """A MySQL value piece as the row builder emits it: escaped so a '#' or a
-    backslash in the value cannot move the separator (spec 11.02 section 3.3)."""
-    return mysql_escape_piece_sql(expression)
+    """A MySQL value piece as the row builder emits it: wrapped so a NULL value
+    cannot drop the column from concat_ws (spec 11.02 section 3.3), then escaped
+    so a '#' or a backslash in the value cannot move the separator."""
+    return mysql_escape_piece_sql("ifnull(" + expression + ",'')")
 
 
 def ch_piece(expression):
@@ -377,7 +378,7 @@ class TestNullFlagsOverEveryComparedColumn(unittest.TestCase):
         self.assertEqual(clickhouse_flag_columns(clickhouse_select), ["id", "name", "is_valid"])
         self.assertEqual(
             mysql_select,
-            my_piece("`id`") + "," + my_piece("ifnull(`name`,'')") + "," + my_piece("ifnull(`is_valid`,'')")
+            my_piece("`id`") + "," + my_piece("`name`") + "," + my_piece("`is_valid`")
             + ",concat(ISNULL(`id`),ISNULL(`name`),ISNULL(`is_valid`))")
         self.assertEqual(
             clickhouse_select,
@@ -1058,10 +1059,13 @@ class TestSignColumn(unittest.TestCase):
         aggregate = self.aggregate_statement(self.executed_statements("CollapsingMergeTree(sign) ORDER BY id"))
         self.assertIn("final where 1=1 and sign > 0 ", aggregate)
 
-    def test_explicit_sign_column_is_used_without_reading_the_engine(self):
+    def test_explicit_sign_column_wins_over_the_engine(self):
         statements = self.executed_statements(REPLACING_ENGINE, sign_column="is_live")
         self.assertIn("final where 1=1 and is_live > 0 ", self.aggregate_statement(statements))
-        self.assertFalse(any("engine_full" in sql.lower() for sql in statements))
+        # The engine is still read, but for the FINAL decision only
+        # (engine_supports_final): ReplacingMergeTree accepts FINAL, so it stays.
+        self.assertTrue(any("engine_full" in sql.lower() for sql in statements))
+        self.assertIn(" final ", self.aggregate_statement(statements))
 
 
 class TestFinalAcrossPartitions(unittest.TestCase):
@@ -1302,6 +1306,64 @@ class TestUnitDNormalisation(unittest.TestCase):
         line = clickhouse_command_line("clickhouse-host", "db1", "t1", "id", 10, char_columns=("c", "d"))
         self.assertIn("--char_columns c,d", line)
         self.assertNotIn("--char_columns", clickhouse_command_line("clickhouse-host", "db1", "t1", "id", 10))
+
+
+class TestEmptyTableAggregate(unittest.TestCase):
+    """An empty table must hash to the documented empty-table value on both sides.
+
+    ``SUM()`` over zero rows is NULL while ``count(*)`` is 0, in one row. Every
+    SUM() word is therefore coalesced to 0: the seven values of the MySQL
+    aggregate are (0, 0, 0, 0, 0, 0, 0) and the accumulation loop must accept
+    them. ``null_hashes`` was the one word without the coalesce, so an empty
+    table raised ``TypeError: int() argument must be ... not 'NoneType'``.
+    """
+
+    def empty_table_aggregate(self, row):
+        """Run mysql_table_checksum.calculate_checksum over one aggregate row."""
+        my.args = mysql_args()
+        captured = []
+
+        def run_statement(conn, statement):
+            if "information_schema.columns" in statement.lower():
+                raise AssertionError("catalog query goes through get_table_checksum_query")
+            captured.append(statement)
+            if statement.strip().lower().startswith('select /*+ no_merge(t) */'):
+                return (FakeMySQLRowset(rows=[row]), -1)
+            return (FakeMySQLRowset(returns_rows=False), -1)
+
+        with patch.object(my, "get_mysql_connection", return_value=MagicMock()), \
+                patch.object(my, "mysql_pk_columns", return_value=[]), \
+                patch.object(my, "get_table_checksum_query",
+                             return_value=("q", "`id`", "", "", "0")), \
+                patch.object(my, "run_checksum_statement", side_effect=run_statement), \
+                unittest.TestCase().assertLogs(level="INFO") as logs:
+            my.calculate_checksum("t1", "user", "pw", my.args.exclude_columns,
+                                  my.args.include_floating_point_columns,
+                                  my.args.include_json_columns)
+        return captured, logs.output
+
+    def test_null_hashes_aggregate_word_is_coalesced(self):
+        # The SQL, not a substring of a helper: the seventh word must be coalesced
+        # to 0 exactly like the six siblings, because SUM() over zero rows is NULL.
+        my.args = mysql_args()
+        statements = my.select_table_statements("t1", "q", "`id`", "", "", None)
+        aggregate = [sql for sql in statements if 'count(*) as "cnt"' in sql][0]
+        self.assertIn('coalesce(sum(case when `hash` is null then 1 else 0 end),0) as null_hashes', aggregate)
+        self.assertNotIn('           sum(case when', aggregate)
+
+    def test_empty_table_prints_the_documented_checksum(self):
+        captured, logs = self.empty_table_aggregate((0, 0, 0, 0, 0, 0, 0))
+        (md5, count) = parse_checksum_line(logs)
+        self.assertEqual(count, 0)
+        self.assertEqual(md5, checksum_from_aggregate(0, 0, 0, 0, 0))
+        self.assertEqual(md5, hashlib.md5(b"v2#0#0#0#0#0#").hexdigest())
+
+    def test_a_null_row_hash_still_fails_the_checksum(self):
+        # The coalesce must not swallow a real NULL row hash: one such row is
+        # counted by count(*) but contributes 0 to a..d, so it must stop the run.
+        with self.assertRaises(ValueError) as raised:
+            self.empty_table_aggregate((1, 0, 0, 0, 0, 0, 1))
+        self.assertIn("row hash(es) are NULL in db1.t1", str(raised.exception))
 
 
 if __name__ == "__main__":

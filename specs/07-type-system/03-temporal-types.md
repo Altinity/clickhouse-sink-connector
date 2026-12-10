@@ -362,6 +362,25 @@ Test: `ReplicationHistoryEpochLiteralTest.historyLiteralsDoNotDependOnZone()`; p
 evidence in the commit message (`toDateTime('2026-11-01 01:30:00','America/Chicago')`
 resolves to CDT; `toDateTime(<CST epoch>)` resolves to CST).
 
+**The Kafka metadata `_timestamp` column (`store.kafka.metadata`) follows the same
+rule.** It is declared `Nullable(DateTime)` (`doc/Kafka_metadata.md`), which names
+no zone, so a quoted string is parsed in the column's zone or the server's. Binding
+`record.getTimestamp()` as `yyyy-MM-dd HH:mm:ss` rendered in the CONFIGURED zone
+therefore stored an instant shifted by the difference between the configured and
+server zones (five hours for `clickhouse.datetime.timezone=UTC` on an
+`America/Chicago` server), and a DST fall-back fold made the text non-injective:
+two Kafka timestamps one hour apart rendered to one string and stored one instant.
+Epoch text is not the fix here — `DateTime` rejects it and stores NULL (§3.1.4) —
+so `TableMetaDataWriter.addKafkaMetaData` binds the **numeric epoch second**
+(`Math.floorDiv(ms, 1000)`, floored so a pre-epoch millisecond is not moved
+forward), which is the same instant in every zone. `_timestamp_ms` keeps the full
+millisecond value. Test: `TimeZoneMatrixTest.kafkaTimestampIsBoundAsANumberNotWallClockText()`,
+`TimeZoneMatrixTest.kafkaTimestampEpochSecondNamesTheSameInstantInEveryZone()`,
+`TimeZoneMatrixTest.kafkaTimestampEpochSecondFloorsPreEpochMillis()`.
+`TableMetaDataWriter.kafkaTimestampText(long, ZoneId)` — the wall-clock renderer this
+replaced — is retained as a `@Deprecated` compatibility helper so external callers of
+the shipped artifact keep compiling; production does not call it.
+
 #### 3.1.10 Zone is always a parameter; no JVM default zone reaches a converted value
 Every conversion of a value into a ClickHouse temporal literal takes its zone as
 an explicit parameter (`ZoneId`). `ZoneId.systemDefault()`, `TimeZone.getDefault()`,
@@ -888,6 +907,7 @@ Recovery posture: every temporal value is either rendered faithfully, saturated 
   - **Detection**: `SELECT count() FROM <history> WHERE _valid_to > toDateTime(4102444800)` returns rows whose `_valid_to` is not the sentinel and not a close time; no ERROR is logged.
   - **Blast radius**: history correctness only (SCD2 `FINAL` views); data tables and replication are unaffected.
   - **Recovery**: tables created before this revision keep their DEFAULT (ClickHouse `ALTER ... MODIFY COLUMN _valid_to DateTime DEFAULT 4102444800` is an operator step, not performed by the connector); the connector never relies on the DEFAULT for its own writes, which bind `deleted_time` explicitly.
+    **A data repair is also required, and the DEFAULT change alone does not perform it.** Rows written by a pre-upgrade release on a zone-mismatched table already STORE the old instant (for example `4102466400`), and those stored values are what the new close predicate (`WHERE _valid_to = toDateTime(4102444800)`) fails to match, so UPDATE writes a second open row and DELETE writes nothing (FM-12.03-4). Run the repair while the connector is stopped, scoped to the matched keys: `UPDATE <history db>.<table> SET _valid_to = toDateTime(4102444800) WHERE _valid_to > toDateTime(4102444800)` — every stored value above the sentinel is a pre-upgrade open-row marker, because a real close time can never exceed it (the sentinel is year 2100). Verify with the detection query above (`count()` must reach 0), then restart. `_valid_to IN (toDateTime(4102444800), toDateTime(4102466400))` is NOT a safe substitute: it hardcodes one offset and silently misses every other configured zone.
   - **Test**: `ReplicationHistoryEpochLiteralTest.sentinelIsTheEpochOfTheOpenRowInstant()`, `ReplicationHistoryEpochLiteralTest.deletedTimeDefaultIsEpochExact()`.
 - **FM-07.03-6 Unparseable `ZonedTimestamp` text**
   - **Trigger**: a PostgreSQL `timestamptz` whose Debezium text matches none of the accepted ISO-8601 forms (e.g. a BC date), other than `infinity`/`-infinity`.

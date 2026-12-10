@@ -6,9 +6,15 @@ declares that text to ``input()``; a zone-less ``DateTime64(p)`` declaration par
 zone instead of the dump's. The declaration therefore names the zone the loader resolved -- from the dump metadata or
 from ``--source_timezone`` -- and the stored instant no longer depends on the ambient zone (Spec 13.04 section 3.9).
 
-The structure assertion runs the real ``load_data_mysqlshell`` with ``execute_load`` captured, so it fails on the
-zone-less declaration. The value check drives the emitted structure through ``clickhouse local`` under three ambient
-zones and is skipped when ``clickhouse`` is not installed.
+``--clickhouse_datetime_timezone`` decides the TARGET column's zone and the DDL translator stamps it onto the column
+type the loader is handed. The ``input()`` declaration reads the TEXT, so that zone must not survive there: a
+``tzUtc: true`` dump writes its TIMESTAMP text in UTC whatever the flag says, and parsing UTC text in the flag's
+zone moves every instant by that zone's offset (Spec 13.04 section 3.9, D-13.04-43). Only the precision of
+``DateTime64(p)`` and a ``Nullable`` wrapper are carried over.
+
+The structure assertion runs the real ``load_data_mysqlshell`` with ``execute_load`` captured, so it fails on a
+declaration that keeps the flag's zone. The value check drives the emitted structure through ``clickhouse local``
+under three ambient zones and is skipped when ``clickhouse`` is not installed.
 
 Run from sink-connector/python:  python -m pytest db_load/tests/test_loader_timestamp_input_zone.py
 """
@@ -46,16 +52,16 @@ def loader_args(dump_dir, **overrides):
     return Namespace(**values)
 
 
-def write_dump(dump_dir):
+def write_dump(dump_dir, ddl=DUMP_DDL):
     """A MySQL Shell dump of db1.t1 that records tzUtc: true, with one (unused) data chunk."""
     (dump_dir / "@.json").write_text(json.dumps({"dumper": "mysqlsh", "tzUtc": True}))
-    (dump_dir / "db1@t1.sql").write_text(DUMP_DDL)
+    (dump_dir / "db1@t1.sql").write_text(ddl)
     (dump_dir / "db1@t1@@0.tsv.zst").write_bytes(b"not decompressed: execute_load is captured")
 
 
-def emitted_command(dump_dir, resolved_zone, datetime_timezone=None):
+def emitted_command(dump_dir, resolved_zone, datetime_timezone=None, ddl=DUMP_DDL):
     """The INSERT pipeline load_data_mysqlshell builds for the dump, with the zone the schema pass resolved."""
-    (_, columns) = loader.convert_to_clickhouse_table("u", "t1", DUMP_DDL, True, False, datetime_timezone)
+    (_, columns) = loader.convert_to_clickhouse_table("u", "t1", ddl, True, False, datetime_timezone)
     commands = []
     args = loader_args(dump_dir)
     loader.args = args
@@ -96,18 +102,60 @@ class TestTimestampInputDatatype:
     def test_surrounding_whitespace_does_not_survive(self):
         assert loader.timestamp_input_datatype(" DateTime64(6) ", "UTC") == "DateTime64(6, 'UTC')"
 
-    @pytest.mark.parametrize("declared", ["DateTime64(6, 'UTC')", "DateTime64(3,'America/Chicago')",
-                                          "DateTime64(6, 'Etc/GMT-5')", "DateTime('UTC')"])
-    def test_a_declaration_that_names_a_zone_keeps_it(self, declared):
-        # --clickhouse_datetime_timezone decides that one; the resolved dump zone must not overwrite it
-        assert loader.timestamp_input_datatype(declared, "America/Chicago") == declared
-        assert loader.timestamp_input_datatype(declared, "UTC") == declared
+    @pytest.mark.parametrize("declared, expected", [
+        # the shape the DDL translator emits when --clickhouse_datetime_timezone is set
+        ("DateTime64(6, 'America/Chicago')", "DateTime64(6, 'UTC')"),
+        ("DateTime64(0,'America/Chicago')", "DateTime64(0, 'UTC')"),
+        ("DateTime64(3, 'America/Chicago')", "DateTime64(3, 'UTC')"),
+        ("DateTime64(0, 'America/Chicago')", "DateTime64(0, 'UTC')"),
+        ("DateTime64(9, 'Etc/GMT-5')", "DateTime64(9, 'UTC')"),
+        # a Nullable wrapper survives, and so does the precision inside it
+        ("Nullable(DateTime64(3, 'America/Chicago'))", "Nullable(DateTime64(3, 'UTC'))"),
+        ("Nullable(DateTime64(6))", "Nullable(DateTime64(6, 'UTC'))"),
+        # DateTime carries no precision and keeps its whole seconds
+        ("DateTime('America/Chicago')", "DateTime('UTC')"),
+        ("Nullable(DateTime('America/Chicago'))", "Nullable(DateTime('UTC'))"),
+        ("Nullable(DateTime)", "Nullable(DateTime('UTC'))"),
+        # no zone at all: it gains one
+        ("DateTime64(6)", "DateTime64(6, 'UTC')"),
+        ("DateTime", "DateTime('UTC')"),
+    ])
+    def test_the_target_columns_zone_never_decides_the_parse_zone(self, declared, expected):
+        # --clickhouse_datetime_timezone stamps the TARGET column type; it must not survive into the input() text parse
+        assert loader.timestamp_input_datatype(declared, "UTC") == expected
+
+    @pytest.mark.parametrize("declared", ["DateTime64(6, 'America/Chicago')", "Nullable(DateTime64(3, 'America/Chicago'))",
+                                          "DateTime('America/Chicago')", "Nullable(DateTime('America/Chicago'))"])
+    def test_a_zoned_declaration_is_repinned_to_another_dump_zone(self, declared):
+        # the same replacement, for a dump that is not a UTC one: the resolved zone is used as resolved
+        expected = declared.replace("America/Chicago", "Europe/London")
+        assert loader.timestamp_input_datatype(declared, "Europe/London") == expected
+
+    @pytest.mark.parametrize("datatype", ["String", "Int64", "Nullable(String)", "Date32", "DateTime64(abc)",
+                                          "DateTime64()", "DateTime64(6, 'x'))", "DateTimeBetween",
+                                          "Nullable(Nullable(DateTime))", "DateTime64(6, 'a', 'b')", "Nullable()"])
+    def test_a_datatype_that_is_not_a_date_time_is_unchanged(self, datatype):
+        # anything this function cannot read as a date-time declaration is left exactly as it was: inventing a type
+        # here would corrupt the INSERT, and the translator only ever emits the shapes covered above
+        assert loader.timestamp_input_datatype(datatype, "UTC") == datatype
+
+    def test_inner_spacing_of_a_precision_is_normalised(self):
+        assert loader.timestamp_input_datatype("DateTime64( 6 , 'America/Chicago')", "UTC") == "DateTime64(6, 'UTC')"
 
     def test_no_resolved_zone_leaves_the_declaration_alone(self):
         assert loader.timestamp_input_datatype("DateTime64(6)", None) == "DateTime64(6)"
+        assert loader.timestamp_input_datatype("DateTime64(6, 'America/Chicago')", None) == \
+            "DateTime64(6, 'America/Chicago')"
+
+    def test_an_empty_resolved_zone_leaves_the_declaration_alone(self):
+        assert loader.timestamp_input_datatype("DateTime64(6)", "") == "DateTime64(6)"
 
     def test_a_declaration_without_parentheses_still_gets_the_zone(self):
         assert loader.timestamp_input_datatype("", "UTC") == "DateTime64(0, 'UTC')"
+
+    def test_the_same_zone_twice_changes_nothing(self):
+        once = loader.timestamp_input_datatype("DateTime64(6, 'America/Chicago')", "UTC")
+        assert loader.timestamp_input_datatype(once, "UTC") == once
 
 
 # ------------------------------------------------------------- the structure the loader builds for a real dump
@@ -119,17 +167,27 @@ class TestStructurePinsTheDumpZone:
         assert "DateTime64(6, 'UTC')" in structure
         assert "DateTime64(6)" not in structure
 
-    def test_the_zone_the_flag_resolved_is_the_zone_declared(self, tmp_path):
+    def test_the_resolved_zone_is_the_zone_declared(self, tmp_path):
         write_dump(tmp_path)
-        structure = declared_structure(emitted_command(tmp_path, "America/Chicago"))
-        assert "DateTime64(6, 'America/Chicago')" in structure
+        structure = declared_structure(emitted_command(tmp_path, "Etc/GMT-5"))
+        assert "DateTime64(6, 'Etc/GMT-5')" in structure
         assert "DateTime64(6)" not in structure
 
-    def test_a_datetime_timezone_declaration_is_not_overwritten(self, tmp_path):
+    def test_a_datetime_timezone_declaration_does_not_move_the_parsed_instant(self, tmp_path):
+        # the regression: a tzUtc dump loaded with --clickhouse_datetime_timezone America/Chicago used to declare the
+        # target column's zone to input(), so the UTC text was parsed five or six hours off (D-13.04-43)
         write_dump(tmp_path)
         structure = declared_structure(emitted_command(tmp_path, "UTC", datetime_timezone="America/Chicago"))
-        assert "DateTime64(6,'America/Chicago')" in structure
-        assert "'UTC'" not in structure
+        assert "DateTime64(6, 'UTC')" in structure
+        assert "America/Chicago" not in structure
+
+    def test_a_datetime_timezone_declaration_keeps_the_precision_only(self, tmp_path):
+        # the column's precision survives the re-pinning, so a TIMESTAMP(3) is still parsed at its own precision
+        ddl = DUMP_DDL.replace("timestamp(6)", "timestamp(3)")
+        write_dump(tmp_path, ddl)
+        structure = declared_structure(emitted_command(tmp_path, "UTC", datetime_timezone="America/Chicago", ddl=ddl))
+        assert "DateTime64(3, 'UTC')" in structure
+        assert "America/Chicago" not in structure
 
     def test_a_column_that_is_not_a_timestamp_is_untouched(self, tmp_path):
         write_dump(tmp_path)
@@ -142,6 +200,8 @@ class TestStructurePinsTheDumpZone:
 TSV = "1\t2018-04-05 20:44:35.772929\n2\t2018-12-01 00:18:03.545683\n"
 # MySQL's instants for that text when it is UTC: 2018-04-05 20:44:35.772929Z and 2018-12-01 00:18:03.545683Z
 EXPECTED = ["1522961075772929", "1543623483545683"]
+# the same two rows parsed five and six hours off, i.e. in America/Chicago: the corruption the flag used to cause
+CORRUPTED = ["1522979075772929", "1543645083545683"]
 
 
 def parse_with_structure(structure, ambient_zone, tmp_path):
@@ -180,8 +240,22 @@ class TestParsedInstant:
                   for zone in ("UTC", "America/Chicago", "Europe/London")}
         assert parsed == dict.fromkeys(parsed, EXPECTED), parsed
 
+    def test_a_datetime_timezone_declaration_stores_the_dumps_instant(self, tmp_path):
+        # the regression end to end: tzUtc dump + --clickhouse_datetime_timezone America/Chicago. The target column is
+        # America/Chicago, the text is UTC, and the instant must be the text's under every ambient zone.
+        write_dump(tmp_path)
+        structure = received_structure(emitted_command(tmp_path, "UTC", datetime_timezone="America/Chicago"))
+        for ambient_zone in ("UTC", "America/Chicago", "Europe/London"):
+            assert parse_with_structure(structure, ambient_zone, tmp_path) == EXPECTED, ambient_zone
+
+    def test_the_target_columns_zone_in_the_declaration_would_move_every_instant(self, tmp_path):
+        # what the declaration used to say, kept here so the regression above cannot pass vacuously
+        zone_from_the_flag = "`id`  String,  `ts`  Nullable( DateTime64(6, \\'America/Chicago\\'))"
+        assert parse_with_structure(zone_from_the_flag, "UTC", tmp_path) == CORRUPTED
+
     def test_a_zone_less_declaration_is_what_makes_the_instant_ambient(self, tmp_path):
-        # the defect this change removes: the same text, declared without a zone, stores a different instant per zone
+        # the defect that made the declaration name a zone at all: the same text, declared without a zone, stores a
+        # different instant per zone
         zone_less = "`id`  String,  `ts`  Nullable( DateTime64(6))"
         under_utc = parse_with_structure(zone_less, "UTC", tmp_path)
         assert under_utc == EXPECTED

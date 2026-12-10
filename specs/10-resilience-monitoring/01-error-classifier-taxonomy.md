@@ -141,7 +141,7 @@ Classification chooses between two recoveries: FATAL ends in a loud process exit
   - **Blast radius**: the worker's tables stall, then the whole pipeline once queues fill; no loss.
   - **Recovery**: fix the cause on the ClickHouse side (restore the grant, clear `readonly`, fix the table) -- picked up on the next attempt without a restart; for a batch above the memory budget lower `buffer.max.records` / `buffer.max.bytes` and restart.
   - **RTO**: <= 30 s after the fix; time to detection is unbounded; unmeasured.
-  - **Test**: `ClickHouseErrorClassifierFailureModesTest.privilegeErrorsOutsideTheFatalSetAreRetried()`, `ClickHouseErrorClassifierFailureModesTest.connectorRefusalsAreUnknownAndRetried()`.
+  - **Test**: `ClickHouseErrorClassifierFailureModesTest.privilegeErrorsOutsideTheFatalSetAreRetried()`, `ClickHouseErrorClassifierFailureModesTest.connectorRefusalsSeparateRefusalFromInconclusiveRead()`.
   - **DEFECT**: a deterministic failure classified RETRIABLE/UNKNOWN has no bounded detection: no metric, no status change and no exit within any stated time.
 
 - **FM-10.01-3 A FATAL error stops the process**

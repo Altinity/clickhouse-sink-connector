@@ -193,7 +193,7 @@ class RecoverySchemaReplayIT {
     }
 
     private static void stopSource(Process mysql) throws InterruptedException {
-        // DESTRUCTIVE: only the throwaway child started by this test, inside boxcar.
+        // DESTRUCTIVE: only the throwaway child started by this test, inside an isolated test sandbox.
         mysql.destroy();
         try {
             if (!mysql.waitFor(30, TimeUnit.SECONDS)) {

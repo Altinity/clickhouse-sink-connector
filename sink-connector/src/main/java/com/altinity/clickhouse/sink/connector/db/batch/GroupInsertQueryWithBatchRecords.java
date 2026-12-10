@@ -40,8 +40,34 @@ public class GroupInsertQueryWithBatchRecords {
     private static final Logger log =
             LogManager.getLogger(GroupInsertQueryWithBatchRecords.class);
 
-    /** "table.column" keys already reported as ALIAS namesakes by {@link #warnAliasNamesake}. */
-    private static final Set<String> ALIAS_NAMESAKES_REPORTED = ConcurrentHashMap.newKeySet();
+    /**
+     * {@code table.column} keys already reported as ALIAS namesakes by
+     * {@link #warnAliasNamesake}, per TABLE, with the
+     * {@link CacheInvalidationManager} version they were reported at.
+     *
+     * <p>Versioning the entries is what makes a dropped-and-recreated table (a
+     * normal replicated-DDL event), or a column that stops being an ALIAS and
+     * later becomes one again, RE-ARM the WARN instead of suppressing it for the
+     * rest of the JVM's life. Each table's recorded COLUMN SET is therefore
+     * version-scoped: a newer table version replaces it, so a column that is
+     * re-created as an ALIAS is reported again. The outer map itself is keyed by
+     * every table name this process has seen and is never evicted; its size is
+     * bounded by the table count, not by the number of table versions. Compare
+     * {@code CacheInvalidationManager.columnsProvenAbsent}, which versions its
+     * entries for the same re-arming reason.</p>
+     */
+    private static final ConcurrentHashMap<String, AliasNamesakesReported> ALIAS_NAMESAKES_REPORTED =
+            new ConcurrentHashMap<>();
+
+    /** The columns already reported for one table, and the table version they were reported at. */
+    private static final class AliasNamesakesReported {
+        private final long version;
+        private final Set<String> columns = ConcurrentHashMap.newKeySet();
+
+        AliasNamesakesReported(long version) {
+            this.version = version;
+        }
+    }
 
     /** See {@link #enforcementLock(String)}. */
     private static final ConcurrentHashMap<String, Object> ENFORCEMENT_LOCKS =
@@ -644,7 +670,8 @@ public class GroupInsertQueryWithBatchRecords {
      * Reports a source column that ClickHouse defines as ALIAS (spec 08.04 section 3.1).
      * ClickHouse computes such a column and never stores it, so the source's value for it is
      * not replicated. This is a real divergence, not a stale cache, so it is WARNed once per
-     * table and column per process, and the WARN names the expression ClickHouse computes.
+     * table, column and table version (a DDL re-arms it), and the WARN names the expression
+     * ClickHouse computes.
      *
      * @param fullyQualifiedTableName the database-qualified table.
      * @param column                  the ALIAS column the source carries.
@@ -652,7 +679,15 @@ public class GroupInsertQueryWithBatchRecords {
      * @return true when this call wrote the WARN, false when the namesake was already reported.
      */
     static boolean warnAliasNamesake(String fullyQualifiedTableName, String column, String expression) {
-        if (!ALIAS_NAMESAKES_REPORTED.add(fullyQualifiedTableName + "." + column)) {
+        // Reported once per table, column AND table version: a DDL that
+        // invalidates the table replaces the entry, so the WARN re-arms for the
+        // new shape while the column set stays scoped to the current version.
+        long version = CacheInvalidationManager.getInstance().getVersion(fullyQualifiedTableName);
+        AliasNamesakesReported reported = ALIAS_NAMESAKES_REPORTED.compute(fullyQualifiedTableName,
+                (table, previous) -> previous != null && previous.version == version
+                        ? previous
+                        : new AliasNamesakesReported(version));
+        if (!reported.columns.add(column)) {
             return false;
         }
         log.warn("Column '{}' of {} is an ALIAS in ClickHouse ({}), so ClickHouse computes it and the "

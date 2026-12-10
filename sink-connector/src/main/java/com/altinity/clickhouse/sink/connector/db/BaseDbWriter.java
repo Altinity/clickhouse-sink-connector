@@ -214,14 +214,13 @@ public class BaseDbWriter {
         }
         parseSettingsList(DEFAULT_CUSTOM_SETTINGS).forEach(merged::putIfAbsent);
         StringBuilder out = new StringBuilder();
+        // Every value is non-null: parseSettingsList refuses a bare key, so the
+        // emitted list can never carry one.
         merged.forEach((key, value) -> {
             if (out.length() > 0) {
                 out.append(',');
             }
-            out.append(key);
-            if (value != null) {
-                out.append('=').append(value);
-            }
+            out.append(key).append('=').append(value);
         });
         return out.toString();
     }
@@ -229,11 +228,26 @@ public class BaseDbWriter {
     /**
      * Parses a {@code key=value,key=value} list into an insertion-ordered map.
      * Keys and values are trimmed, the value is everything after the FIRST
-     * {@code =}, an entry without {@code =} maps to a null value, and empty
-     * entries are skipped. A repeated key keeps its last value.
+     * {@code =}, and empty entries are skipped. A repeated key keeps its last
+     * value.
+     *
+     * <p>An entry with no {@code =} (for example the user wrote
+     * {@code clickhouse.jdbc.settings=async_insert}) or with an empty key is
+     * REFUSED, with the raw entry in the message. Emitting it would produce
+     * {@code custom_settings=async_insert,input_format_null_as_default=0,...},
+     * which the ClickHouse JDBC driver rejects as a malformed setting; and the
+     * sibling {@link #splitJdbcProperties} already refuses the same input, so
+     * the two parsers now agree instead of disagreeing.</p>
+     *
+     * @param list the configured list; null yields an empty map
+     * @return the parsed settings, in the user's order
+     * @throws IllegalArgumentException when an entry is not {@code key=value}
      */
     private static Map<String, String> parseSettingsList(String list) {
         Map<String, String> result = new LinkedHashMap<>();
+        if (list == null) {
+            return result;
+        }
         for (String entry : list.split(",")) {
             String trimmed = entry.trim();
             if (trimmed.isEmpty()) {
@@ -241,10 +255,13 @@ public class BaseDbWriter {
             }
             String[] keyValue = trimmed.split("=", 2);
             String key = keyValue[0].trim();
-            if (key.isEmpty()) {
-                continue;
+            if (keyValue.length < 2 || key.isEmpty()) {
+                throw new IllegalArgumentException(
+                        "Malformed ClickHouse session setting (expected key=value): '" + trimmed
+                                + "'. A bare setting key cannot be emitted in custom_settings: the "
+                                + "ClickHouse JDBC driver rejects the whole connection property.");
             }
-            result.put(key, keyValue.length > 1 ? keyValue[1].trim() : null);
+            result.put(key, keyValue[1].trim());
         }
         return result;
     }
@@ -277,8 +294,12 @@ public class BaseDbWriter {
             String[] keyValue = property.split("=", 2);
             String key = keyValue[0].trim();
             if (keyValue.length < 2 || key.isEmpty()) {
+                // Quote the RAW entry, not just the key: a trailing comma or a
+                // stray '=' is invisible when the message shows the key alone,
+                // and the caller has no other way to find the offending value.
                 throw new IllegalArgumentException(
-                        "Malformed JDBC property entry (expected key=value): '" + key + "'");
+                        "Malformed JDBC property entry (expected key=value): '" + property
+                                + "' (key '" + key + "')");
             }
             properties.setProperty(key, keyValue[1].trim());
         }
@@ -468,6 +489,10 @@ public class BaseDbWriter {
      * @param databaseName the name of the database
      * @param config the ClickHouse sink connector configuration
      * @return a Connection object to ClickHouse, or null if an error occurs
+     * @throws IllegalArgumentException when {@code clickhouse.jdbc.settings} is malformed.
+     *         A configuration error is not a connection failure: reporting it as one
+     *         (with no stack trace) buried the offending entry behind a generic
+     *         "Error creating ClickHouse connection" line.
      */
     public static Connection createConnection(String url, String clientName,
                                               String userName, String password,
@@ -475,17 +500,20 @@ public class BaseDbWriter {
                                               ClickHouseSinkConnectorConfig config) {
         String jdbcParams = "";
         String jdbcSettings = "";
-        
+
         Connection conn = null;
 
         if(config != null) {
             jdbcParams = config.getString(ClickHouseSinkConnectorConfigVariables.JDBC_PARAMETERS.toString());
             jdbcSettings = config.getString(ClickHouseSinkConnectorConfigVariables.JDBC_SETTINGS.toString());
         }
+        // Refused BEFORE the connection attempt and outside the catch below: an invalid
+        // setting is a configuration contradiction the operator must see verbatim.
+        String customSettings = customSettings(jdbcSettings);
         try {
             Properties properties = new Properties();
             properties.setProperty("client_name", clientName);
-            properties.setProperty("custom_settings", customSettings(jdbcSettings));
+            properties.setProperty("custom_settings", customSettings);
             boolean connectionPoolDisable = config.getBoolean(ClickHouseSinkConnectorConfigVariables.CONNECTION_POOL_DISABLE.toString());
             // Set the http connection provider to HTTP_URL_CONNECTION if connection pool is enabled.
             if(!connectionPoolDisable) {
@@ -516,7 +544,9 @@ public class BaseDbWriter {
                 conn = hikariDbSource.getConnection();
             }
         } catch (Exception e) {
-            log.error("Error creating ClickHouse connection" + e);
+            // The exception OBJECT, not string concatenation: the concatenated form
+            // printed only toString() and lost the stack trace.
+            log.error("Error creating ClickHouse connection", e);
         }
         return conn;
     }

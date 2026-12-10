@@ -306,7 +306,10 @@ def build_tier2_chunk_query(table_name, pg_schema, pk_col,
     if debug_output and debug_limit:
         limit_clause = f" LIMIT {debug_limit}"
 
-    hash_columns = list(hash_columns) if hash_columns else [pk_col]
+    # No [pk_col] fallback: pk_col is None for a table with no primary key, and
+    # [None] would render as the string "None" for every row, hashing every row
+    # identically (a silent false-equal). pk_hash_input raises instead.
+    hash_columns = list(hash_columns) if hash_columns else ([pk_col] if pk_col else [])
     hash_text = pk_hash_input(hash_columns)
     order_by = ", ".join(f'"{column}"' for column in hash_columns)
 

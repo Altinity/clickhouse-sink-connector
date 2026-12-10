@@ -35,13 +35,17 @@ enemy"), so it is held to two rules:
 - **Count tool**: `sink-connector/python/ch_sink_tools/db_compare/clickhouse_table_count.py` —
   `build_count_sql()` is the one count statement (`FINAL`, the engine's sign
   filter, the user where as one operand, the per-partition `FINAL` setting only
-  when exact, §3.7, §3.8).
+  when exact and only for an engine that supports `FINAL`, §3.7, §3.8).
+  `engine_supports_final()` is the one predicate both tools use.
 - **Shared**: `sink-connector/python/db/checksum_common.py` —
   `checksum_from_aggregate()`, the one definition of how the five aggregate
   values become the printed checksum. `sink-connector/python/db/mysql.py` and
   `sink-connector/python/db/clickhouse.py` hold the connection and catalog
   helpers; `sink-connector/python/ch_sink_tools/db/mysql.py` also holds `quote_identifier()` / `sql_literal()` and the
-  `--non_partitioned_tables_only` query. `sink-connector/python/ch_sink_tools/db_compare/_sql_text.py`
+  `--non_partitioned_tables_only` query. `sql_literal()` doubles a quote (`''`) rather than backslash-escaping
+  it: doubling is the one form that quotes correctly under both the default mode and `NO_BACKSLASH_ESCAPES`,
+  where a backslash escapes nothing and a value holding a quote could break out of the literal
+  (`test_checksum_hardening.py::TestIdentifierQuoting`). `sink-connector/python/ch_sink_tools/db_compare/_sql_text.py`
   holds the ClickHouse quoting helpers and `substitute_partition_expression()`
   (§3.12). The PostgreSQL pair is `postgres_table_checksum.py` (Tier-1 and
   Tier-2 chunk queries) and `top_level_postgres_checksum.py` (`get_ch_checksum()`).
@@ -217,6 +221,20 @@ single character `#`:
   `db.mysql.is_binary_datatype()` strips a `(length)` suffix and matches the
   bare keyword exactly, so it accepts both `DATA_TYPE` and a declared type as
   the dump loader passes it.
+- **Every value piece is NULL-guarded on both sides, unconditionally.** MySQL
+  wraps each piece in `ifnull(<piece>,'')` — not only the columns declared
+  `IS_NULLABLE = 'YES'` — and ClickHouse wraps each piece in
+  `case when <col> is null then '' else <piece> end`. `concat_ws()` **drops** a
+  `NULL` argument instead of rendering it, so any `NULL` from a piece (a `CASE`
+  or `CAST` returning `NULL` on an invalid value, a generated column, a
+  `JSON_EXTRACT` off a non-object, a `date_format()` of an invalid date) used to
+  **delete that column from the row string and shift every later column one
+  position left**; on the replica side a `NULL` anywhere in the `||'#'||` chain
+  made the whole row string `NULL`. The trailing `ISNULL(...)` bitmap (§3.3
+  below) is itself `ifnull`-wrapped so a `NULL` suffix cannot null the row text,
+  and it keeps `NULL` distinct from the empty string.
+  (`test_checksum_fidelity.py::TestNullFlagsOverEveryComparedColumn`,
+  `test_db_compare_fixes.py::TestEveryPieceIsNullGuarded`)
 - A column that is excluded (`--exclude_columns`, the connector's own
   `_sign`, `_version`, `is_deleted`, `_is_deleted`, `__is_deleted`) or
   skipped by type (floating point unless `--include_floating_point_columns`)
@@ -507,6 +525,16 @@ precision, never trimmed:
   therefore invisible; a value on the day before is compared as it is.
   `clamp_datetime_expression` without `saturate_from` keeps the plain
   `>= max` rule.
+- **Saturation applies only to an end-of-day (or midnight) bound.**
+  `saturation_floor()` returns `None` for any other upper bound, and the row
+  builders then clamp strictly at `max_value`. A user
+  `--max_datetime_value '2024-06-01 12:00:00'` is a real instant in the middle
+  of a day: its day's earlier values are ordinary, in-range source values, and
+  collapsing the whole day onto the bound made `01:00:00` and `11:00:00` hash
+  identically — a false equal (B1). The saturated day is the UTC day of a
+  `… 23:59:59` sentinel bound, and for a bound at exactly `… 00:00:00` UTC the
+  bound itself (a west zone renders it on the previous calendar day, so the
+  floor is never earlier than the bound).
 - **Clamped-value counts are printed.** Each datetime column contributes
   `clamped_datetime_flag()` = `((rendered >= saturate_from and rendered !=
   max) or rendered < min)` (without `saturate_from`: `(rendered > max or
@@ -580,11 +608,24 @@ parallel chunks:
    the two sides must run the same tool version. An empty table yields
    `md5('v2#0#0#0#0#0#')` on both sides.
 4. ClickHouse reads `FROM <db>.<table> FINAL` so that
-   `ReplacingMergeTree` versions collapse before hashing. MySQL, when the table
+   `ReplacingMergeTree` versions collapse before hashing (the modifier is written
+   only for an engine that supports it, §3.7). MySQL, when the table
    has an integer primary key and `--threads_per_table > 1`, splits the key
    range into chunks (`divide_table_into_even_chunks()`), hashes each chunk in
    its own connection and adds the five accumulators in Python; the result is
    identical to a single pass because the aggregate is a sum.
+
+5. **A `NULL` row hash stops the checksum; it is never summed as `0`.** The
+   aggregate also returns a `null_hashes` count (`sum(case when \`hash\` is
+   null then 1 else 0 end)` on MySQL, `countIf(hash is null)` on ClickHouse).
+   `sum()` skips `NULL` and `count(*)` counts the row, so a single `NULL` hash
+   used to vanish from `a..d` while still incrementing `cnt` — a divergence
+   visible only in the count, and on both sides silently. A non-zero count now
+   raises (`<n> row hash(es) are NULL ... no checksum computed`) on the side
+   that saw it. With every piece guarded (item 4 above) a `NULL` hash cannot
+   arise from the row text, so reaching this means an unguarded rendering was
+   introduced and the table must be reported, not hashed.
+   (`test_db_compare_fixes.py::TestEveryPieceIsNullGuarded`)
 
 Because the aggregate is a sum of per-row words, any change to any compared
 value of any row changes the row's MD5 and therefore, with overwhelming
@@ -639,6 +680,29 @@ the new partition and the old version stays in the old one (spec 05.02
 covers only sorting-key changes). With the setting, `FINAL` keeps both
 versions — one per partition — and the tool reported DIFFERENT for a table
 that was equal (finding C16).
+
+**`FINAL` itself is written only where the engine accepts it.** ClickHouse's
+`MergeTreeData::supportsFinal()` (24.8,
+`src/Storages/MergeTree/MergeTreeData.cpp:533-541`) returns true for the
+Collapsing, Summing, Aggregating, Replacing, Graphite and VersionedCollapsing
+modes only; plain `MergeTree` and `ReplicatedMergeTree` are mode Ordinary
+there, and the server answers `Code: 181 ILLEGAL_FINAL`
+(`src/Interpreters/InterpreterSelectQuery.cpp:950-955`). Both tools therefore
+read `system.tables.engine_full` once per table and gate the modifier on
+`engine_supports_final()` (`clickhouse_table_checksum.py`), which matches the
+engine **name** (anchored, so `ReplacingMergeTreeBackup` is not taken for
+`ReplacingMergeTree`) across the plain, `Replicated*` and `Shared*` variants.
+An engine that cannot be read — no catalog row, a `View`, an empty
+`engine_full` — answers False: a statement without `FINAL` runs on every
+engine, while `FINAL` on a plain `MergeTree` aborts the whole run. Before this
+the count tool wrote `FINAL` unconditionally and died on the first `MergeTree`
+table with `Code: 181`, and the checksum tool carried the same latent defect
+(it only survived because connector-created tables are `ReplacingMergeTree`).
+The per-partition setting follows `FINAL`: it is a modifier OF a `FINAL` read,
+so when `FINAL` is not written neither is the setting.
+(`test_checksum_fidelity.py::TestFinalAcrossPartitions`,
+`db_compare/tests/test_db_compare_fixes.py::TestCountSqlIsGatedOnEngineSupport`,
+`db_compare/tests/test_db_compare_fixes.py::TestChecksumSqlIsGatedOnEngineSupport`)
 
 The setting is therefore applied only when it cannot change the result:
 when the partition key is a **function of the sorting key**, i.e. every
@@ -746,6 +810,25 @@ the operator's record of that. Compared by default: every type in the §3.3 tabl
   for `\[` and error 3689 "unrecognized escape sequence" for `\u` — so the
   opt-in could never run. Verified against MySQL 8.0: the doubled form renders
   `{"a": 1.0, "e": -2.50}` as `{"a":1,"e":-2.5}`.
+  The second expression's replacement text is `CONCAT('":', '$1')`, never the
+  bare literal `'":$1'`. MySQL evaluates the `CONCAT` to that same literal, so
+  the checksum the server computes is unchanged, and the expression stays valid
+  in a raw `mysql` client. `CONCAT` is required because of how the MySQL side
+  executes statements: every statement goes through SQLAlchemy `text()`, and
+  SQLAlchemy 2.0.54 (`sql/compiler.py:258`) widened the bind-parameter pattern
+  to `(?<![:\w\$\x5c]):([\w\$]+)(?![:\w\$])` -- `$` is now part of the bind
+  name, so the bare token `'":$1'` IS a bind parameter named `$1`. The
+  statement then compiles with one parameter, and `pymysql`'s `query % args`
+  raises `KeyError: '$1'` before the server sees the query (measured end to
+  end with SQLAlchemy 2.0.54 and pymysql 1.2.3: a run over seven tables
+  reported five MATCH and two ERROR; measured on SQLAlchemy 2.1.9, whose
+  pattern is back to `:(\w+)`, the same literal compiles unchanged). With the
+  colon and the group reference in separate string literals, neither pattern
+  can match `:$1`, and the statement compiles byte-for-byte unchanged with no
+  bind parameters. The same rule applies to every group reference: a bare
+  `:name` would be rewritten the same way, so no replacement may carry one.
+  (`TestJsonExpressionSurvivesSQLAlchemyText` in
+  `db_compare/tests/test_db_compare_fixes.py`)
   (`TestFloatAndJsonCoverage::test_mysql_json_normalisation_keeps_its_regex_escaping`)
 
 (`test_checksum_fidelity.py::TestFloatAndJsonCoverage`)

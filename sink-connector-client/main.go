@@ -13,7 +13,11 @@ import (
 	cli "github.com/urfave/cli"
 )
 
-var requestOptions = &grequests.RequestOptions{}
+// requestOptions carries a request deadline. Without one, grequests builds a client with Go's zero-value
+// http.Client semantics (no timeout at all), so a half-open connection to the connector's REST server hangs the
+// CLI forever. RequestTimeout is grequests' field for it; there is no field named Timeout. postJSON reads the
+// value from here so the two never diverge.
+var requestOptions = &grequests.RequestOptions{RequestTimeout: 30 * time.Second}
 
 type UpdateBinLog struct {
 	File           string `json:"binlog_file"`
@@ -84,7 +88,7 @@ func getHTTPDeleteCall(url string) (*grequests.Response, error) {
 
 // postJSON posts a JSON body with options of its own, so the body is not carried into later requests.
 func postJSON(url string, body interface{}) (*grequests.Response, error) {
-	resp, err := grequests.Post(url, &grequests.RequestOptions{JSON: body})
+	resp, err := grequests.Post(url, &grequests.RequestOptions{JSON: body, RequestTimeout: requestOptions.RequestTimeout})
 	return checkResponse("POST", url, resp, err)
 }
 
@@ -328,10 +332,10 @@ func handleDeleteOffsets(c *cli.Context) error {
 	var deleteOffsetsUrl = getServerUrl(DELETE_OFFSETS, c)
 	log.Println("Sending request to URL: " + deleteOffsetsUrl)
 	_, err := getHTTPDeleteCall(deleteOffsetsUrl)
-	pause(5 * time.Second)
 	if err != nil {
 		return fmt.Errorf("error deleting offsets: %w", err)
 	}
+	pause(5 * time.Second)
 	log.Println("Offsets deleted successfully")
 	return nil
 }
@@ -349,10 +353,10 @@ func handleDDLTranslate(c *cli.Context) error {
 	var ddlTranslateUrl = getServerUrl(DDL_TRANSLATE, c)
 	log.Println("Sending request to URL: with DDL: " + userInput + " to " + ddlTranslateUrl)
 	resp, err := getHTTPPostCall(ddlTranslateUrl, userInput)
-	pause(5 * time.Second)
 	if err != nil {
 		return fmt.Errorf("error translating DDL: %w", err)
 	}
+	pause(5 * time.Second)
 	log.Println(resp.String())
 	return nil
 }
@@ -365,10 +369,10 @@ func handleDeleteSchemaHistory(c *cli.Context) error {
 	var deleteSchemaHistoryUrl = getServerUrl(DELETE_SCHEMA_HISTORY, c)
 	log.Println("Sending request to URL: " + deleteSchemaHistoryUrl)
 	_, err := getHTTPDeleteCall(deleteSchemaHistoryUrl)
-	pause(5 * time.Second)
 	if err != nil {
 		return fmt.Errorf("error deleting schema history: %w", err)
 	}
+	pause(5 * time.Second)
 	log.Println("Schema history deleted successfully")
 	return nil
 }

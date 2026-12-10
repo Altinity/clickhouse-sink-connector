@@ -105,6 +105,61 @@ placeholder's column is in the binding map and otherwise throws
 always a subset of the map it was built from, so this fires only when the two
 maps disagree; an unbound parameter never reaches `addBatch()`.
 
+### 3.6 A column the connector populates is not a stale cache
+`PreparedStatementFieldMapper.insertPreparedStatement` walks the statement's
+column map. A column the record's schema lacks is normally the stale-cache
+condition of §3.4 — the guard that stops a dropped source value being
+NULL-filled with a successful batch. The connector's OWN columns are the
+exception: `store.kafka.metadata` (`handleKafkaMetadata`) and `store.raw.data`
+(`handleRawDataStorage`) are populated by the connector, are never in the
+source record, and are bound AFTER that loop into the placeholder the INSERT
+already reserved for them. The guard ran before those handlers and knew none
+of them, so with `store.kafka.metadata=true` a table carrying the metadata
+columns of `doc/Kafka_metadata.md` could never be written: the first batch
+failed with `StaleSchemaCacheException` on `_timestamp`, was retried against
+the same correctly-read schema, and stalled forever (measured: 210 occurrences
+over 2 minutes, then a 30 s retry loop; `store.raw.data` had the identical
+defect).
+
+Rule: the guard exempts a column **only when an ENABLED path will provably
+bind it**, and `ps.setNull(index, Types.OTHER)` is bound first so the
+placeholder is never left unset:
+- `store.kafka.metadata=true` AND the name is one of the `KafkaMetaData`
+  columns (`_topic`, `_key`, `_offset`, `_timestamp`, `_timestamp_ms`,
+  `_ts_ms`, `_partition`, `_server_id`, `_gtid`, `_binlog_file`,
+  `_binlog_pos`, `_binlog_row`, `_server_thread`) AND the column is in the
+  statement's column map. The comparison is the EXACT spelling the handler
+  looks up in the parameter-index map — a table hand-created as `_TIMESTAMP`
+  gets a placeholder from `QueryFormatter.isKafkaMetaDataColumn` (which is
+  case-insensitive) that the handler would never fill, so it is not exempt.
+- `store.raw.data=true` AND the column is the configured
+  `store.raw.data.column` AND its declared type contains `String` (the test
+  the handler itself applies) AND it is in the statement's column map.
+
+Everything else still throws. Concretely: an arbitrary dropped column whose
+placeholder IS in the map (`foo_removed_col` on a stale template) still raises
+`StaleSchemaCacheException` even with `store.kafka.metadata=true`. A
+`_timestamp` column with `store.kafka.metadata=false` is NOT exempt — doing so
+would blank the column on every row of the table — so the guard reaches it
+whenever a template reserved a placeholder for it. `QueryFormatter` only
+reserves one when the feature is on (line 546, `if (includeKafkaMetaData)`),
+so on the normal path that column reserves no placeholder and is Case B (§3.1):
+ClickHouse applies its DEFAULT. The exemption is derived from the same
+`KafkaMetaData` enum and the same configuration keys the handlers read, so an
+exempted column and a bound column cannot diverge.
+
+**The `_key` case (bind-time completeness).** `addKafkaMetaData` sets nothing
+for a null record key, which left the `_key` placeholder unset and made the
+driver's `addBatch()` fail on a null that names nothing. The exemption binds
+NULL at that index first, so a NULL `_key` is stored as NULL and every
+placeholder of the template is set before `addBatch()`.
+
+**The raw-data column with no declared type.** `handleRawDataStorage` read
+`columnNameToDataTypeMap.get(configured)` and then called `.contains("String")`
+on it *before* the containment test — an NPE rather than a skipped bind when
+the configured column is not in the table. Both the handler and the exemption
+now use `isRawDataColumn`, which reads the type null-safely.
+
 ---
 
 ## 4. Invariants Preserved
@@ -131,6 +186,34 @@ maps disagree; an unbound parameter never reaches `addBatch()`.
   INSERT, and the bind-time mapper writes the rest of the row without error.
 - `NullValueColumnDropTest.testSchemaDefaultIsNotSubstitutedForNull()` — §3.3:
   the Connect-schema default is never bound in place of a stored `null`.
+- `ConnectorPopulatedColumnStaleCacheTest.kafkaMetadataColumnsAreBoundNotRejected()`,
+  `ConnectorPopulatedColumnStaleCacheTest.kafkaMetadataColumnsBindTheRecordValues()`,
+  `ConnectorPopulatedColumnStaleCacheTest.nullKeyBindsNullRatherThanNothing()` — §3.6:
+  with `store.kafka.metadata=true` a table carrying every column of
+  `doc/Kafka_metadata.md` binds instead of throwing; every placeholder is set
+  and carries the record's own value (`_timestamp` as an epoch second,
+  `_timestamp_ms` in millis, `_ts_ms` the source commit time).
+- `ConnectorPopulatedColumnStaleCacheTest.rawDataColumnIsBoundNotRejected()` — §3.6:
+  with `store.raw.data=true` and a custom `store.raw.data.column`, the raw-data
+  column binds the record's JSON instead of throwing.
+- `ConnectorPopulatedColumnStaleCacheTest.kafkaMetadataColumnWithTheFeatureOffIsStillAStaleCache()`,
+  `ConnectorPopulatedColumnStaleCacheTest.genuinelyUnknownColumnIsStillAStaleCache()` — §3.6:
+  the exemption does not weaken the guard — `_timestamp` with
+  `store.kafka.metadata=false`, and an arbitrary dropped column `foo_removed_col`
+  even with the feature on, still throw `StaleSchemaCacheException`.
+- `ConnectorPopulatedColumnStaleCacheTest.kafkaMetadataColumnWithTheFeatureOffGetsNoPlaceholder()`
+  — §3.6 and Case B: with the feature off the real generated INSERT reserves no
+  placeholder for `_timestamp`, so that column takes Case B (ClickHouse DEFAULT)
+  and the row writes — the guard is not the thing that would blank it.
+- `ConnectorPopulatedColumnStaleCacheTest.kafkaMetadataExemptionRequiresTheFeatureToBeEnabled()`,
+  `ConnectorPopulatedColumnStaleCacheTest.rawDataExemptionFollowsConfigurationAndType()` — §3.6:
+  the exemption predicates (enabled flag, the `KafkaMetaData` spelling, the
+  configured raw-data column and its `String` type).
+- `ConnectorPopulatedColumnStaleCacheTest.generatedInsertReservesAPlaceholderPerMetadataColumn()`,
+  `ConnectorPopulatedColumnStaleCacheTest.preAlterRecordStillBindsWithoutError()` — §3.6
+  and Case B: the real generated INSERT reserves a placeholder per metadata
+  column, and a column the record does not carry reserves none and stays
+  unbound without error.
 - `StaleCacheBindingMapTest.materializedColumnConvertedMidBatchIsBoundInTheSameBatch()`,
   `StaleCacheBindingMapTest.columnFoundByStaleCacheReReadIsBoundInTheSameBatch()`,
   `StaleCacheBindingMapTest.templatesBuiltBeforeAndAfterAReReadAreEachBoundWithTheirOwnMap()`
@@ -191,4 +274,14 @@ Recovery posture: membership is decided from the record's schema and a disagreem
   - **RTO**: not applicable.
   - **Test**: `ClickHouseOnlyColumnTest.testClickHouseOnlyColumnIsOmittedFromGeneratedInsert()` (query-formatting half, through `GroupInsertQueryWithBatchRecords.updateQueryToRecordsMap`), `ClickHouseOnlyColumnTest.testClickHouseOnlyColumnRecordWritesWithoutError()` (bind-time half, through `PreparedStatementFieldMapper.insertPreparedStatement`, asserting no index outside the real columns is ever touched and the call completes without error).
 
-Summary: 4 failure modes, 1 known problem, 0 open items.
+- **A connector-populated column rejected as a stale cache (defect, fixed)**
+  - **Trigger**: `store.kafka.metadata=true` (or `store.raw.data=true`) against a table carrying the corresponding columns, with those columns absent from the source record's schema — which is always, since the connector writes them. `QueryFormatter` reserves a placeholder per metadata column (`isKafkaMetaDataColumn`, `sourceColumnName.equalsIgnoreCase(rawDataColumn)`), so the column is in `columnNameToIndexMap`, but not in the record's schema.
+  - **Behaviour** (required; was a known problem): the bind-time guard of §3.4 exempts a column only when an ENABLED path will provably bind it (§3.6) — the `KafkaMetaData` columns with `store.kafka.metadata=true`, and the configured `store.raw.data.column` of a `String` type with `store.raw.data=true` — and binds `ps.setNull` first, so `_key` is set even for a null record key. Everything else stays the loud `StaleSchemaCacheException` of §3.4.
+  - **Detection**: pre-fix, ERROR `StaleSchemaCacheException` naming `_timestamp` (or the configured raw-data column), one per attempt, followed by the retriable-error retry line — never a successful batch, because the retry re-reads the same correct schema.
+  - **Blast radius**: total for the affected table: every row of every batch fails, so the topic stalls behind the guarded table and lag grows without bound. Nothing is written wrongly.
+  - **Recovery**: automatic, with the corrected bind path; no operator action on the ClickHouse table.
+  - **RTO**: the next batch after the fixed connector starts.
+  - **Test**: `ConnectorPopulatedColumnStaleCacheTest.kafkaMetadataColumnsAreBoundNotRejected()`, `ConnectorPopulatedColumnStaleCacheTest.kafkaMetadataColumnsBindTheRecordValues()`, `ConnectorPopulatedColumnStaleCacheTest.nullKeyBindsNullRatherThanNothing()`, `ConnectorPopulatedColumnStaleCacheTest.rawDataColumnIsBoundNotRejected()` (the exemption binds), and `ConnectorPopulatedColumnStaleCacheTest.kafkaMetadataColumnWithTheFeatureOffIsStillAStaleCache()`, `ConnectorPopulatedColumnStaleCacheTest.genuinelyUnknownColumnIsStillAStaleCache()` (the guard still fires).
+  - **Base behaviour (pre-fix)**: the first batch of a class-N/D stream against such a table fails forever, and no row is ever written.
+
+Summary: 5 failure modes, 1 known problem, 0 open items.

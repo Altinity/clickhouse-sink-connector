@@ -42,8 +42,17 @@ public class DDLSchemaChangeWaiter {
     /** Default polling interval (ms) between visibility checks. */
     public static final long DEFAULT_POLL_INTERVAL_MS = 100;
 
-    /** Matches a backtick-quoted identifier (doubled backtick = literal) or an unquoted column name. */
-    private static final String COLUMN_IDENTIFIER_REGEX = "(`(?:[^`]|``)+`|[^`\\s,;]+)";
+    /**
+     * Matches a quoted identifier -- backtick-quoted (doubled backtick = literal) or
+     * double-quoted (doubled double quote = literal) -- or an unquoted column name.
+     *
+     * <p>The double-quoted form is here because {@link #maskStringLiterals(String)} blanks the
+     * body of every double-quoted region: a double-quoted COLUMN NAME is still capturable
+     * this way (the capture is sliced from the original statement), while a double-quoted
+     * string literal in a comment or default can no longer be mistaken for a name.</p>
+     */
+    private static final String COLUMN_IDENTIFIER_REGEX =
+            "(`(?:[^`]|``)+`|\"(?:[^\"]|\"\")+\"|[^`\"\\s,;]+)";
 
     /**
      * Regex to extract column names from ALTER TABLE ... ADD COLUMN statements.
@@ -117,6 +126,33 @@ public class DDLSchemaChangeWaiter {
             "\\bIF\\s+EXISTS\\b",
             Pattern.CASE_INSENSITIVE
     );
+
+    /**
+     * Every clause pattern above searches the statement for a keyword phrase
+     * followed by an identifier. None of them knows what a string literal or a
+     * comment is, so a keyword phrase inside {@code COMMENT '...'},
+     * {@code DEFAULT '...'}, {@code -- ...}, {@code # ...} or {@code /* ... *}{@code /}
+     * matched as if it were a clause: an ADD COLUMN carrying
+     * {@code COMMENT 'add column for tracking'} produced the phantom column
+     * {@code for}, which no table can ever hold, so {@code satisfied()} stayed
+     * false for the whole {@code ddl.schema.change.timeout.ms} and the DDL
+     * failed terminally on a schema change that had in fact been applied.
+     *
+     * <p>The statement is therefore masked first: every character inside a
+     * single-quoted literal or a comment is replaced by a space, which is the
+     * same length, so a match found in the masked text has the same offsets in
+     * the original and the captured name (and the type after it) is sliced from
+     * the ORIGINAL text. Masking the original in place would destroy the type
+     * of a {@code MODIFY COLUMN e Enum8('add column'=1, 'b'=2)}, whose quoted
+     * labels are part of the type {@code normalizeType} compares against
+     * {@code system.columns}; slicing keeps them byte for byte.</p>
+     *
+     * <p>Quoted identifiers are never masked: backticks (and double quotes,
+     * which ClickHouse also accepts as identifier quoting) are skipped as a
+     * whole, so a quote or a {@code --} inside a column name does not open a
+     * literal or a comment, and the column patterns still capture the name.</p>
+     */
+    private static final char MASK_CHAR = ' ';
 
     private final long timeoutMs;
     private final long pollIntervalMs;
@@ -266,12 +302,14 @@ public class DDLSchemaChangeWaiter {
      *         database can be determined
      */
     static String[] parseAlterTarget(String ddl, String defaultDatabase) {
-        Matcher m = ALTER_TABLE_PATTERN.matcher(ddl);
+        Matcher m = ALTER_TABLE_PATTERN.matcher(maskStringLiterals(ddl));
         if (!m.find()) {
             return null;
         }
-        String first = unquote(m.group(1));
-        String second = m.group(2) == null ? null : unquote(m.group(2));
+        String first = originalGroup(ddl, m, 1);
+        String second = m.group(2) == null ? null : originalGroup(ddl, m, 2);
+        first = unquote(first);
+        second = second == null ? null : unquote(second);
         String database = second == null ? defaultDatabase : first;
         String table = second == null ? first : second;
         if (database == null || database.isEmpty()) {
@@ -282,36 +320,185 @@ public class DDLSchemaChangeWaiter {
         return new String[]{database, table};
     }
 
+    /**
+     * Removes the quoting of a captured identifier: backticks (a doubled backtick is one
+     * literal backtick) or double quotes (a doubled double quote is one literal double quote,
+     * ClickHouse accepts both as identifier quoting).
+     */
     private static String unquote(String identifier) {
-        if (identifier.length() >= 2 && identifier.startsWith("`") && identifier.endsWith("`")) {
-            return identifier.substring(1, identifier.length() - 1).replace("``", "`");
+        if (identifier.length() >= 2) {
+            if (identifier.startsWith("`") && identifier.endsWith("`")) {
+                return identifier.substring(1, identifier.length() - 1).replace("``", "`");
+            }
+            if (identifier.startsWith("\"") && identifier.endsWith("\"")) {
+                return identifier.substring(1, identifier.length() - 1).replace("\"\"", "\"");
+            }
         }
         return identifier;
     }
 
     /**
+     * Replaces the body of every string literal and every comment with spaces, keeping the
+     * length and every character position, so a pattern match found on the masked text has the
+     * same offsets in the original statement.
+     *
+     * <p>Masked (replaced by {@link #MASK_CHAR}, length preserved):
+     * <ul>
+     *   <li>single-quoted literals ({@code 'add column x'}) and double-quoted ones
+     *       ({@code "drop column y"}), with both MySQL escape forms honoured:
+     *       {@code \'} / {@code \"} (a backslash escapes the next character, whatever it
+     *       is) and the doubled quote {@code ''} / {@code ""};</li>
+     *   <li>{@code -- ...} and {@code # ...} comments, to the end of the line, and
+     *       {@code /* ... *}{@code /} comments, exactly as the target server's lexer reads
+     *       them.</li>
+     * </ul>
+     *
+     * <p>NOT masked: backticked identifiers. A backticked name is skipped as a whole, so a
+     * {@code '}, a {@code --} or a {@code /*} inside it cannot open a literal or a comment,
+     * and the column patterns still capture the name they match ({@code ADD COLUMN `my col`},
+     * {@code `a--b`}). Masking a name would leave nothing to capture.</p>
+     *
+     * <p>A literal or comment that is never closed masks to the end of the statement, which
+     * is the safe direction: a clause phrase cannot be matched inside text that does not
+     * parse as a closure anyway.</p>
+     *
+     * @param ddl the statement, may be null
+     * @return an equal-length copy with every literal body and comment blanked, or null when
+     *         {@code ddl} is null
+     */
+    static String maskStringLiterals(String ddl) {
+        if (ddl == null) {
+            return null;
+        }
+        char[] masked = ddl.toCharArray();
+        int n = masked.length;
+        int i = 0;
+        while (i < n) {
+            char c = masked[i];
+            if (c == '`') {
+                // A quoted identifier: skip it whole so its contents are neither masked nor
+                // able to open a literal or a comment. A doubled backtick is a literal one.
+                i++;
+                while (i < n) {
+                    if (masked[i] == '`') {
+                        if (i + 1 < n && masked[i + 1] == '`') {
+                            i += 2;
+                            continue;
+                        }
+                        i++;
+                        break;
+                    }
+                    i++;
+                }
+            } else if (c == '\'' || c == '"') {
+                i = maskQuoted(masked, i, c);
+            } else if (c == '-' && i + 1 < n && masked[i + 1] == '-') {
+                i = maskToEndOfLine(masked, i);
+            } else if (c == '#') {
+                i = maskToEndOfLine(masked, i);
+            } else if (c == '/' && i + 1 < n && masked[i + 1] == '*') {
+                i = maskBlockComment(masked, i);
+            } else {
+                i++;
+            }
+        }
+        return new String(masked);
+    }
+
+    /**
+     * Masks one quoted region starting at {@code start} (the opening quote) and returns the
+     * index just after its closing quote, or the end of the input when it is never closed.
+     *
+     * <p>The opening and closing quotes are KEPT and only the body is blanked: ClickHouse
+     * accepts a double-quoted identifier as well as a backticked one, and the column
+     * patterns must still be able to capture {@code ADD COLUMN "c"} -- the body comes back
+     * from the original statement by offset, so {@code "c"} masks to {@code " "} and stays
+     * a capturable name, while a double-quoted STRING literal in a {@code COMMENT} or
+     * {@code DEFAULT} no longer carries the clause phrase it used to be searched for.</p>
+     */
+    private static int maskQuoted(char[] masked, int start, char quote) {
+        int n = masked.length;
+        int i = start + 1;
+        while (i < n) {
+            char c = masked[i];
+            if (c == '\\' && i + 1 < n) {
+                masked[i] = MASK_CHAR;
+                masked[i + 1] = MASK_CHAR;
+                i += 2;
+            } else if (c == quote) {
+                if (i + 1 < n && masked[i + 1] == quote) {
+                    masked[i] = MASK_CHAR;
+                    masked[i + 1] = MASK_CHAR;
+                    i += 2;
+                } else {
+                    return i + 1;
+                }
+            } else {
+                masked[i] = MASK_CHAR;
+                i++;
+            }
+        }
+        return i;
+    }
+
+    /** Masks from {@code start} to (not including) the end of the line. */
+    private static int maskToEndOfLine(char[] masked, int start) {
+        int i = start;
+        while (i < masked.length && masked[i] != '\n' && masked[i] != '\r') {
+            masked[i] = MASK_CHAR;
+            i++;
+        }
+        return i;
+    }
+
+    /** Masks a {@code /* ... *}{@code /} comment including its markers. */
+    private static int maskBlockComment(char[] masked, int start) {
+        int n = masked.length;
+        int i = start;
+        while (i < n) {
+            if (masked[i] == '*' && i + 1 < n && masked[i + 1] == '/') {
+                masked[i] = MASK_CHAR;
+                masked[i + 1] = MASK_CHAR;
+                return i + 2;
+            }
+            masked[i] = MASK_CHAR;
+            i++;
+        }
+        return i;
+    }
+
+    /**
      * What the statement leaves true of each column it touches, applying its clauses in the
      * order they were written so that the LAST clause about a column wins.
+     *
+     * <p>Matching runs on {@link #maskStringLiterals(String) the masked statement} so a clause
+     * phrase inside a {@code COMMENT} or {@code DEFAULT} literal cannot become a column; the
+     * captured names and the type that follows them are then sliced from the ORIGINAL statement
+     * at the same offsets, so quoted type labels ({@code Enum8('a'=1, 'b'=2)}) survive intact.</p>
      */
     static Map<String, ColumnExpectation> expectedColumnState(String ddl) {
         // position in the statement -> the action it performs; ordered by position
         TreeMap<Integer, Runnable> actions = new TreeMap<>();
         Map<String, ColumnExpectation> state = new LinkedHashMap<>();
+        if (ddl == null || ddl.isEmpty()) {
+            return state;
+        }
+        String masked = maskStringLiterals(ddl);
 
-        Matcher add = ADD_COLUMN_PATTERN.matcher(ddl);
+        Matcher add = ADD_COLUMN_PATTERN.matcher(masked);
         while (add.find()) {
-            String name = unquote(add.group(1));
+            String name = unquote(originalGroup(ddl, add, 1));
             actions.put(add.start(), () -> state.put(name, new ColumnExpectation(true, null)));
         }
-        Matcher drop = DROP_COLUMN_PATTERN.matcher(ddl);
+        Matcher drop = DROP_COLUMN_PATTERN.matcher(masked);
         while (drop.find()) {
-            String name = unquote(drop.group(1));
+            String name = unquote(originalGroup(ddl, drop, 1));
             actions.put(drop.start(), () -> state.put(name, new ColumnExpectation(false, null)));
         }
-        Matcher rename = RENAME_COLUMN_PATTERN.matcher(ddl);
+        Matcher rename = RENAME_COLUMN_PATTERN.matcher(masked);
         while (rename.find()) {
-            String oldName = unquote(rename.group(1));
-            String newName = unquote(rename.group(2));
+            String oldName = unquote(originalGroup(ddl, rename, 1));
+            String newName = unquote(originalGroup(ddl, rename, 2));
             boolean ifExists = IF_EXISTS_PATTERN.matcher(rename.group(0)).find();
             actions.put(rename.start(), () -> {
                 state.put(oldName, new ColumnExpectation(false, null));
@@ -323,15 +510,31 @@ public class DDLSchemaChangeWaiter {
                 }
             });
         }
-        Matcher modify = MODIFY_COLUMN_PATTERN.matcher(ddl);
+        Matcher modify = MODIFY_COLUMN_PATTERN.matcher(masked);
         while (modify.find()) {
-            String name = unquote(modify.group(1));
+            String name = unquote(originalGroup(ddl, modify, 1));
+            // The type starts right after the name and is read from the ORIGINAL text: its
+            // Enum labels are string literals the mask blanks, and normalizeType compares them
+            // against system.columns verbatim.
             String type = typeAfter(ddl, modify.end());
             boolean ifExists = IF_EXISTS_PATTERN.matcher(modify.group(0)).find();
             actions.put(modify.start(), () -> state.put(name, new ColumnExpectation(true, type, ifExists)));
         }
         actions.values().forEach(Runnable::run);
         return state;
+    }
+
+    /**
+     * The text a capture group matched, taken from the original statement so that masking never
+     * reaches the result. Offsets are shared because masking is length-preserving.
+     */
+    private static String originalGroup(String original, Matcher maskedMatcher, int group) {
+        int start = maskedMatcher.start(group);
+        int end = maskedMatcher.end(group);
+        if (start < 0 || end < 0 || end > original.length() || start > end) {
+            return "";
+        }
+        return original.substring(start, end);
     }
 
     /**
@@ -536,9 +739,14 @@ public class DDLSchemaChangeWaiter {
      */
     static List<String> extractColumnNames(String ddl, Pattern pattern) {
         List<String> columns = new ArrayList<>();
-        Matcher matcher = pattern.matcher(ddl);
+        if (ddl == null || ddl.isEmpty()) {
+            return columns;
+        }
+        // Same literal masking as expectedColumnState: a clause phrase inside a COMMENT or
+        // DEFAULT literal is not a column, and the name is sliced from the original text.
+        Matcher matcher = pattern.matcher(maskStringLiterals(ddl));
         while (matcher.find()) {
-            columns.add(unquote(matcher.group(1)));
+            columns.add(unquote(originalGroup(ddl, matcher, 1)));
         }
         return columns;
     }

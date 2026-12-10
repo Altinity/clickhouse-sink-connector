@@ -38,9 +38,21 @@ For each dequeued batch, `ClickHouseBatchRunnable.processBatch`:
 2. Data-table processing **skipped** because both flags are true: no
    `DbWriter` is obtained for any data table, no table is auto-created, no
    INSERT is bound, no SCD2 statement runs. `result` stays `true`.
-3. The batch is handed to the offset FIFO as written
-   (`DebeziumOffsetManagement.checkIfBatchCanBeCommitted`, 09.01 §3.2) and
-   acknowledged in handoff order.
+3. `mergeDurablyInsertedOffsets(batch)` records the batch's highest offset
+   per `TopicPartition` in `ClickHouseBatchRunnable.durablyInsertedOffsets`,
+   the same map the regular write path advances. Only then is the batch handed
+   to the offset FIFO as written (`DebeziumOffsetManagement.checkIfBatchCanBeCommitted`,
+   09.01 §3.2) and acknowledged in handoff order.
+
+Step 3 used to be missing: the log-only branch published metrics and
+returned, so the map stayed empty for every partition and
+`ClickHouseSinkTask.preCommit()` fell through to "trust the offset Connect
+gives us". Connect could then commit past queued batches whose audit rows
+were still unwritten — silent loss of audit rows on a restart, which in this
+mode is loss of the replica itself. The merge runs only
+after `addRecordsToHistoryTable` returned without throwing (step 1 is the
+first statement of `processBatch`), so a failed audit write never advances
+the watermark.
 
 Formal: `Replication.History.log_only_runnable_writes_no_data_rows`,
 `Replication.History.log_only_history_still_written`.
@@ -140,6 +152,9 @@ effect in this mode on either engine: nothing is routed.
 ## 5. Verification Criteria
 - `ReplicationLogOnlyIT.testReplicationLogOnlyWritesToBinlogHistoryOnly()` — §3.1 with `snapshot.mode=initial`: `employees.log_only_test` holds zero rows, `binlog_history.history` exists and holds rows, and no `binlog_history.log_only_test` table was created; the assertion messages name the table each query counts (resolved Gap G-12.05-3).
 - The end-to-end history suite (single-threaded variants) — §3.3: on the single-threaded engine in mode 3 the audit database holds only the audit table; `processRecordsByTopic` is never reached (no unit test can observe the skip without a live audit-table connection).
+- `ReplicationLogOnlyDurableWatermarkTest.logOnlySuccessAdvancesTheWatermark()` — §3.1 step 3: a successful log-only batch records the highest offset of every partition in the durable map.
+- `ReplicationLogOnlyDurableWatermarkTest.logOnlyFailureDoesNotAdvanceTheWatermark()` — §3.1 step 3 / §3.2: a batch whose audit write throws records nothing, so `preCommit` cannot commit past rows that are not in ClickHouse.
+- `ReplicationLogOnlyDurableWatermarkTest.redeliveryDoesNotLowerTheWatermark()`, `ReplicationLogOnlyDurableWatermarkTest.mergeHelperToleratesEmptyInput()`, `ReplicationLogOnlyDurableWatermarkTest.mergeHelperSkipsRecordsWithoutCoordinates()` — §3.1 step 3: the merge is max-per-partition and inert on a null, empty or coordinate-less batch.
 - `ClickHouseBatchWriterDatabaseResolutionTest.testResolveDatabaseNameReplicationHistoryProtected()`, `ClickHouseBatchWriterDatabaseResolutionTest.testResolveDatabaseNameLogOnlyAloneIsStandard()` — the single-threaded routing predicate: `enable` routes to the history database; `log_only` alone does not (12.01 §3.4).
 - `MySqlDDLParserListenerImplTest.testReplicationHistorySkipsDatabaseLevelDdl()` — §3.4: database-level DDL translates to nothing in history mode.
 - The end-to-end history suite (three connectors side by side, kill -9 restart, single-threaded variants, degenerate combination) — a mode-3 connector on each engine writes only the audit table, executes no DDL, and resumes after a kill -9 with its offset behind no un-audited record.

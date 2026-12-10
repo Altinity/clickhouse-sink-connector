@@ -314,7 +314,10 @@ public class ReplicationHistoryHandler {
     public UpdateQueryParams buildUpdateQueryParams(ClickHouseStruct record) {
         // Convert epoch seconds to date strings
         String validToMax = openRowSentinel();
-        String binlogRecordTimestamp = serverDateTime(record.getTsSec());
+        // effectiveEventTimestampSeconds() resolves ts_sec -> ts_ms -> debezium_ts_ms: the
+        // Kafka Connect path never populates source.ts_sec, and serverDateTime(-1) rendered the
+        // close row's _valid_to as epoch 0 -- 1970-01-01 -- with no error.
+        String binlogRecordTimestamp = serverDateTime(record.effectiveEventTimestampSeconds());
 
         // The record's standard version, shared by every row this event emits.
         long version = resolveVersion(record);

@@ -20,22 +20,47 @@ import java.util.regex.Pattern;
  */
 final class DdlTableNames {
 
-    /** A possibly-quoted, possibly database-qualified table identifier. */
+    /** One identifier part: backticked, double-quoted, or a bare word. */
+    private static final String ID_PART = "(?:`(?:[^`]|``)+`|\"(?:[^\"]|\"\")+\"|[^\\s`\".,;]+)";
+
+    /**
+     * A possibly-quoted, possibly database-qualified table identifier: one or
+     * two {@link #ID_PART}s joined by a dot that is OUTSIDE any quote.
+     * <p>
+     * The parts are quote-aware rather than {@code [A-Za-z0-9_$]+}, so a
+     * quoted name may itself contain dots: {@code `my.db`.`a.1`} is the
+     * database {@code my.db} and the table {@code a.1}, not four pieces. The
+     * language began emitting these names when a quoted table or database is
+     * mirrored, and a dotted one used to be cut at the inner dot, invalidating
+     * a cache key ({@code db1.1}) no writer ever uses.
+     */
     private static final String QUALIFIED_NAME =
-            "[`\"]?[A-Za-z0-9_$]+[`\"]?(?:\\.[`\"]?[A-Za-z0-9_$]+[`\"]?)?";
+            ID_PART + "(?:\\." + ID_PART + ")?";
+
+    /**
+     * The character that must NOT precede a rename side: an identifier
+     * character, so a match cannot begin in the middle of a word
+     * ({@code RENAME} must not yield {@code ENAME}).
+     * <p>
+     * A {@code \b} cannot do this job: it is a boundary between a word and a
+     * non-word character, and a BACKTICK is a non-word character, so
+     * {@code \b(`shop`.`orders`)} never matches -- every quoted rename went
+     * unparsed and neither side of it invalidated its cache key.
+     */
+    private static final String ID_BOUNDARY = "(?<![A-Za-z0-9_$])";
 
     /**
      * Matches {@code RENAME TABLE a TO b, c TO d}, capturing one source and
      * destination pair per match.
      * <p>
-     * The source is anchored on a word boundary and must not be a bare SQL
-     * keyword, so this pattern cannot mis-fire on the
+     * The source is anchored on {@link #ID_BOUNDARY} and must not be a bare
+     * SQL keyword, so this pattern cannot mis-fire on the
      * {@code ALTER TABLE ... RENAME TO} form -- where the token preceding
      * {@code TO} is the keyword rather than a table name -- nor match a
      * suffix of one. That form is handled by {@link #ALTER_RENAME} instead.
      */
     private static final Pattern RENAME_PAIR = Pattern.compile(
-            "\\b(?!(?:RENAME|TABLE|ALTER)\\b)(" + QUALIFIED_NAME + ")\\s+TO\\s+("
+            ID_BOUNDARY + "(?!(?:RENAME|TABLE|ALTER)\\b)(" + QUALIFIED_NAME + ")\\s+TO\\s+("
                     + QUALIFIED_NAME + ")",
             Pattern.CASE_INSENSITIVE);
 
@@ -107,9 +132,6 @@ final class DdlTableNames {
             this.target = target;
         }
     }
-
-    /** One identifier part: backticked, double-quoted, or a bare word. */
-    private static final String ID_PART = "(?:`(?:[^`]|``)+`|\"(?:[^\"]|\"\")+\"|[^\\s`\".,;]+)";
 
     private static final Pattern RENAME_STATEMENT = Pattern.compile(
             "^\\s*RENAME\\s+TABLE\\s+(.*?)\\s*;?\\s*$", Pattern.CASE_INSENSITIVE | Pattern.DOTALL);
@@ -281,6 +303,140 @@ final class DdlTableNames {
     }
 
     /**
+     * {@code CREATE [OR REPLACE] TABLE [IF NOT EXISTS] [db.]table} needs its
+     * destination database to exist, and ClickHouse answers a missing one with
+     * {@code Code: 81 UNKNOWN_DATABASE} -- which the classifier treats as
+     * non-retryable, so one absent database halted replication for every table
+     * on the host. This names it, so the destination database can be ensured
+     * before the statement runs (Spec 06.08 section 3.2 item 8).
+     *
+     * <p>Only a {@code CREATE TABLE} qualifies: an {@code ALTER} against a
+     * missing database is meant to be loud (a mis-scoped capture filter is the
+     * operator's signal, spec 06.08 section 3.3 item 3), and re-creating a
+     * database as a side effect of a {@code DROP TABLE} would resurrect an
+     * object the operator removed.</p>
+     *
+     * @param statement       one translated statement of the DDL group
+     * @param defaultDatabase the destination database an unqualified reference
+     *                        resolves to (already through the prefix / schema
+     *                        suffix / override map, and the history database
+     *                        when {@code replication.history.enable=true})
+     * @return the destination database, or null when the statement does not
+     *         create a table or names no database at all
+     */
+    static String createdTableDatabase(String statement, String defaultDatabase) {
+        // CREATE [OR REPLACE] TABLE [IF NOT EXISTS] <name>, then the column list or body.
+        List<String> tokens = leadingTokens(statement, 8);
+        if (tokens.isEmpty() || !"CREATE".equalsIgnoreCase(tokens.get(0))) {
+            return null;
+        }
+        int i = 1;
+        if (i < tokens.size() && "OR".equalsIgnoreCase(tokens.get(i))) {
+            // ClickHouse spells the replacement form CREATE OR REPLACE TABLE.
+            // `CREATE OR ALTER TABLE` (MariaDB) is a different statement with
+            // its own production: leave it to that handler, never guess.
+            if (i + 1 >= tokens.size() || !"REPLACE".equalsIgnoreCase(tokens.get(i + 1))) {
+                return null;
+            }
+            i += 2;
+        }
+        if (i >= tokens.size() || !"TABLE".equalsIgnoreCase(tokens.get(i))) {
+            return null;
+        }
+        i++;
+        // The `IF NOT EXISTS` guard precedes the name. When the head stops
+        // right here the statement named no table, so there is no database to
+        // ensure -- and the keywords must never be read as one.
+        if (i + 3 <= tokens.size()
+                && "IF".equalsIgnoreCase(tokens.get(i))
+                && "NOT".equalsIgnoreCase(tokens.get(i + 1))
+                && "EXISTS".equalsIgnoreCase(tokens.get(i + 2))) {
+            i += 3;
+        }
+        if (i >= tokens.size()) {
+            return null;
+        }
+        String reference = tokens.get(i);
+        if (isKeyword(reference)) {
+            return null;
+        }
+        QualifiedName name = qualifiedName(reference);
+        if (name == null) {
+            return null;
+        }
+        // `CREATE TABLE n LIKE o` names the CREATED table first and the source
+        // second; the source is a table that already exists, never a database
+        // to provision.
+        if (i + 1 < tokens.size() && "LIKE".equalsIgnoreCase(tokens.get(i + 1))) {
+            return null;
+        }
+        String database = name.database == null || name.database.isEmpty()
+                ? defaultDatabase : name.database;
+        return database == null || database.isEmpty() ? null : database;
+    }
+
+    /** The keywords that may appear where a created table's name belongs. */
+    private static boolean isKeyword(String token) {
+        return "IF".equalsIgnoreCase(token)
+                || "NOT".equalsIgnoreCase(token)
+                || "EXISTS".equalsIgnoreCase(token)
+                || "TABLE".equalsIgnoreCase(token)
+                || "LIKE".equalsIgnoreCase(token);
+    }
+
+    /**
+     * The first {@code limit} tokens of a statement: runs of characters
+     * between whitespace, with a quoted identifier kept whole (so
+     * {@code `my db`.`t`} stays one token) and the statement cut at
+     * {@code ;} or at the {@code (} that opens the column list.
+     *
+     * <p>Only the head of the statement is read, so a {@code CREATE TABLE}
+     * body is never tokenised.</p>
+     *
+     * @param statement the statement; may be null
+     * @param limit     the maximum number of tokens to return
+     * @return the tokens, in order
+     */
+    private static List<String> leadingTokens(String statement, int limit) {
+        List<String> tokens = new ArrayList<>();
+        if (statement == null) {
+            return tokens;
+        }
+        StringBuilder current = new StringBuilder();
+        char quote = 0;
+        int i = 0;
+        while (i < statement.length() && tokens.size() < limit) {
+            char c = statement.charAt(i++);
+            if (quote != 0) {
+                current.append(c);
+                if (c == quote) {
+                    if (i < statement.length() && statement.charAt(i) == quote) {
+                        current.append(statement.charAt(i++));
+                    } else {
+                        quote = 0;
+                    }
+                }
+            } else if (c == '`' || c == '"') {
+                quote = c;
+                current.append(c);
+            } else if (c == ';') {
+                break;
+            } else if (c == '(' || c == ',' || Character.isWhitespace(c)) {
+                if (current.length() > 0) {
+                    tokens.add(current.toString());
+                    current.setLength(0);
+                }
+            } else {
+                current.append(c);
+            }
+        }
+        if (current.length() > 0 && tokens.size() < limit) {
+            tokens.add(current.toString());
+        }
+        return tokens;
+    }
+
+    /**
      * The distinct table names affected by a DDL: those the record names, then
      * every rename participant in {@code ddl} not already listed.
      * <p>
@@ -310,6 +466,20 @@ final class DdlTableNames {
      * is gone, and a writer may already be cached for a previous table carrying
      * the destination name.
      *
+     * <p>Each name is a BARE table name, never a qualified one: every caller
+     * prefixes it with the destination database it already resolved
+     * ({@code CacheInvalidationManager}'s {@code database.table} key, and
+     * {@code PrimaryKeyBackfill.cancelFor(connection, database, table)}), so a
+     * qualified return value would be concatenated twice.</p>
+     *
+     * <p>The qualifier is removed with {@link #qualifiedName}, never with a
+     * {@code lastIndexOf('.')}, so a quoted name that itself contains a dot
+     * keeps it: {@code RENAME TABLE `my.db`.`a.1` TO db3.`b.2`} yields
+     * {@code a.1} and {@code b.2}. The old split cut both at the inner dot and
+     * produced {@code 1} and {@code b}, neither of which is the table half of
+     * the cache key any writer uses, so after such a rename the cached writer
+     * kept the pre-rename column map.</p>
+     *
      * @param ddl the raw DDL statement; may be null
      * @return the bare table names involved in a rename, or an empty list
      */
@@ -321,22 +491,30 @@ final class DdlTableNames {
         // ALTER TABLE a RENAME TO b -- the source precedes the RENAME keyword.
         Matcher alterMatcher = ALTER_RENAME.matcher(ddl);
         while (alterMatcher.find()) {
-            collectNames(alterMatcher, names);
+            collectNames(alterMatcher.group(1), alterMatcher.group(2), names);
         }
         // RENAME TABLE a TO b, c TO d -- one match per pair.
         Matcher renameMatcher = RENAME_PAIR.matcher(ddl);
         while (renameMatcher.find()) {
-            collectNames(renameMatcher, names);
+            collectNames(renameMatcher.group(1), renameMatcher.group(2), names);
         }
         return names;
     }
 
-    /** Adds the bare names from both capture groups of a rename match, skipping blanks and duplicates. */
-    private static void collectNames(Matcher matcher, List<String> names) {
-        for (int group = 1; group <= 2; group++) {
-            String name = bareName(matcher.group(group));
-            if (name != null && !name.isEmpty() && !names.contains(name)) {
-                names.add(name);
+    /**
+     * Adds both sides of a rename to {@code names} as bare table names, split
+     * with {@link #qualifiedName}, skipping blanks and duplicates. A side that
+     * does not parse contributes nothing; the caller still has the other side.
+     */
+    private static void collectNames(String source, String target, List<String> names) {
+        for (String side : new String[]{source, target}) {
+            QualifiedName name = qualifiedName(side);
+            if (name == null) {
+                continue;
+            }
+            String bare = name.table;
+            if (!bare.isEmpty() && !names.contains(bare)) {
+                names.add(bare);
             }
         }
     }
@@ -384,14 +562,15 @@ final class DdlTableNames {
      * The bare table name of a fully qualified id such as
      * {@code "employees"."race_test"} or {@code `employees`.`race_test`}.
      *
+     * <p>Split with {@link #qualifiedName}, which respects quotes, so a quoted
+     * name that itself contains a dot survives:
+     * {@code `my.db`.`a.1`} is the table {@code a.1}. Stripping every quote
+     * first and taking the text after the last dot cut that to {@code 1}.</p>
+     *
      * @return the bare name, or null if the id is empty
      */
     static String bareName(String id) {
-        if (id == null || id.isEmpty()) {
-            return null;
-        }
-        String cleaned = id.replace("\"", "").replace("`", "");
-        int dot = cleaned.lastIndexOf('.');
-        return dot >= 0 ? cleaned.substring(dot + 1) : cleaned;
+        QualifiedName name = qualifiedName(id);
+        return name == null ? null : name.table;
     }
 }

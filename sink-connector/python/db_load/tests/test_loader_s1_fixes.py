@@ -115,10 +115,14 @@ class TestMysqlShellDumpTimezone:
         (tz, schema_map) = self.load(loader, tmp_path)
         assert tz == "UTC" and "db1.t1" in schema_map
 
-    def test_tz_utc_false_is_refused(self, loader, tmp_path):
+    def test_tz_utc_false_uses_the_connector_zone(self, loader, tmp_path):
+        # Nothing records the dump session's zone with tzUtc: false, so the flag decides.
         self.write_dump(tmp_path, False)
-        with pytest.raises(ValueError, match="tzUtc: false"):
-            self.load(loader, tmp_path)
+        args = loader_args(tmp_path, source_timezone="America/Chicago")
+        with mock.patch.object(loader, "get_connection", mock.MagicMock()), \
+                mock.patch.object(loader, "clickhouse_execute_conn", mock.MagicMock()):
+            (tz, _schema_map) = loader.load_schema(args, dry_run=True)
+        assert tz == "America/Chicago"
 
     def test_missing_metadata_without_flag_is_refused_before_any_statement(self, loader, tmp_path, caplog):
         self.write_dump(tmp_path, None)

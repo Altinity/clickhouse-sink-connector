@@ -123,7 +123,14 @@ def mysql_column_expression(column, options, binary_encoding, same_charset, boun
         # convert to a compact representation, best effort, it is not perfect and it is advised to ignore those columns
         # https://bugs.mysql.com/bug.php?id=118990
         # https://github.com/Altinity/clickhouse-sink-connector/issues/1137
-        return f"""REGEXP_REPLACE(REGEXP_REPLACE(REGEXP_REPLACE(REGEXP_REPLACE(REGEXP_REPLACE(REGEXP_REPLACE(regexp_replace(regexp_replace(regexp_replace(regexp_replace(regexp_replace(convert(json_pretty({column_name}) using utf8mb4),'": "','":"'),'":\\\\s(-*\\\\d|\\\\[|\\\\{{|true|false)','":$1'),'\\\\.0\\\\b',''),'\\\\s+(".*?)\\\\s*','$1'),'\\\\s*\\\\n\\\\s*',''), '\\\\\\\\u([0-9A-F]{{3}})a', '\\\\\\\\u$1A'), '\\\\\\\\u([0-9A-F]{{3}})b', '\\\\\\\\u$1B'), '\\\\\\\\u([0-9A-F]{{3}})c', '\\\\\\\\u$1C'), '\\\\\\\\u([0-9A-F]{{3}})d', '\\\\\\\\u$1D'), '\\\\\\\\u([0-9A-F]{{3}})e', '\\\\\\\\u$1E'), '\\\\\\\\u([0-9A-F]{{3}})f', '\\\\\\\\u$1F')"""
+        # The second replacement is written CONCAT('":', '$1'), never the bare
+        # '":$1': SQLAlchemy 2.0.54's compiler BIND_PARAMS pattern includes '$'
+        # in the bind name class, so the bare token compiles to a marker and
+        # pymysql's query % args then raises KeyError: '$1'. CONCAT separates
+        # the ':' from the '$1', which no version of the pattern can match, and
+        # MySQL still evaluates the replacement to the same literal '":$1'
+        # (spec 11.02 section 3.9).
+        return f"""REGEXP_REPLACE(REGEXP_REPLACE(REGEXP_REPLACE(REGEXP_REPLACE(REGEXP_REPLACE(REGEXP_REPLACE(regexp_replace(regexp_replace(regexp_replace(regexp_replace(regexp_replace(convert(json_pretty({column_name}) using utf8mb4),'": "','":"'),'":\\\\s(-*\\\\d|\\\\[|\\\\{{|true|false)',CONCAT('":', '$1')),'\\\\.0\\\\b',''),'\\\\s+(".*?)\\\\s*','$1'),'\\\\s*\\\\n\\\\s*',''), '\\\\\\\\u([0-9A-F]{{3}})a', '\\\\\\\\u$1A'), '\\\\\\\\u([0-9A-F]{{3}})b', '\\\\\\\\u$1B'), '\\\\\\\\u([0-9A-F]{{3}})c', '\\\\\\\\u$1C'), '\\\\\\\\u([0-9A-F]{{3}})d', '\\\\\\\\u$1D'), '\\\\\\\\u([0-9A-F]{{3}})e', '\\\\\\\\u$1E'), '\\\\\\\\u([0-9A-F]{{3}})f', '\\\\\\\\u$1F')"""
     if data_type in ('datetime', 'timestamp'):
         # ClickHouse DateTime64 cannot hold the whole MySQL range; the connector
         # clamps on write, so the rendered text is clamped to the same bounds here.
@@ -219,7 +226,12 @@ def build_mysql_row_expression(columns, options, binary_encoding, excluded_colum
             clamped_flags.append(clamped_date_flag(column_name, options.min_date_value, options.max_date_value))
         if column['is_nullable'] == 'YES':
             nullables.append(column_name)
-            expression = f"ifnull({expression},'')"
+        # EVERY piece is wrapped, not only the declared-nullable ones: concat_ws
+        # drops a NULL argument and shifts every later column one position left, so a
+        # NULL from a CASE, a CAST of an invalid value, a generated column or a
+        # date_format of an invalid date must render as '' too. NULL vs '' stays
+        # distinguishable through the trailing ISNULL bitmap (spec 11.02 section 3.3).
+        expression = f"ifnull({expression},'')"
         pieces.append(mysql_escape_piece_sql(expression))
         compared.append(column_name)
         data_types[name] = column['column_type']
@@ -311,7 +323,8 @@ def select_table_statements(table, query, select_query, order_by, external_colum
            coalesce(sum(cast(conv(substring(`hash`, 9, 8), 16, 10) as unsigned)),0) as b,
            coalesce(sum(cast(conv(substring(`hash`, 17, 8), 16, 10) as unsigned)),0) as c,
            coalesce(sum(cast(conv(substring(`hash`, 25, 8), 16, 10) as unsigned)),0) as d,
-           coalesce(sum(clamped),0) as clamped
+           coalesce(sum(clamped),0) as clamped,
+           coalesce(sum(case when `hash` is null then 1 else 0 end),0) as null_hashes
          from (
           select md5( convert(concat_ws('#',{select_query}) using utf8mb4  )) as `hash`,
                    {clamped_expression} as clamped
@@ -524,13 +537,21 @@ def calculate_checksum(mysql_table, mysql_user, mysql_password, excluded_columns
     # With --debug_output the per-row strings are in out.<table>.mysql.txt and
     # the checksum line is still printed (spec 13.06 D-13.06-27).
     logging.debug(str(result))
-    # cnt, a, b, c, d and the clamped count, summed over the chunks. The driver
-    # returns the SUM() words as Decimal; int keeps the printed digits exact.
-    totals = [0, 0, 0, 0, 0, 0]
+    # cnt, a, b, c, d, the clamped count and the NULL-hash count, summed over the
+    # chunks. The driver returns the SUM() words as Decimal; int keeps the printed
+    # digits exact.
+    totals = [0, 0, 0, 0, 0, 0, 0]
     for r in result:
         for position, value in enumerate(r):
             totals[position] += int(value)
-    (cnt, a, b, c, d, clamped) = totals
+    (cnt, a, b, c, d, clamped, null_hashes) = totals
+    if null_hashes:
+        # A NULL row hash is counted by count(*) but skipped by sum(), so the row
+        # would silently contribute 0 to a..d. Every piece is ifnull-wrapped above
+        # (spec 11.02 section 3.5); one that still appears must stop the checksum,
+        # never be summed.
+        raise ValueError(f"{null_hashes} row hash(es) are NULL in {args.mysql_database}.{mysql_table}: "
+                         "the row string of those rows is NULL, so they cannot be compared; no checksum computed")
     checksum = checksum_from_aggregate(cnt, a, b, c, d)
     if clamped > 0:
         (min_datetime_value, max_datetime_value) = datetime_bounds(args)

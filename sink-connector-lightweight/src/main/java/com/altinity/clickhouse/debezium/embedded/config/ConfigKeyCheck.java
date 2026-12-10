@@ -49,11 +49,33 @@ public final class ConfigKeyCheck {
      * column type overrides name a schema, table and column after the prefix, and ColumnTypeOverrideConfig reads the
      * prefixes from the same enum constants. Every other known key is listed by name, so a misspelt key under a
      * Debezium or JDBC-store prefix is still reported.
+     *
+     * <p>The converter, transform and predicate namespaces are the ones Kafka Connect and Debezium define as
+     * <b>prefixes with a free-form suffix</b>: the suffix is a converter's or a plugin's own option name
+     * ({@code value.converter.schemas.enable}, {@code value.converter.schema.registry.url},
+     * {@code transforms.unwrap.type}, {@code transforms.unwrap.with.schemas}, {@code predicates.isNull.type},
+     * {@code converters.latin1text.type}). None of them can be enumerated from a {@code Field} set, so without these
+     * prefixes every legitimate option under them is UNKNOWN and a strict-mode start is refused for a key the operator
+     * was told to use — {@code IGNORED_KEYS} itself points {@code converter.schemas.enable} at
+     * {@code value.converter.schemas.enable}. The bare spellings ({@code converter.schemas.enable},
+     * {@code schemas.enable}) stay in {@code IGNORED_KEYS}: they are matched exactly and are dead, so they are still
+     * reported and never become known through a prefix.</p>
      */
     private static final List<String> PASS_THROUGH_PREFIXES = List.of(
             "driver.",
             ClickHouseSinkConnectorConfigVariables.COLUMN_TYPE_OVERRIDE_DIRECT_PREFIX.toString(),
-            ClickHouseSinkConnectorConfigVariables.COLUMN_TYPE_OVERRIDE_ALIAS_PREFIX.toString());
+            ClickHouseSinkConnectorConfigVariables.COLUMN_TYPE_OVERRIDE_ALIAS_PREFIX.toString(),
+            // Kafka Connect converter namespaces: the option names belong to the converter class.
+            "key.converter.",
+            "value.converter.",
+            "headers.converter.",
+            // Single message transforms, their predicates, and named converter instances.
+            "transforms.",
+            "predicates.",
+            "converters.");
+
+    /** {@code headers.converter}: the header converter's type key, which carries no suffix. */
+    private static final String HEADERS_CONVERTER = "headers.converter";
 
     /**
      * A class whose {@code Field} constants are configuration keys. {@code prefixClass} and {@code prefixField} name
@@ -110,6 +132,9 @@ public final class ConfigKeyCheck {
             "name", "clickhouse.server.url", "clickhouse.server.port", "clickhouse.server.user",
             "clickhouse.server.password", "connector.class", "database.hostname", "database.port",
             "database.user", "database.password", "database.dbname", "database.ssl.mode",
+            // KeylessTablePreflight forwards these to Connector/J (spec 10.09 section 3.6); Debezium 3.1.3
+            // defines only database.ssl.mode, so a truststore has no database.* driver equivalent.
+            "database.ssl.truststore", "database.ssl.truststore.password",
             "errors.max.retries", "column.propagate.source.type",
             // KeylessTablePreflight.SKIP_PROPERTY and BinlogRowImagePreflight.SKIP_PROPERTY
             "keyless.table.check.skip", "binlog.row.image.check.skip",
@@ -338,6 +363,15 @@ public final class ConfigKeyCheck {
 
     static boolean isKnown(String key, Set<String> known) {
         if (known.contains(key)) {
+            return true;
+        }
+        // headers.converter is the BARE form of the header converter's type key, not a
+        // namespace: Kafka Connect names the type `headers.converter` and its options
+        // `headers.converter.<option>`, and it is the form the sample configurations and
+        // the Kafka Connect documentation use (spec 10.07 §3.1 item 7). Matching the
+        // namespaced form alone left the bare key UNKNOWN, and a `config.keys.strict=true`
+        // start was refused for the key Debezium itself reads.
+        if (HEADERS_CONVERTER.equals(key)) {
             return true;
         }
         for (String prefix : PASS_THROUGH_PREFIXES) {

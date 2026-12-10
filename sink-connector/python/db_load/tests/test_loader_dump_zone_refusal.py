@@ -144,17 +144,21 @@ class TestMysqlShellLayout:
         (tz, _) = loader.load_schema(loader_args(tmp_path, source_timezone="UTC"), dry_run=False)
         assert tz == "UTC"
 
-    def test_tz_utc_dump_with_mismatching_flag_is_refused_before_any_statement(self, tmp_path, driver):
+    def test_tz_utc_dump_with_a_region_flag_loads_the_timestamp_text_as_utc(self, tmp_path, driver):
+        # tzUtc: true forces SET TIME_ZONE = '+00:00' on every dump session, so the dump zone is UTC
+        # whatever the CONNECTOR's zone is. Refusing America/Chicago made the loader unusable for
+        # every non-UTC connector, which is what --source_timezone is for.
         write_mysqlshell_dump(tmp_path, {"tzUtc": True})
-        with pytest.raises(ValueError, match="America/Chicago"):
-            loader.load_schema(loader_args(tmp_path, source_timezone="America/Chicago"), dry_run=False)
-        driver.assert_not_called()
+        (tz, _schema_map) = loader.load_schema(loader_args(tmp_path, source_timezone="America/Chicago"))
+        assert tz == "UTC"
+        driver.assert_called()
 
-    def test_tz_utc_false_is_refused_even_with_a_flag(self, tmp_path, driver):
+    def test_tz_utc_false_dump_loads_with_the_flag_zone(self, tmp_path, driver):
+        # The dump session's zone is recorded nowhere, so the flag is the only evidence of it.
         write_mysqlshell_dump(tmp_path, {"tzUtc": False})
-        with pytest.raises(ValueError, match="tzUtc: false"):
-            loader.load_schema(loader_args(tmp_path, source_timezone="America/Chicago"), dry_run=False)
-        driver.assert_not_called()
+        (tz, _schema_map) = loader.load_schema(loader_args(tmp_path, source_timezone="America/Chicago"))
+        assert tz == "America/Chicago"
+        driver.assert_called()
 
 
 # -------------------------------------------------------------------------------- mydumper layout (load_schema)

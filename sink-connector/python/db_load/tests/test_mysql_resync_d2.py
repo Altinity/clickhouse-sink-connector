@@ -120,15 +120,19 @@ class TestCanaryFilter:
         assert where == "WHERE `_is_deleted` = 0 AND `_sign` > 0"
 
     def test_no_marker_no_where(self):
-        assert mr.canary_filter({"id", "v"}) == (["_version"], "")
+        # _version is named only when the live table has it: * EXCEPT of an absent column is an error.
+        assert mr.canary_filter({"id", "v"}) == ([], "")
+        assert mr.canary_filter({"id", "v", "_version"}) == (["_version"], "")
 
     def test_absent_columns_are_never_named(self):
         exclude, _ = mr.canary_filter({"id", "_is_deleted"})
         assert "is_deleted" not in exclude and "_sign" not in exclude
 
     def test_source_columns_are_not_excluded(self):
+        # MySQL source columns named like markers are compared: only the connector's
+        # own _is_deleted/_sign are named, and _version only when the live table has it.
         exclude, where = mr.canary_filter({"id", "deleted", "sign"})
-        assert exclude == ["_version"] and where == ""
+        assert exclude == [] and where == ""
 
 
 class RecordingClickHouse:

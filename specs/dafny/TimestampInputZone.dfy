@@ -22,14 +22,17 @@ datatype MaybeInt = Nothing | Just(value: int)
 
 datatype Decl = ZoneLess | Pinned(offset: int)
 
-// timestamp_input_datatype(datatype, timezone) in words: a declaration that
-// already names a zone is kept (--clickhouse_datetime_timezone decides it);
-// otherwise the zone the loader resolved is pinned into it.
+// timestamp_input_datatype(datatype, timezone) in words: the zone the loader
+// resolved from the dump is pinned into the declaration, whatever zone the DDL
+// translator stamped on it from --clickhouse_datetime_timezone (that flag
+// decides the TARGET column's zone, and a tzUtc dump writes its TIMESTAMP text
+// in UTC whatever the flag says); a declaration handed in with no resolved zone
+// is returned as it was.
 function Resolve(declared: MaybeInt, resolved: MaybeInt): MaybeInt
 {
-  match declared
-  case Just(c) => Just(c)
-  case Nothing => resolved
+  match resolved
+  case Just(d) => Just(d)
+  case Nothing => declared
 }
 
 function TimestampInputDatatype(declared: MaybeInt, resolved: MaybeInt): Decl
@@ -82,20 +85,21 @@ lemma BeforeTheFixFollowedTheAmbient(a: int, w: int)
 {
 }
 
-// ---- Z4: the zone the flag names is kept ----
+// ---- Z4: the target column's zone is replaced by the dump zone ----
 
-// Z4a: a declaration that already names a zone is returned unchanged.
-lemma AnAlreadyNamedZoneIsKept(declaredZone: int, resolvedZone: int, a: int, w: int)
+// Z4a: a declared zone is replaced by the resolved one, so the flag never
+// decides how the dump's text is parsed.
+lemma ADeclaredZoneIsReplaced(declaredZone: int, resolvedZone: int, a: int, w: int)
   ensures Stored(TimestampInputDatatype(Just(declaredZone), Just(resolvedZone)), a, w)
-        == w - declaredZone
+        == w - resolvedZone
 {
 }
 
-// Z4b: a second pass over the emitted declaration keeps the zone the first pass
-// pinned, whatever zone a later run resolves.
-lemma ASecondPassKeepsTheZone(resolvedZone: int, laterZone: int, a: int, w: int)
+// Z4b: a second pass over the emitted declaration stores the same instant out
+// of the zone a later run resolved, so declaring twice cannot drift.
+lemma ASecondPassIsIdempotent(resolvedZone: int, laterZone: int, a: int, w: int)
   ensures Stored(TimestampInputDatatype(Just(resolvedZone), Just(laterZone)), a, w)
-        == Stored(TimestampInputDatatype(Nothing, Just(resolvedZone)), a, w)
+        == Stored(TimestampInputDatatype(Nothing, Just(laterZone)), a, w)
 {
 }
 
