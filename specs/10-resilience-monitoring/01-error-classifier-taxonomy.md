@@ -41,6 +41,17 @@ hard stop.
     batch retained and the Debezium thread turns the dead worker into a loud
     engine stop (spec 03.01 §3.3, spec 10.04). Remedy: widen the column, or
     return to the default `clamp.out.of.range=true`.
+  - `MissingTargetColumnException` — the record carries a source column the
+    ClickHouse table cannot store, and every automatic remedy is exhausted
+    (spec 08.04 §3.3). The throw carries no `Code: NNN`, so without this entry
+    it classified `UNKNOWN` and its worker retried a condition only a schema
+    change can settle — the same shape as the missing-table loop of spec 08.07.
+    Only a POSITIVE catalog answer raises it: a probe that could not answer, or
+    an `ALTER` that failed with a non-fatal code, raises the retriable
+    `StaleSchemaCacheException` instead, so a metadata outage keeps its
+    retries (spec 08.04 §3.1). The registration reaches the type through the
+    `ClickHouseBatchWriter.BatchPersistenceException` the single-threaded
+    engine wraps around it, because the walk covers the whole cause chain.
 - **`FATAL`** (`FATAL_ERROR_CODES`) — deterministic; the same batch can never
   succeed without external intervention (config, schema, or privilege change),
   so the task is stopped:
@@ -101,6 +112,11 @@ never re-enters this path (spec 09.01 §3.2).
 - `ClickHouseErrorClassifierTest.testTooManyPartsIsRetriableBackpressure()` — 252 classifies RETRIABLE and `isFatal(252)` is false.
 - `ClickHouseErrorClassifierTest.testMemoryLimitExceededIsRetriable()` — 241 classifies RETRIABLE and `isFatal(241)` is false.
 - `ClickHouseErrorClassifierTest.valueOutOfRangeIsFatalRegardlessOfCode()` — `DebeziumConverter.ValueOutOfRangeException` classifies FATAL as the root exception and when wrapped two levels deep, with no error code extractable; a plain `RuntimeException` chain without a code stays UNKNOWN.
+- `ClickHouseErrorClassifierFailureModesTest.missingTargetColumnIsFatal()` — `MissingTargetColumnException` classifies FATAL as the root exception with NO error code extractable, which is exactly the case code extraction alone would file under UNKNOWN.
+- `ClickHouseErrorClassifierFailureModesTest.missingTargetColumnWrappedInBatchFailureIsFatal()` — the same type is still FATAL through the `ClickHouseBatchWriter.BatchPersistenceException` the single-threaded engine wraps around it, so the registration reaches both engines.
+- `MissingTargetColumnEngineTest.runnableStopsTheWorkerWhenTheCatalogReportsTheColumnAbsent()` — §3.1 end to end on the routing engine: `classify` is FATAL, the worker rethrows `Fatal ClickHouse error, stopping task`, and no offset is acknowledged.
+- `MissingTargetColumnEngineTest.writerCarriesTheAbsentColumnAsTheCauseOfTheBatchFailure()` — the same condition through `ClickHouseBatchWriter.persistRecords`.
+- `MissingTargetColumnEngineTest.refusedCatalogProbeStaysRetriable()` / `MissingTargetColumnEngineTest.timedOutCatalogProbeStaysRetriable()` — an inconclusive `default_kind` probe is NOT FATAL and `run()` returns instead of stopping the worker, so a metadata blip cannot falsely terminate a healthy connector.
 - `WorkerDeathIsLoudTest` — a FATAL-killed worker stops the engine loudly (spec 03.01).
 - `ClickHouseErrorClassifierTest.testClassifyRetriable()` / `testClassifyUnknownAndNull()` / `testIsFatal()` / `testExtractErrorCode()`.
 
@@ -119,17 +135,17 @@ Classification chooses between two recoveries: FATAL ends in a loud process exit
   - **Test**: `ClickHouseErrorClassifierFailureModesTest.selfHealingServerConditionsAreRetriable()`, `ClickHouseErrorClassifierTest.testTooManyPartsIsRetriableBackpressure()`, `ClickHouseErrorClassifierTest.testMemoryLimitExceededIsRetriable()`.
 
 - **FM-10.01-2 A deterministic error outside the FATAL set is retried forever**
-  - **Trigger**: 164 READONLY or 291 DATABASE_ACCESS_DENIED (a revoked grant, a `readonly` profile), a single batch larger than the memory budget (241 on every attempt), or one of the connector's own refusals, which carry no code: `MissingTargetColumnException` (spec 08.04), the `IllegalStateException` of a refused ReplacingMergeTree target or delete marker (spec 08.01 section 3.2), `StaleSchemaCacheException`.
-  - **Behaviour**: RETRIABLE or UNKNOWN, retried with backoff indefinitely (spec 10.02 section 3.3); the engine never fails, so the retry budget and the terminal exit of spec 10.04 are never reached. The only process-level stop is the handoff cap (spec 01.05): after `sink.connector.handoff.wait.timeout.ms` (600 s) with 500,000 rows outstanding the engine stops and is retried 10 times before exit 3 -- and only if the source produces that many rows.
+  - **Trigger**: 164 READONLY or 291 DATABASE_ACCESS_DENIED (a revoked grant, a `readonly` profile), a single batch larger than the memory budget (241 on every attempt), or one of the connector's own refusals, which carry no code: the `IllegalStateException` of a refused ReplacingMergeTree target or delete marker (spec 08.01 section 3.2), `StaleSchemaCacheException` (spec 08.04 section 3.1). `MissingTargetColumnException` USED to be on this list; it is now a registered terminal type (§3.1) and stops the task through FM-10.01-3 instead, so a schema defect is no longer retried forever.
+  - **Behaviour**: RETRIABLE or UNKNOWN, retried with backoff indefinitely (spec 10.02 section 3.3); the engine never fails, so the retry budget and the terminal exit of spec 10.04 are never reached. The only process-level stop is the handoff cap (spec 01.05): after `sink.connector.handoff.wait.timeout.ms` (600 s) with 500,000 rows outstanding the engine stops and is retried 10 times before exit 3 -- and only if the source produces that many rows. `StaleSchemaCacheException` is retriable BY DESIGN: it reports an inconclusive catalog read or a non-fatal `ALTER` failure, both of which the next attempt may clear, so its retry is the correct recovery and not this failure mode.
   - **Detection**: the per-attempt lines of FM-10.01-1 (the connector's refusals log their own message in the ERROR stack). No metric for failures before the INSERT; `/status` reports `Replica_Running=true` with a frozen `Seconds_Behind_Source` and the Prometheus lag gauge is frozen (spec 10.03 FM-10.03-2, FM-10.03-4); only `show_replica_status.seconds_behind_source` grows (MySQL sources).
   - **Blast radius**: the worker's tables stall, then the whole pipeline once queues fill; no loss.
-  - **Recovery**: fix the cause on the ClickHouse side (restore the grant, clear `readonly`, add the column, fix the table) -- picked up on the next attempt without a restart; for a batch above the memory budget lower `buffer.max.records` / `buffer.max.bytes` and restart.
+  - **Recovery**: fix the cause on the ClickHouse side (restore the grant, clear `readonly`, fix the table) -- picked up on the next attempt without a restart; for a batch above the memory budget lower `buffer.max.records` / `buffer.max.bytes` and restart.
   - **RTO**: <= 30 s after the fix; time to detection is unbounded; unmeasured.
-  - **Test**: `ClickHouseErrorClassifierFailureModesTest.privilegeErrorsOutsideTheFatalSetAreRetried()`, `ClickHouseErrorClassifierFailureModesTest.connectorRefusalsAreUnknownAndRetried()`.
+  - **Test**: `ClickHouseErrorClassifierFailureModesTest.privilegeErrorsOutsideTheFatalSetAreRetried()`, `ClickHouseErrorClassifierFailureModesTest.connectorRefusalsSeparateRefusalFromInconclusiveRead()`.
   - **DEFECT**: a deterministic failure classified RETRIABLE/UNKNOWN has no bounded detection: no metric, no status change and no exit within any stated time.
 
 - **FM-10.01-3 A FATAL error stops the process**
-  - **Trigger**: a code in `FATAL_ERROR_CODES` (516, 497, 50, 53, 60, 81, 16, 396, 27, 33, 69, 349) or `DebeziumConverter.ValueOutOfRangeException` anywhere in the cause chain.
+  - **Trigger**: a code in `FATAL_ERROR_CODES` (516, 497, 50, 53, 60, 81, 16, 396, 27, 33, 69, 349), or `DebeziumConverter.ValueOutOfRangeException`, `BareReplacingMergeTreeDeleteRefusedException`, `MissingTargetTableException` or `MissingTargetColumnException` anywhere in the cause chain.
   - **Behaviour**: the worker rethrows with `currentBatch` kept (its unit stays outstanding); `DebeziumChangeEventCapture.failIfWorkerDied` raises on the next Debezium batch; `handleEngineCompletion` sees `isDeterministicFailure` (or `hasDeadWorker`) and exits through `terminalFailureHook` with code 3 without spending the retry budget.
   - **Detection**: ERROR `FATAL ClickHouse error (Code: {}) -- this batch will never succeed. Stopping this worker; ...`, ERROR `Sink worker %d of %d is dead: ...`, ERROR `Engine stopped with a FATAL (deterministic) failure; not retrying: ...`, FATAL `Replication is STOPPED: ...`, exit code 3; within one Debezium batch (heartbeats every 5 s by default).
   - **Blast radius**: every table stops; nothing is committed past the failing batch.

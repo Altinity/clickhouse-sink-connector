@@ -11,7 +11,7 @@ data:
     database.port: "5432"
     database.user: "root"
     database.password: "root"
-    database.server.name: "ER54"
+    topic.prefix: "ER54"
     schema.include.list: public,public2
     slot.name: connector2
     plugin.name: "pgoutput"
@@ -21,6 +21,12 @@ data:
     clickhouse.server.password: "root"
     clickhouse.server.port: "8123"
     database.allowPublicKeyRetrieval: "true"
+    {{- /* Both zones are mandatory and have no in-code default: the connector
+           refuses to start when either is unset (spec 07.03 sections 3.1.2 and
+           3.1.5). `default` rather than `required` keeps the shipped values
+           booting out of the box, and an empty override still renders UTC. */}}
+    database.connectionTimeZone: {{ .Values.connector.connectionTimeZone | default "UTC" | quote }}
+    clickhouse.datetime.timezone: {{ .Values.connector.clickhouseDatetimeTimezone | default "UTC" | quote }}
     snapshot.mode: {{ .Values.connector.snapshotMode | default "schema_only" | quote }}
     {{- /* DESTRUCTIVE: this key controls whether replicated DROP/TRUNCATE are
            applied; it emits config only, and destroys nothing by itself.
@@ -84,9 +90,7 @@ data:
     ) AS U
     ORDER BY offset_key ASC"
     use.nongraceful.disconnect: "true"
-    database.keep.alive.interval.ms: "30000"
-    database.connection.reconnect.backoff.ms: "1000"
-    database.connection.reconnect.backoff.max.ms: "10000"
+    connect.keep.alive.interval.ms: "60000"
     database.ssl.mode: "disabled"
 {{- else -}}
 apiVersion: v1
@@ -102,7 +106,6 @@ data:
       database.user: "root"
       database.password: "root"
       database.server.id: "12345"
-      database.server.name: "ER54"
       database.include.list: sbtest
       #table.include.list: ""
       clickhouse.server.url: "clickhouse"
@@ -153,18 +156,22 @@ data:
       enable.snapshot.ddl: "true"
       persist.raw.bytes: "false"
       auto.create.tables: "true"
-      database.connectionTimeZone: "America/Chicago"
+      {{- /* Both zones are mandatory and have no in-code default: the connector
+             refuses to start when either is unset (spec 07.03 sections 3.1.2 and
+             3.1.5). Read from values.yaml exactly like the postgres branch above,
+             so one chart value configures either source connector; `default`
+             rather than `required` keeps the shipped values booting out of the
+             box, and an empty override still renders UTC. */}}
+      database.connectionTimeZone: {{ .Values.connector.connectionTimeZone | default "UTC" | quote }}
+      clickhouse.datetime.timezone: {{ .Values.connector.clickhouseDatetimeTimezone | default "UTC" | quote }}
       errors.max.retries: 20
-      clickhouse.datetime.timezone: "America/Chicago"
       ignore.ddl.regex: "(?i)(ANALYZE PARTITION).*"
       clickhouse.jdbc.params: "keepalive.timeout=3,max_buffer_size=1000000,socket_timeout=30000,connection_timeout=30000"
       clickhouse.jdbc.settings: "input_format_null_as_default=0,allow_experimental_object_type=1,insert_allow_materialized_columns=1"
       metrics.enable: "true"
       connection.pool.disable: "true"
       use.nongraceful.disconnect: "true"
-      database.keep.alive.interval.ms: "30000"
-      database.connection.reconnect.backoff.ms: "1000"
-      database.connection.reconnect.backoff.max.ms: "10000"
+      connect.keep.alive.interval.ms: "60000"
       database.ssl.mode: "disabled"
       non.default.value: "true"
       single.threaded: "true"

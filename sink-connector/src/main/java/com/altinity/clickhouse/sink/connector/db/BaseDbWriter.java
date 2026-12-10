@@ -6,8 +6,8 @@ import com.altinity.clickhouse.sink.connector.db.operations.ClickHouseCreateData
 
 import java.sql.Connection;
 import java.sql.SQLException;
-import java.time.ZoneId;
-import java.util.Arrays;
+import java.util.LinkedHashMap;
+import java.util.Map;
 import java.util.Properties;
 import com.zaxxer.hikari.HikariDataSource;
 import org.apache.logging.log4j.LogManager;
@@ -68,11 +68,6 @@ public class BaseDbWriter {
     private String password;
 
     /**
-     * The server time zone derived from the database.
-     */
-    private ZoneId serverTimeZone;
-
-    /**
      * The ClickHouse sink connector configuration.
      */
     private ClickHouseSinkConnectorConfig config;
@@ -105,8 +100,10 @@ public class BaseDbWriter {
         this.password = password;
         this.config = config;
         this.conn = conn;
-        // Initialize the server time zone from the database metadata.
-        this.serverTimeZone = new DBMetadata(config).getServerTimeZone(this.conn);
+        // No server time zone is read here. The value was write-only (never read by this class or
+        // its subclasses), and reading it eagerly made construction throw when no connection was
+        // available (B2: no silent UTC, so the throw is the loud answer). Consumers that need the
+        // zone call DBMetadata.getServerTimeZone at the point of use.
     }
 
     /**
@@ -187,30 +184,86 @@ public class BaseDbWriter {
      * Resolves the {@code custom_settings} JDBC property from the user's
      * {@code clickhouse.jdbc.settings} value.
      *
-     * <p>A user list is used verbatim, with {@code input_format_null_as_default=0}
-     * appended when the list does not mention that key: configuring other
-     * session settings must not silently re-enable DEFAULT substitution. A
-     * user who sets the key explicitly, to either value, is honoured -- the
+     * <p>The user's list is MERGED with {@link #DEFAULT_CUSTOM_SETTINGS}: every
+     * user entry is kept, in the user's order, and every default key the user
+     * did not mention is appended. A user entry therefore overrides the default
+     * for that one key only; configuring an unrelated session setting must not
+     * silently drop {@code insert_allow_materialized_columns=1} or
+     * {@code allow_experimental_object_type=1}, nor re-enable DEFAULT
+     * substitution by omitting {@code input_format_null_as_default=0}. A user
+     * who sets a default key explicitly, to either value, is honoured -- the
      * choice is then visible in the configuration rather than silent.</p>
+     *
+     * <p>Entries are split with {@code split("=", 2)} and trimmed, so a value
+     * may itself contain {@code =}; empty entries are skipped.</p>
      *
      * @param userJdbcSettings the configured {@code clickhouse.jdbc.settings},
      *                         may be null or empty
      * @return the comma-separated settings list to open connections with
      */
     static String customSettings(String userJdbcSettings) {
-        if (userJdbcSettings == null || userJdbcSettings.isEmpty()) {
+        if (userJdbcSettings == null || userJdbcSettings.trim().isEmpty()) {
             return DEFAULT_CUSTOM_SETTINGS;
         }
-        boolean mentionsNullAsDefault = Arrays.stream(userJdbcSettings.split(","))
-                .anyMatch(s -> s.trim().startsWith(NULL_AS_DEFAULT_SETTING));
-        if (mentionsNullAsDefault) {
-            return userJdbcSettings;
+        Map<String, String> merged = parseSettingsList(userJdbcSettings);
+        if (!merged.containsKey(NULL_AS_DEFAULT_SETTING)) {
+            log.info("{} does not set {}; appending {}=0 so a source NULL bound for a "
+                            + "non-Nullable column is rejected rather than replaced by the column DEFAULT",
+                    ClickHouseSinkConnectorConfigVariables.JDBC_SETTINGS, NULL_AS_DEFAULT_SETTING,
+                    NULL_AS_DEFAULT_SETTING);
         }
-        log.info("{} does not set {}; appending {}=0 so a source NULL bound for a "
-                        + "non-Nullable column is rejected rather than replaced by the column DEFAULT",
-                ClickHouseSinkConnectorConfigVariables.JDBC_SETTINGS, NULL_AS_DEFAULT_SETTING,
-                NULL_AS_DEFAULT_SETTING);
-        return userJdbcSettings + "," + NULL_AS_DEFAULT_SETTING + "=0";
+        parseSettingsList(DEFAULT_CUSTOM_SETTINGS).forEach(merged::putIfAbsent);
+        StringBuilder out = new StringBuilder();
+        // Every value is non-null: parseSettingsList refuses a bare key, so the
+        // emitted list can never carry one.
+        merged.forEach((key, value) -> {
+            if (out.length() > 0) {
+                out.append(',');
+            }
+            out.append(key).append('=').append(value);
+        });
+        return out.toString();
+    }
+
+    /**
+     * Parses a {@code key=value,key=value} list into an insertion-ordered map.
+     * Keys and values are trimmed, the value is everything after the FIRST
+     * {@code =}, and empty entries are skipped. A repeated key keeps its last
+     * value.
+     *
+     * <p>An entry with no {@code =} (for example the user wrote
+     * {@code clickhouse.jdbc.settings=async_insert}) or with an empty key is
+     * REFUSED, with the raw entry in the message. Emitting it would produce
+     * {@code custom_settings=async_insert,input_format_null_as_default=0,...},
+     * which the ClickHouse JDBC driver rejects as a malformed setting; and the
+     * sibling {@link #splitJdbcProperties} already refuses the same input, so
+     * the two parsers now agree instead of disagreeing.</p>
+     *
+     * @param list the configured list; null yields an empty map
+     * @return the parsed settings, in the user's order
+     * @throws IllegalArgumentException when an entry is not {@code key=value}
+     */
+    private static Map<String, String> parseSettingsList(String list) {
+        Map<String, String> result = new LinkedHashMap<>();
+        if (list == null) {
+            return result;
+        }
+        for (String entry : list.split(",")) {
+            String trimmed = entry.trim();
+            if (trimmed.isEmpty()) {
+                continue;
+            }
+            String[] keyValue = trimmed.split("=", 2);
+            String key = keyValue[0].trim();
+            if (keyValue.length < 2 || key.isEmpty()) {
+                throw new IllegalArgumentException(
+                        "Malformed ClickHouse session setting (expected key=value): '" + trimmed
+                                + "'. A bare setting key cannot be emitted in custom_settings: the "
+                                + "ClickHouse JDBC driver rejects the whole connection property.");
+            }
+            result.put(key, keyValue[1].trim());
+        }
+        return result;
     }
 
     /**
@@ -218,40 +271,59 @@ public class BaseDbWriter {
      * The input string should be in the format:
      * "key1=value1,key2=value2,..."
      *
-     * @param jdbcProperties the JDBC properties string
+     * <p>Each entry is split on the FIRST {@code =} only, so a value may
+     * contain {@code =} (base64 padding, custom settings such as
+     * {@code a=b}); key and value are trimmed; empty entries (for example a
+     * trailing comma) are skipped.</p>
+     *
+     * @param jdbcProperties the JDBC properties string; null yields no properties
      * @return a Properties object populated with the key-value pairs from
      *         the input string
+     * @throws IllegalArgumentException when a non-empty entry has no
+     *         {@code =} or an empty key
      */
     public static Properties splitJdbcProperties(String jdbcProperties) {
-        String[] splitProperties = jdbcProperties.split(",");
         Properties properties = new Properties();
-        Arrays.stream(splitProperties).forEach(property -> {
-            String[] keyValue = property.split("=");
-            properties.setProperty(keyValue[0], keyValue[1]);
-        });
+        if (jdbcProperties == null) {
+            return properties;
+        }
+        for (String property : jdbcProperties.split(",")) {
+            if (property.trim().isEmpty()) {
+                continue;
+            }
+            String[] keyValue = property.split("=", 2);
+            String key = keyValue[0].trim();
+            if (keyValue.length < 2 || key.isEmpty()) {
+                // Quote the RAW entry, not just the key: a trailing comma or a
+                // stray '=' is invisible when the message shows the key alone,
+                // and the caller has no other way to find the offending value.
+                throw new IllegalArgumentException(
+                        "Malformed JDBC property entry (expected key=value): '" + property
+                                + "' (key '" + key + "')");
+            }
+            properties.setProperty(key, keyValue[1].trim());
+        }
         return properties;
     }
 
     /**
-     * Connection properties understood by the legacy V1 ClickHouse JDBC driver
-     * that the V2 driver rejects outright.
+     * Connection properties that the ClickHouse V2 driver (clickhouse-jdbc
+     * 0.9.8) does not map, and therefore rejects when they are present.
      * <p>
      * The V2 client validates the whole property set up front and throws
      * {@code ClientMisconfigurationException: Unknown and unmapped config
-     * properties: [...]} for anything it does not recognise, which
-     * {@code createConnection()} surfaces as "Failed to create connection".
-     * Because these values arrive from the user-facing
-     * {@code clickhouse.jdbc.params} setting, an existing deployment that
-     * upgrades to a build using the V2 driver would fail to connect at all
-     * until it edited its configuration.
+     * properties: [...]} for any key it does not map, unless
+     * {@code ignore_unknown_config_key} is set. {@code createConnection()}
+     * surfaces that as "Failed to create connection". These values arrive
+     * from the {@code clickhouse.jdbc.params} setting, so a deployment that
+     * carries them would fail to connect until it edited its configuration.
      * <p>
-     * Determined empirically against clickhouse-jdbc 0.9.8 by offering each
-     * property from the shipped docker configuration to the V2 driver
-     * individually: {@code socket_timeout}, {@code connection_timeout},
-     * {@code client_name}, {@code custom_settings},
-     * {@code http_connection_provider} and
-     * {@code jdbc_ignore_unsupported_values} are all accepted; only the two
-     * below are rejected.
+     * The driver bytecode was checked for both keys: neither name is a V2
+     * property, and no V2 property with the same meaning was verified. The
+     * connector therefore removes them. {@code socket_timeout},
+     * {@code connection_timeout} and {@code http_keep_alive_timeout} are V2
+     * properties and are passed through unchanged. The mapping, with the
+     * javap citations, is in {@code doc/jdbc-property-mapping.md}.
      */
     static final String[] V1_ONLY_PROPERTIES = {
             "keepalive.timeout",
@@ -274,8 +346,10 @@ public class BaseDbWriter {
      * of failing the connection outright. Each removal is logged: at WARN the
      * first time a key is seen in this process, at DEBUG afterwards.
      * <p>
-     * Nothing is dropped on the V1 path — the legacy driver still receives and
-     * honours these properties.
+     * The V1 branch in {@code createConnection()} is not reached from
+     * configuration: {@code clickhouse.jdbc.v1=true} is refused at parse time
+     * (spec 03.08), so this filter applies to every connection the connector
+     * opens.
      *
      * @param properties the connection properties, modified in place.
      * @return the number of properties removed.
@@ -286,10 +360,10 @@ public class BaseDbWriter {
             if (properties.remove(key) != null) {
                 removed++;
                 if (WARNED_V1_ONLY_PROPERTIES.add(key)) {
-                    log.warn("Ignoring JDBC property '{}': it is only supported by the legacy "
-                            + "ClickHouse JDBC V1 driver and the V2 driver rejects the "
-                            + "connection outright when it is present. Set "
-                            + "clickhouse.jdbc.v1=true to keep using the legacy driver.", key);
+                    log.warn("Ignoring JDBC property '{}': the ClickHouse V2 driver does not "
+                            + "recognise it and rejects the connection when it is present. "
+                            + "Remove it from clickhouse.jdbc.params "
+                            + "(see doc/jdbc-property-mapping.md).", key);
                 } else {
                     log.debug("Ignoring JDBC property '{}' (V1-only; already reported once "
                             + "for this process).", key);
@@ -324,7 +398,11 @@ public class BaseDbWriter {
                 this.conn = HikariDbSource.initiateNewConnectionIfClosed(
                         this.database, this.jdbcUrl());
             } catch (Exception e) {
-                log.error("Error retrieving new connection in getConnection");
+                // Callers re-fetch through this method and tolerate a stale or null handle
+                // (they fail on first use), so the contract stays "return this.conn"; the
+                // cause and target are logged so the failure is attributable.
+                log.error("Error retrieving new connection in getConnection for database '{}' (url {}): {}",
+                        this.database, this.jdbcUrl(), e.toString(), e);
             }
         }
         return this.conn;
@@ -411,6 +489,10 @@ public class BaseDbWriter {
      * @param databaseName the name of the database
      * @param config the ClickHouse sink connector configuration
      * @return a Connection object to ClickHouse, or null if an error occurs
+     * @throws IllegalArgumentException when {@code clickhouse.jdbc.settings} is malformed.
+     *         A configuration error is not a connection failure: reporting it as one
+     *         (with no stack trace) buried the offending entry behind a generic
+     *         "Error creating ClickHouse connection" line.
      */
     public static Connection createConnection(String url, String clientName,
                                               String userName, String password,
@@ -418,17 +500,20 @@ public class BaseDbWriter {
                                               ClickHouseSinkConnectorConfig config) {
         String jdbcParams = "";
         String jdbcSettings = "";
-        
+
         Connection conn = null;
 
         if(config != null) {
             jdbcParams = config.getString(ClickHouseSinkConnectorConfigVariables.JDBC_PARAMETERS.toString());
             jdbcSettings = config.getString(ClickHouseSinkConnectorConfigVariables.JDBC_SETTINGS.toString());
         }
+        // Refused BEFORE the connection attempt and outside the catch below: an invalid
+        // setting is a configuration contradiction the operator must see verbatim.
+        String customSettings = customSettings(jdbcSettings);
         try {
             Properties properties = new Properties();
             properties.setProperty("client_name", clientName);
-            properties.setProperty("custom_settings", customSettings(jdbcSettings));
+            properties.setProperty("custom_settings", customSettings);
             boolean connectionPoolDisable = config.getBoolean(ClickHouseSinkConnectorConfigVariables.CONNECTION_POOL_DISABLE.toString());
             // Set the http connection provider to HTTP_URL_CONNECTION if connection pool is enabled.
             if(!connectionPoolDisable) {
@@ -459,7 +544,9 @@ public class BaseDbWriter {
                 conn = hikariDbSource.getConnection();
             }
         } catch (Exception e) {
-            log.error("Error creating ClickHouse connection" + e);
+            // The exception OBJECT, not string concatenation: the concatenated form
+            // printed only toString() and lost the stack trace.
+            log.error("Error creating ClickHouse connection", e);
         }
         return conn;
     }

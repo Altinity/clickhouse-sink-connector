@@ -1,5 +1,6 @@
-from sqlalchemy import create_engine, text
+from sqlalchemy import create_engine, event, text
 from urllib.parse import quote_plus
+import functools
 import logging
 import warnings
 import os
@@ -7,6 +8,10 @@ import configparser
 import pymysql
 import pymysql as mysql
 import pandas as pd
+
+# MySQL ER_UNKNOWN_SYSTEM_VARIABLE: the server does not know a session
+# variable, so the setting cannot be applied (MariaDB, MySQL before 5.7.8).
+ER_UNKNOWN_SYSTEM_VARIABLE = 1193
 
 binary_datatypes = ('blob', 'tinyblob', 'mediumblob', 'longblob', 'varbinary', 'binary', 'bit',
                     'point', 'geometry', 'linestring', 'geomcollection', 'geometrycollection',
@@ -25,11 +30,112 @@ def is_binary_datatype(datatype):
     return base in binary_datatypes
 
 
-def get_mysql_connection(mysql_host, mysql_user, mysql_passwd, mysql_port, mysql_database):
+# The driver passes this literal word as the key column of a table that has no
+# integer primary key; it is not a column name and must never be quoted as one.
+NO_PRIMARY_KEY = 'NULL'
+
+
+def quote_identifier(name):
+    """``name`` as a MySQL backtick-quoted identifier; a backtick inside it is doubled."""
+    return "`" + str(name).replace("`", "``") + "`"
+
+
+def sql_literal(value):
+    """``value`` as a single-quoted MySQL string literal.
+
+    A quote is doubled rather than backslash-escaped: doubling is the one form that
+    quotes correctly under both the default mode and NO_BACKSLASH_ESCAPES, where a
+    backslash escapes nothing and a value holding a quote could break out of the
+    literal. The backslash is doubled for the default mode (harmless under
+    NO_BACKSLASH_ESCAPES, where it is a literal backslash either way)."""
+    return "'" + str(value).replace("\\", "\\\\").replace("'", "''") + "'"
+
+
+def mysql_error_code(exc):
+    """The numeric MySQL error code of a driver exception, or None when it
+    carries none.
+
+    pymysql carries the code as ``args[0]``; SQLAlchemy wraps the original
+    driver exception under ``.orig``."""
+    for candidate in (exc, getattr(exc, "orig", None)):
+        if candidate is None:
+            continue
+        args = getattr(candidate, "args", None)
+        if args and isinstance(args[0], int):
+            return args[0]
+    return None
+
+
+def validated_max_execution_time(max_execution_time):
+    """``max_execution_time`` as whole milliseconds, or None to leave the
+    session's value alone.
+
+    ``0`` (the default) means unlimited, and the statement is still sent: a
+    server-side global statement timeout the session inherited is cleared, so a
+    long checksum query is not interrupted (MySQL error 3024). A negative value
+    is refused."""
+    if max_execution_time is None:
+        return None
+    value = int(max_execution_time)
+    if value < 0:
+        raise ValueError(f"max_execution_time must be 0 (unlimited) or more milliseconds, "
+                         f"got {max_execution_time!r}")
+    return value
+
+
+def apply_max_execution_time(dbapi_connection, max_execution_time):
+    """``SET SESSION max_execution_time = <N>`` on a raw DB-API connection.
+
+    A server that does not know the variable (errno 1193, ER_UNKNOWN_SYSTEM_VARIABLE:
+    MariaDB, MySQL before 5.7.8) keeps its own statement timeout; that one case
+    is logged at DEBUG and the connection is used as it is. Every other error
+    propagates: a real failure (a timeout such as 3024, an access error such as
+    1045, a lost connection such as 2006) must never be hidden."""
+    value = validated_max_execution_time(max_execution_time)
+    if value is None:
+        return
+    cursor = dbapi_connection.cursor()
+    try:
+        cursor.execute(f"SET SESSION max_execution_time = {value}")
+    except Exception as e:
+        if mysql_error_code(e) != ER_UNKNOWN_SYSTEM_VARIABLE:
+            raise
+        logging.debug(f"MySQL server does not support max_execution_time (errno "
+                      f"{ER_UNKNOWN_SYSTEM_VARIABLE}); the session keeps the server's statement timeout")
+    finally:
+        try:
+            cursor.close()
+        except Exception:
+            # The statement's own error, if any, is already propagating: a close
+            # failure on a dead connection must not replace it.
+            logging.debug("could not close the cursor that applied max_execution_time", exc_info=True)
+
+
+def _set_max_execution_time_on_connect(dbapi_connection, connection_record, max_execution_time):
+    """SQLAlchemy ``connect`` listener: apply_max_execution_time() on the raw
+    connection, before any statement of the caller runs on it."""
+    apply_max_execution_time(dbapi_connection, max_execution_time)
+
+
+def get_mysql_connection(mysql_host, mysql_user, mysql_passwd, mysql_port, mysql_database, max_execution_time=0):
+    """A connected SQLAlchemy connection to MySQL.
+
+    ``max_execution_time`` is the session statement timeout in milliseconds:
+    ``0`` (the default) is unlimited, ``None`` leaves the server's own setting
+    in place, and a negative value raises ValueError. The value is applied with
+    ``SET SESSION max_execution_time`` on the connect event, so a server with a
+    global statement timeout cannot interrupt a checksum query with error 3024
+    (spec 13.02 section 3.2)."""
+    max_execution_time = validated_max_execution_time(max_execution_time)
     url = 'mysql+pymysql://{user}:{passwd}@{host}:{port}/{db}?charset=utf8mb4'.format(
         host=mysql_host, user=quote_plus(mysql_user), passwd=quote_plus(mysql_passwd), port=int(mysql_port), db=mysql_database)
-    # Ensure session wait_timeout is large enough for long-running flushes
+    # One statement only: pymysql connects with MULTI_STATEMENTS off, so a
+    # second statement in init_command would not run at all. wait_timeout is
+    # large enough for long-running flushes.
     engine = create_engine(url, connect_args={"init_command": "SET SESSION wait_timeout=28000"})
+    if max_execution_time is not None:
+        event.listen(engine, "connect", functools.partial(
+            _set_max_execution_time_on_connect, max_execution_time=max_execution_time))
     conn = engine.connect()
     return conn
 
@@ -41,7 +147,11 @@ def get_tables_from_regex_sql(conn, no_wc,  mysql_database, include_tables_regex
          exclude_regex_clause = f"and table_name not rlike '{exclude_tables_regex}'"
     non_partitioned_tables_clause = ""
     if non_partitioned_tables_only:
-        non_partitioned_tables_clause = f" and (table_schema, table_name) in (select table_schema, table_name from information_schema.partitions where table_schema = '{schema}' group by table_schema, table_name having count(*) = 1 )"   
+        # information_schema.partitions holds one row with a NULL partition_name for a
+        # table that is not partitioned, and one row per partition otherwise: a table
+        # with a single partition has one row too, so count(*) = 1 let it through.
+        # count(partition_name) skips NULLs, so it is 0 only for an unpartitioned table.
+        non_partitioned_tables_clause = f" and (table_schema, table_name) in (select table_schema, table_name from information_schema.partitions where table_schema = '{schema}' group by table_schema, table_name having count(partition_name) = 0 )"
     partitioned_tables_clause = ''
     if include_partitions_regex is not None:
         partitioned_tables_clause = f" and (table_schema, table_name) in (select table_schema, table_name from information_schema.partitions where table_schema = '{schema}' and partition_name rlike '{include_partitions_regex}' group by table_schema, table_name having count(*) > 0 )"
@@ -141,7 +251,8 @@ def resolve_credentials_from_config(config_file):
 
 
 def estimate_table_count(conn, mysql_table, where, pk, min_pk, max_pk):
-    sql = f"explain select * from `{mysql_table}` where {where} and {pk} between {min_pk} and {max_pk}"
+    sql = (f"explain select * from {quote_identifier(mysql_table)} where ({where}) "
+           f"and {quote_identifier(pk)} between {int(min_pk)} and {int(max_pk)}")
     df = mysql_execute_df(conn, sql)
     head = df.head(1)
     count = int(head['rows'].iloc[0])
@@ -149,7 +260,10 @@ def estimate_table_count(conn, mysql_table, where, pk, min_pk, max_pk):
 
 
 def get_min_max_pk_value(conn, mysql_table, pk, where):
-    sql = f"select min({pk}) as min_pk, max({pk}) as max_pk from `{mysql_table}` where {where}"
+    if not pk or pk == NO_PRIMARY_KEY:
+        return (None, None)
+    sql = (f"select min({quote_identifier(pk)}) as min_pk, max({quote_identifier(pk)}) as max_pk "
+           f"from {quote_identifier(mysql_table)} where {where}")
     df = mysql_execute_df(conn, sql)
     head = df.head(1)
     if head['max_pk'].isnull().values.any():
@@ -161,10 +275,11 @@ def get_min_max_pk_value(conn, mysql_table, pk, where):
 
 def mysql_columns(conn, mysql_database, mysql_table, pk, ignore_pk=True):
     if ignore_pk:
-        not_equal_pk = f"and column_name <> '{pk}'"
+        not_equal_pk = f"and column_name <> {sql_literal(pk)}"
     else:
         not_equal_pk = ""
-    sql = f"select column_name as COLUMN_NAME from information_schema.columns where table_schema='{mysql_database}' and table_name = '{mysql_table}' {not_equal_pk} order by ORDINAL_POSITION"
+    sql = (f"select column_name as COLUMN_NAME from information_schema.columns where table_schema={sql_literal(mysql_database)} "
+           f"and table_name = {sql_literal(mysql_table)} {not_equal_pk} order by ORDINAL_POSITION")
     df = mysql_execute_df(conn, sql)
     logging.debug('Columns \n' + df.to_string(index=False))
     list = df['COLUMN_NAME'].to_list()
@@ -175,7 +290,8 @@ def mysql_pk_columns(conn, mysql_database, mysql_table, is_integer=True):
     where_integer = ""
     if is_integer:
         where_integer = " and data_type like '%int%'" 
-    sql = f"select column_name as COLUMN_NAME from information_schema.columns where table_schema='{mysql_database}' and table_name = '{mysql_table}' and column_key='PRI' {where_integer} order by ORDINAL_POSITION"
+    sql = (f"select column_name as COLUMN_NAME from information_schema.columns where table_schema={sql_literal(mysql_database)} "
+           f"and table_name = {sql_literal(mysql_table)} and column_key='PRI' {where_integer} order by ORDINAL_POSITION")
     df = mysql_execute_df(conn, sql)
     logging.debug('PK columns \n' + df.to_string(index=False))
     list = df['COLUMN_NAME'].to_list()
@@ -185,8 +301,9 @@ def mysql_pk_columns(conn, mysql_database, mysql_table, is_integer=True):
 def mysql_columns_by_data_type(conn, mysql_database, mysql_table, data_types):
     """Names of the table's columns whose information_schema DATA_TYPE is one of
     ``data_types`` (bare keywords such as 'timestamp'), in ordinal order."""
-    quoted = ",".join("'" + data_type + "'" for data_type in data_types)
-    sql = f"select column_name as COLUMN_NAME from information_schema.columns where table_schema='{mysql_database}' and table_name = '{mysql_table}' and data_type in ({quoted}) order by ORDINAL_POSITION"
+    quoted = ",".join(sql_literal(data_type) for data_type in data_types)
+    sql = (f"select column_name as COLUMN_NAME from information_schema.columns where table_schema={sql_literal(mysql_database)} "
+           f"and table_name = {sql_literal(mysql_table)} and data_type in ({quoted}) order by ORDINAL_POSITION")
     df = mysql_execute_df(conn, sql)
     return df['COLUMN_NAME'].to_list()
 
@@ -194,10 +311,8 @@ def mysql_columns_by_data_type(conn, mysql_database, mysql_table, data_types):
 def mysql_column_names(conn, mysql_database, mysql_table):
     """Names of every column of the table, in ordinal order: the source column
     set the replica side compares against (spec 11.02 section 3.3)."""
-    def literal(value):
-        return "'" + str(value).replace("\\", "\\\\").replace("'", "\\'") + "'"
-    sql = (f"select column_name as COLUMN_NAME from information_schema.columns where table_schema={literal(mysql_database)} "
-           f"and table_name = {literal(mysql_table)} order by ORDINAL_POSITION")
+    sql = (f"select column_name as COLUMN_NAME from information_schema.columns where table_schema={sql_literal(mysql_database)} "
+           f"and table_name = {sql_literal(mysql_table)} order by ORDINAL_POSITION")
     df = mysql_execute_df(conn, sql)
     return df['COLUMN_NAME'].to_list()
 
@@ -230,7 +345,9 @@ def divide_table_into_even_chunks(conn, mysql_table, chunk_size, pk, where):
 
         # we need to make sure there is data in the chunk, as CH wants data on insert in a pipe
         # we can use that to find a better minimum
-        sql = f"select {pk} from `{mysql_table}` where {where} and {pk} between {lower_bound} and {upper_bound}  order by {pk} limit 1"
+        quoted_pk = quote_identifier(pk)
+        sql = (f"select {quoted_pk} from {quote_identifier(mysql_table)} where ({where}) "
+               f"and {quoted_pk} between {lower_bound} and {upper_bound}  order by {quoted_pk} limit 1")
         df = mysql_execute_df(conn, sql)
         index = df.index
         number_of_rows = len(index)

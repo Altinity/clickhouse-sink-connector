@@ -3,6 +3,9 @@ package com.altinity.clickhouse.sink.connector.db;
 import com.altinity.clickhouse.sink.connector.ClickHouseSinkConnectorConfig;
 import com.altinity.clickhouse.sink.connector.ClickHouseSinkConnectorConfigVariables;
 import com.altinity.clickhouse.sink.connector.common.ConnectorType;
+import com.altinity.clickhouse.sink.connector.common.MissingTargetTableException;
+import com.altinity.clickhouse.sink.connector.common.TimeZoneResolver;
+import com.altinity.clickhouse.sink.connector.common.UnversionedReplacingMergeTreeException;
 import com.altinity.clickhouse.sink.connector.db.operations.ClickHouseAutoCreateTable;
 import com.altinity.clickhouse.sink.connector.db.operations.ColumnTypeOverrideMismatchException;
 import com.altinity.clickhouse.sink.connector.model.ClickHouseStruct;
@@ -171,6 +174,17 @@ public class DbWriter extends BaseDbWriter {
             // the reason.
             log.error("***** DBWriter refused table {}.{} ****", database, tableName, e);
             throw e;
+        } catch (ColumnMetadataUnavailableException e) {
+            // The column list could not be read (Spec 08.06 section 3.5). A writer
+            // built without it has no column map, no engine-specific columns and
+            // no sorting key; returning it would let the caller cache it. Let the
+            // batch fail, so the next lookup builds the writer again.
+            throw e;
+        } catch (TimeZoneResolver.InvalidTimeZoneException e) {
+            // An unusable zone property is a configuration contradiction, not a
+            // transient initialisation failure: it must reach the operator with
+            // the property name, not disappear into a log line.
+            throw e;
         } catch (Exception e) {
             log.error("***** DBWriter error initializing ****", e);
         }
@@ -219,6 +233,13 @@ public class DbWriter extends BaseDbWriter {
         } catch (ColumnTypeOverrideMismatchException e) {
             // Propagate: ClickHouseAutoCreateTable raised it precisely so the
             // connector halts (spec 08.05 section 3.3).
+            throw e;
+        } catch (TimeZoneResolver.InvalidTimeZoneException e) {
+            // Propagate: createNewTable raised it because a zone property is
+            // unusable, and swallowing it here left the table uncreated. The
+            // batch then failed with MissingTargetTableException -- "Create the
+            // table, or enable auto.create.tables" -- although auto-create WAS
+            // enabled and the real cause was the timezone.
             throw e;
         } catch (Exception e) {
             log.error(String.format(
@@ -341,6 +362,14 @@ public class DbWriter extends BaseDbWriter {
             return;
         }
 
+        // Re-derived from scratch on every call: this also runs on a metadata
+        // refresh, where a table dropped and recreated with another engine must
+        // not keep the previous engine's version / sign / delete columns.
+        this.signColumn = null;
+        this.versionColumn = null;
+        this.replacingMergeTreeDeleteColumn = null;
+        this.replacingMergeTreeWithIsDeletedColumn = false;
+
         String engineName = this.engine.getEngine();
 
         if (isReplacingMergeTreeEngine(engineName)) {
@@ -374,15 +403,16 @@ public class DbWriter extends BaseDbWriter {
      * @param deleteColumn  the resolved or configured delete column.
      * @param columns       the table's writable column map.
      * @param ignoreDelete  {@code ignore_delete}: when true the delete column is not required.
-     * @throws IllegalStateException when the table cannot be versioned. A missing delete
-     *         column is logged here; the field mapper refuses, row by row, the delete-marker
-     *         rows the table cannot carry.
+     * @throws UnversionedReplacingMergeTreeException when the table cannot be versioned. It extends
+     *         {@link IllegalStateException} and is registered terminal, so the batch stops naming
+     *         the table instead of being retried forever. A missing delete column is logged here;
+     *         the field mapper refuses, row by row, the delete-marker rows the table cannot carry.
      */
     static void requireReplacingMergeTreeColumns(String database, String tableName,
                                                  String versionColumn, String deleteColumn,
                                                  Map<String, String> columns, boolean ignoreDelete) {
         if (versionColumn == null || versionColumn.isEmpty() || !hasColumn(columns, versionColumn)) {
-            throw new IllegalStateException(String.format(
+            throw new UnversionedReplacingMergeTreeException(String.format(
                     "ReplacingMergeTree table %s.%s has no usable version column (engine clause "
                             + "resolves to '%s'; table columns: %s). Without a version column the "
                             + "connector cannot order rows: a redelivered or out-of-order row would "
@@ -391,19 +421,41 @@ public class DbWriter extends BaseDbWriter {
                             + "columns present. Refusing to write to it.",
                     database, tableName, versionColumn, columns == null ? null : columns.keySet()));
         }
-        if (!ignoreDelete && (deleteColumn == null || deleteColumn.isEmpty()
-                || !hasColumn(columns, deleteColumn))) {
-            // Not a refusal: INSERTs and UPDATEs to such a table replicate
-            // correctly, and old-style ReplacingMergeTree(ver) tables without
-            // a delete column are common in the field. Only a delete-marker row
-            // cannot be applied, and that is where the connector stops -- loudly,
-            // at the row that would otherwise resurrect the key
+        if (!ignoreDelete && (deleteColumn == null || deleteColumn.isEmpty())) {
+            // A bare ReplacingMergeTree(ver) names no delete column, so the
+            // engine never removes a row for a delete. No flag is written:
+            // live rows keep the column DEFAULT, and the first DELETE is
+            // refused with the rebuild (PreparedStatementFieldMapper.requireDeleteColumn).
+            //
+            // A sorting-key-relocating UPDATE needs the same tombstone at the
+            // OLD sorting key, so it is refused identically -- and the refusal
+            // is REQUIRED, not an oversight: without the tombstone the old
+            // version stays visible at the old key next to the new one, which is
+            // a silent duplicate row. The message therefore names both refusals;
+            // promising that every UPDATE replicates would send an operator
+            // looking for a data bug that is not there.
+            log.warn("ReplacingMergeTree table {}.{} has no delete argument in its engine clause "
+                            + "(ENGINE = ReplacingMergeTree(<version column>)). replacingmergetree.delete.column "
+                            + "is not consulted for it and no flag is written. INSERT replicates as a plain row, "
+                            + "and so does an in-place UPDATE (one that leaves the sorting key unchanged). A "
+                            + "DELETE, and an UPDATE that MOVES the row to another sorting key, each fail their "
+                            + "batch and are refused with the rebuild DDL: both need a delete marker, and the "
+                            + "engine clause that would carry one cannot be changed by ALTER (table columns: "
+                            + "{}). The relocation refusal is deliberate -- without the tombstone the row would "
+                            + "stay visible at its old sorting key as a duplicate. Set ignore_delete=true if "
+                            + "deletes must not be replicated.",
+                    database, tableName, columns == null ? null : columns.keySet());
+        } else if (!ignoreDelete && !hasColumn(columns, deleteColumn)) {
+            // Not a refusal: an INSERT and an in-place UPDATE to such a table
+            // replicate correctly. Only a delete-marker row cannot be applied,
+            // and that is where the connector stops -- loudly, at the row that
+            // would otherwise resurrect the key
             // (PreparedStatementFieldMapper.requireDeleteColumn, Spec 08.01
             // section 3.2).
             log.warn("ReplacingMergeTree table {}.{} has no delete column '{}' (table columns: {}). "
-                            + "INSERT and UPDATE replicate; the first delete-marker row (a DELETE record or a "
-                            + "sorting-key relocation tombstone) fails its batch instead of being inserted as "
-                            + "a LIVE row. Add the column "
+                            + "INSERT and an in-place UPDATE replicate; the first delete-marker row (a DELETE "
+                            + "record or a sorting-key relocation tombstone) fails its batch instead of being "
+                            + "inserted as a LIVE row. Add the column "
                             + "(or point replacingmergetree.delete.column at the existing one), or set "
                             + "ignore_delete=true if deletes must not be replicated.",
                     database, tableName, deleteColumn, columns == null ? null : columns.keySet());
@@ -441,22 +493,43 @@ public class DbWriter extends BaseDbWriter {
     }
 
     /**
+     * Resolves the delete column of a ReplacingMergeTree from its engine clause
+     * alone. Writing a sign-style value into a column the engine does not read
+     * as a delete marker corrupts the table silently.
+     *
+     * <p>The second engine argument, {@code ReplacingMergeTree(ver, del)} (23.2+),
+     * is the only delete column the engine reads. A bare
+     * {@code ReplacingMergeTree(ver)} has none: the engine never reads
+     * {@code is_deleted} or {@code _sign}, so naming one here would make the
+     * connector write a flag the engine ignores. The configured
+     * {@code replacingmergetree.delete.column} is a default for tables the
+     * connector creates, so it is deliberately not an input.</p>
+     *
+     * @param rmtColumns the engine's column specification, e.g. {@code "_version, is_deleted"}
+     *                   or {@code "_version"}.
+     * @return the delete column, or null when the engine clause names none.
+     */
+    static String resolveReplacingMergeTreeDeleteColumn(String rmtColumns) {
+        if (rmtColumns != null && rmtColumns.contains(",")) {
+            String[] parts = rmtColumns.split(",");
+            if (parts.length >= 2 && !parts[1].trim().isEmpty()) {
+                return parts[1].trim();
+            }
+        }
+        return null;
+    }
+
+    /**
      * Configures the version and delete columns for ReplacingMergeTree engines.
      *
      * @param rmtColumns The column specification from table engine response.
      */
     private void configureReplacingMergeTreeColumns(String rmtColumns) {
-        if (rmtColumns != null && rmtColumns.contains(",")) {
-            // The table uses the new RMT with version and deleted column
-            String[] parts = rmtColumns.split(",");
-            this.versionColumn = parts[0].trim();
-            this.replacingMergeTreeDeleteColumn = parts[1].trim();
-            this.replacingMergeTreeWithIsDeletedColumn = true;
-        } else {
-            this.versionColumn = rmtColumns;
-            this.replacingMergeTreeDeleteColumn = this.config.getString(
-                    ClickHouseSinkConnectorConfigVariables.REPLACING_MERGE_TREE_DELETE_COLUMN.toString());
-        }
+        this.versionColumn = rmtColumns != null && rmtColumns.contains(",")
+                ? rmtColumns.split(",")[0].trim()
+                : rmtColumns;
+        this.replacingMergeTreeDeleteColumn = resolveReplacingMergeTreeDeleteColumn(rmtColumns);
+        this.replacingMergeTreeWithIsDeletedColumn = this.replacingMergeTreeDeleteColumn != null;
     }
 
     /**
@@ -528,11 +601,33 @@ public class DbWriter extends BaseDbWriter {
     /**
      * Updates the column name to data type map for the table,
      * typically after the schema has changed or the table was
-     * newly created. Also updates the table engine details.
+     * newly created. Also updates the table engine details, the sorting key
+     * and the engine-specific version / sign / delete columns.
      *
      * @throws SQLException If a database access error occurs.
+     * @throws IllegalStateException If the refreshed table is a ReplacingMergeTree
+     *         the connector cannot version (see
+     *         {@link #requireReplacingMergeTreeColumns}); the writer then reports
+     *         its metadata as not retrieved.
      */
     public void updateColumnNameToDataTypeMap() throws SQLException {
+        // Reset the engine-specific columns BEFORE any metadata read. The four
+        // fields below are derived from the engine and are nulled at the start
+        // of configureEngineSpecificColumns() -- but that method returns early
+        // when the engine read yields null, which leaves the PREVIOUS engine's
+        // columns bound into a cached writer. Trace: a table cached as
+        // ReplacingMergeTree(_version, is_deleted) is dropped between the
+        // column read and the engine read below; this refresh sets
+        // engine = null, configureEngineSpecificColumns() early-returns, and
+        // the writer keeps versionColumn=_version / deleteColumn=is_deleted.
+        // Hoisting the reset here means every exit from this method -- the
+        // early return, an empty column map, a refusal -- leaves the fields
+        // consistent with the engine it actually resolved.
+        this.signColumn = null;
+        this.versionColumn = null;
+        this.replacingMergeTreeDeleteColumn = null;
+        this.replacingMergeTreeWithIsDeletedColumn = false;
+
         this.columnNameToDataTypeMap = dbMetadata.getColumnsDataTypesForTable(
                 tableName, this.conn, database);
         this.tableEngineResponse = dbMetadata.getTableEngine(this.conn, database, tableName);
@@ -542,6 +637,86 @@ public class DbWriter extends BaseDbWriter {
         // than by auto-create, so leaving it stale here means the writer sees
         // an empty sorting key and silently skips the UPDATE tombstone.
         this.sortingKeyColumns = dbMetadata.getSortingKeyColumns(this.conn, database, tableName);
+        // The version / sign / delete columns derive from the engine, so they
+        // must be refreshed with it. A writer built while the table was missing
+        // (or its catalog read failed) has an unresolved engine and so no such
+        // columns; without this a retry resolved the engine but left them unset,
+        // and a custom ReplacingMergeTree(ver, del) then had both omitted from
+        // the INSERT and stored as 0 -- a delete landing as a live row.
+        try {
+            configureEngineSpecificColumns();
+        } catch (IllegalStateException e) {
+            // The constructor refuses such a table by throwing before any
+            // caller can cache the writer. Here the writer is already cached,
+            // so also make it report unresolved metadata: the next batch then
+            // refreshes (and refuses) again instead of writing with columns it
+            // cannot bind.
+            this.engine = null;
+            throw e;
+        }
+    }
+
+    /**
+     * Whether the target table exists, as a tri-state answer so the caller can
+     * tell "positively absent" from "could not be determined".
+     *
+     * <p>{@link #isTargetTableAbsent()} collapses both to {@code false}, which
+     * is right for its own reader but not for the batch path: a table the
+     * catalog positively reports PRESENT, whose engine or columns could not be
+     * read, is a retriable metadata failure, while an answered "absent" is a
+     * permanent one (spec 08.07 sections 3.1 and 3.3).</p>
+     *
+     * @return {@code TRUE} when the catalog reported the table missing,
+     *         {@code FALSE} when it reported it present, {@code null} when the
+     *         probe could not answer.
+     */
+    public Boolean targetTablePresence() {
+        return dbMetadata.isTableAbsent(this.conn, database, tableName);
+    }
+
+    /**
+     * Classifies a writer whose metadata could not be retrieved, for the batch
+     * path, and throws the terminal or retriable failure that fits.
+     *
+     * <p>Three states produce an unresolved writer and they need opposite
+     * responses (spec 08.07 section 3.3):</p>
+     * <ul>
+     *   <li>the catalog positively reports the table missing -- permanent,
+     *       {@link MissingTargetTableException} (terminal);</li>
+     *   <li>the catalog positively reports the table present, but its engine or
+     *       column list came back empty -- a retriable metadata read,
+     *       {@link ColumnMetadataUnavailableException} (the
+     *       writer must not fall through to the executor with
+     *       {@code engine == null}, because a DELETE would then land as a live
+     *       row);</li>
+     *   <li>the probe could not answer -- retriable, left to the caller's
+     *       normal retry with backoff, because an unreachable server says
+     *       nothing about whether the table exists.</li>
+     * </ul>
+     *
+     * @param writer     the unresolved writer, never null
+     * @param tableLabel the {@code database.table} to name in a failure
+     * @return true when the caller must retry (an inconclusive probe)
+     * @throws MissingTargetTableException       when the table is positively absent
+     * @throws ColumnMetadataUnavailableException when it is present but unreadable
+     */
+    public static boolean classifyUnresolvedWriter(DbWriter writer, String tableLabel) {
+        Boolean absent = writer.targetTablePresence();
+        if (Boolean.TRUE.equals(absent)) {
+            throw new MissingTargetTableException(String.format(
+                    "Target table %s does not exist in ClickHouse. Create the table, "
+                            + "or enable auto.create.tables, to resume replication. Failed the "
+                            + "batch so its offset is not committed; the records replay from "
+                            + "the last committed offset.", tableLabel));
+        }
+        if (Boolean.FALSE.equals(absent)) {
+            throw new ColumnMetadataUnavailableException(String.format(
+                    "ClickHouse reports table %s exists but returned no usable engine or column "
+                            + "list for it, so the version / sign / delete columns cannot be "
+                            + "resolved and no INSERT can be built. Retrying on the next attempt.",
+                    tableLabel), null);
+        }
+        return true;
     }
 
     /**
@@ -558,6 +733,24 @@ public class DbWriter extends BaseDbWriter {
             result = false;
         }
         return result;
+    }
+
+    /**
+     * Whether this writer's target table is positively absent from ClickHouse.
+     *
+     * <p>Answers the question {@link #wasTableMetaDataRetrieved()} cannot. An
+     * unresolved writer is produced by three different states -- the table does
+     * not exist, the connection was never established, and the catalog read
+     * threw -- and they need opposite responses: only the first is permanent.
+     * Neither the empty column map nor a {@code null} engine separates them
+     * (spec 08.07 section 3.3), so this asks the catalog directly through
+     * {@link DBMetadata#isTableAbsent}.</p>
+     *
+     * @return true only when the catalog positively reported the table missing;
+     *         false when it exists or the probe could not answer.
+     */
+    public boolean isTargetTableAbsent() {
+        return Boolean.TRUE.equals(dbMetadata.isTableAbsent(this.conn, database, tableName));
     }
 
     /**

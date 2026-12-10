@@ -60,10 +60,18 @@ Debezium `handleBatch` consumer and halt the engine. The offset is not committed
 past the failed record, so a restart redelivers it — the same
 loud-but-recoverable contract as §3.2. This mirrors `ClickHouseBatchRunnable`'s
 FATAL rethrow, which stops the scheduled executor rather than retrying a doomed
-batch forever. The catch-all that remains is reached only by exceptions raised
-BEFORE classification (a record whose schema cannot even be read); for a
-non-control record that path still ends in `RecordReplicationException`, thrown
-by `handleChangeEventBatch` when the null reaches it (spec 01.06 §3.1 rule 3).
+batch forever. The catch-all that remains is narrow: it fires only when
+`chStruct == null` **and** `isControlRecord(sr)` is true, i.e. an unexpected
+failure on a heartbeat, a transaction marker or a tombstone, which carries no
+row by contract. Any exception raised BEFORE or DURING classification on
+anything else — a record whose schema cannot even be read, a parsed row that
+could not be versioned — makes `processEveryChangeRecord` throw
+`RecordReplicationException` directly, keeping the original exception as its
+cause, instead of returning the null or the unversioned row it used to
+(spec 01.06 §3.1 rule 5, spec 01.03 §6). The previous description of this
+paragraph — that a pre-classification failure on a non-control record would fall
+through the catch-all and only be caught later, as a null, by
+`handleChangeEventBatch` — no longer holds.
 
 Records that carry no row by contract — heartbeats, transaction markers,
 Debezium tombstones — are classified as control records before this rule
@@ -224,9 +232,26 @@ UPDATE arrives with its untouched (or BLOB/TEXT) columns absent, and the
 full-row replace writes them as NULL — silent, count-clean, on every update.
 `BinlogRowImagePreflight.check(props)` therefore refuses to start
 (`IllegalStateException` out of `setup()`, with an ERROR banner naming the
-value and the fix) when the source reports a readable value other than `FULL`;
-an unreadable value is a WARN, and `binlog.row.image.check.skip=true` is a WARN
-banner on every start (spec 01.01 §3.2).
+value and the fix) when the source reports a value other than `FULL`, and when
+the value cannot be read: a source that cannot be asked is not a source that
+can be shown to log full images. `binlog_row_value_options` containing
+`PARTIAL_JSON` is refused the same way, and a partial update event met at
+runtime stops the engine (spec 01.10 section 3.1). `binlog.row.image.check.skip=true`
+is a WARN banner on every start (spec 01.01 §3.2).
+
+The refusal of an unreadable source does not cost a start that only began too early. `MySqlSourceWait.await`
+(spec 01.01 §3.2 step 3) runs first and probes the source up to `errors.max.retries` times after the first
+probe, `SLEEP_TIME` apart, the same budget the engine's own retry loop gives a failing engine; each failed
+probe is a WARN with its cause. A connector started together with its source (the compose order: the MySQL
+container runs its init script with the network off and only then listens) therefore starts as soon as the
+source answers, as it did before the refusal existed, and a source that stays unreachable is refused when the
+budget is spent: the wait delays that refusal, it never replaces it.
+
+The check is repeated before every in-process engine restart. A refusal there
+is terminal, not retried: the source has changed to a value the connector does
+not replicate, and a restarted engine would write NULLs at once. An unreadable
+value there is a failed attempt that draws on the retry budget (section 3.5),
+so a source that is briefly unreachable does not end replication on its own.
 
 ### 3.7 Loss-by-design options are announced, never defaulted on
 Two options make the replica diverge from the source on purpose. They are
@@ -434,6 +459,26 @@ parsed statement's shape, decided before any translation is attempted,
 so a genuine translation failure on a managed table can never be
 mistaken for one of them.
 
+### 3.11 A DDL that rewrites stored values, and an invalid ignore rule, halt
+Some DDL changes the stored values of rows MySQL already holds, and the binlog
+carries no row event for it: `ALTER TABLE ... CONVERT TO CHARACTER SET` (MySQL
+re-encodes every string column in place), `DISCARD TABLESPACE` and `IMPORT
+TABLESPACE`, and `EXCHANGE PARTITION ... WITH TABLE`, `DISCARD PARTITION` and
+`IMPORT PARTITION`. Before this fix these clauses were no-ops: the replica kept
+the old values, the offset advanced, and a count-clean compare never showed the
+divergence. `MySqlDDLParserListenerImpl` now throws `DDLReplicationException`
+naming the clause, so the connector halts (spec 06.08 section 3.1) instead of
+acknowledging the statement. `DEFAULT CHARACTER SET` changes no existing row
+and stays a no-op. `DROP PARTITION` and `TRUNCATE PARTITION` are not in this
+class: they stay ignored under `disable.drop.truncate` (spec 06.08 section 3.3),
+with a WARN.
+
+An `ignore.ddl.regex` rule that is blank or does not compile was the same kind
+of silent loss: the failure was caught where the DDL was filtered, and the DDL
+was skipped. `IgnoreDdlRegexPreflight.check` now refuses the start for such a
+rule, and a rule that fails when it is evaluated throws `DDLReplicationException`
+and halts (spec 01.03 FM-01.03-2).
+
 ---
 
 ## 4. Invariants Preserved
@@ -449,6 +494,8 @@ mistaken for one of them.
 - `DdlFailureLoudTest.ddlFailurePropagatesInsteadOfBeingSwallowed()` — §3.3: a DDL failure escapes the catch-all as `DDLReplicationException`.
 - `UnparseableRowRecordIsTerminalTest.insertWhoseParserThrowsIsTerminal()`, `UnparseableRowRecordIsTerminalTest.updateWhoseParserReturnsNullIsTerminal()` — §3.3: a row record whose parse throws / returns null escapes the catch-all as `RecordReplicationException`; nothing is acknowledged.
 - `NullParsedRowRecordIsTerminalTest.unconvertibleRowRecordIsTerminal()` — §3.3 at the `processEveryChangeRecord` seam (inverted from the former NullParsedRecordSkipTest, which asserted the skip).
+- `DebeziumChangeEventCaptureTest.unexpectedFailureOnNonControlRecordIsTerminalWithItsCause()` — §3.3: an unexpected failure on a record that is not a control record throws `RecordReplicationException` with the original failure as cause; the catch-all no longer turns it into a skip.
+- `DebeziumChangeEventCaptureTest.postParseFailureIsTerminalInsteadOfReturningAnUnversionedRow()` — §3.3: a failure after the row was parsed throws instead of returning the parsed-but-unversioned row, so no unordered row reaches the writers.
 - `Replication.Snapshot.unparsed_row_halts`, `Replication.Snapshot.unparsed_row_never_committed` — the row half of §3.3 in the offset-commit model.
 - `ClickHouseErrorClassifierTest.testIsFatal()`, `ClickHouseErrorClassifierTest.testClassifyFatal()` — the FATAL set that triggers the rethrow.
 - `ClickHouseBatchWriterMissingTableTest` — a missing target table fails the batch loudly instead of being skipped.
@@ -467,6 +514,7 @@ mistaken for one of them.
 - `TerminalFailureExitTest.successIsANoOp()`.
 - `DdlDrainDeadlockTest.testUndrainableQueueWithLiveWorkersKeepsWaiting()`, `DdlDrainDeadlockTest.testStuckQueueWithDeadWorkerAborts()` — §3.5 point 3: live workers are waited for; only a dead worker aborts.
 - `BinlogRowImagePreflightTest.minimalIsRefused()`, `BinlogRowImagePreflightTest.noblobIsRefused()`, `BinlogRowImagePreflightTest.skipIsLoud()` — §3.6.
+- `MySqlSourceWaitTest.comesUpLaterIsWaitedFor()`, `MySqlSourceWaitTest.neverReachableSpendsTheBudgetThenReturnsFalse()`, `MySqlSourceWaitTest.budgetGrid()` — §3.6: a source that comes up within the budget is waited for; one that never does is probed `errors.max.retries + 1` times and left to the preflights to refuse.
 - `IgnoreDeleteWarningTest.trueIsDetectedCaseAndSpaceInsensitively()`, `IgnoreDeleteWarningTest.unsetFalseOrNullIsNot()` — §3.7: the predicate behind the startup WARN.
 - §3.8 has no unit test: constructing a `DbWriter` needs a live ClickHouse (`DbWriterTest` is Testcontainers-based); the change is two `catch (ColumnTypeOverrideMismatchException e) { throw e; }` clauses ahead of the generic catches.
 - `PostgreSQLDDLParserServiceTest.unparseablePostgresDdlPropagatesInsteadOfBeingSwallowed()` — §3.10 / FM-10.04-9: a statement the PostgreSQL grammar cannot parse now throws out of `parseSql` instead of logging and returning an empty translation (pre-fix: caught, logged at ERROR, `parsedQuery` left empty, offset still acknowledged by the caller).
@@ -605,4 +653,41 @@ A FATAL classification, a dead worker and an exhausted engine budget all end in 
   - **RTO**: detection immediate; restart as FM-10.04-1; unmeasured.
   - **Test**: `PostgreSQLDDLParserServiceTest.unparseablePostgresDdlPropagatesInsteadOfBeingSwallowed()`.
 
-Summary: 9 failure modes, 2 DEFECT, 2 GAP.
+- **FM-10.04-10 A DDL that rewrites stored values, or an invalid ignore rule, halts instead of being skipped (fixed)**
+  - **Trigger**: an `ALTER TABLE` on a captured table carrying `CONVERT TO
+    CHARACTER SET`, `DISCARD TABLESPACE`, `IMPORT TABLESPACE`, `EXCHANGE
+    PARTITION`, `DISCARD PARTITION` or `IMPORT PARTITION` (section 3.11); an
+    `ignore.ddl.regex` entry that is blank or does not compile; a schema-change
+    record whose statement field is spelled `DDL` (readable only by its matched
+    name) or whose statement field holds a non-String value.
+  - **Behaviour**: `MySqlDDLParserListenerImpl` throws `DDLReplicationException`
+    naming the clause and the statement. `IgnoreDdlRegexPreflight.check`
+    refuses the start with `IllegalStateException` ("Refusing to start"), and
+    a rule that fails at evaluation throws `DDLReplicationException` naming the
+    rule. The DDL field is located case-insensitively and read by the matched
+    name, and a non-String value throws `DDLReplicationException` naming the
+    field; the whole DDL branch wraps every extract/classify/ignore-rule failure
+    the same way, ahead of the catch-all (section 3.3). Before the fix the clause
+    was skipped as a no-op, the rule failure dropped the DDL and let the offset
+    pass it, and an uppercase or non-String field threw inside the catch-all,
+    which dropped the statement and let the caller commit its offset as a
+    control record's.
+  - **Detection**: at start, the "Refusing to start" message; during replication,
+    the engine stops with `DDLReplicationException` and the ERROR/FATAL sequence
+    of FM-10.04-1.
+  - **Blast radius**: the pipeline stops; the statement is not applied and the
+    offset is not committed past it. Before the fix, ClickHouse kept the old
+    values of every affected row and the count-clean compare did not show it.
+  - **Recovery**: for a rewrite clause, apply the equivalent change to ClickHouse
+    out of band and skip the statement at the source; for a rule, correct
+    `ignore.ddl.regex`. Restart per FM-10.04-6.
+  - **RTO**: detection immediate; restart as FM-10.04-1; unmeasured.
+  - **Test**: `DdlTranslationFailureModesTest.dataChangingPartitionOperationIsLoud()`,
+    `MySqlDDLParserListenerImplTest.testAlterConvertCharsetIsRefusedNotSkipped()`,
+    `IgnoreDdlRegexPreflightTest`, `DdlIgnoreRuleFailureIsLoudTest.invalidIgnoreRegexDoesNotSilentlySkipTheDdl()`,
+    `DebeziumChangeEventCaptureTest.uppercaseDdlFieldIsIgnoredByItsMatchingRule()`,
+    `DebeziumChangeEventCaptureTest.uppercaseDdlFieldThatIsNotIgnoredIsLoud()`,
+    `DebeziumChangeEventCaptureTest.nonStringDdlValueIsLoudAndCommitsNothing()`,
+    `DebeziumChangeEventCaptureTest.classificationFailureIsWrappedAndHalts()`.
+
+Summary: 10 failure modes, 2 DEFECT, 2 GAP.

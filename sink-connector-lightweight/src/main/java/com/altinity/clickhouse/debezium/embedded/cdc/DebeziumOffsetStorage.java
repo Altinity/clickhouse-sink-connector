@@ -11,7 +11,6 @@ import org.json.simple.parser.ParseException;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.SQLException;
-import java.sql.Timestamp;
 import java.util.Properties;
 import java.util.UUID;
 
@@ -69,6 +68,13 @@ public class DebeziumOffsetStorage {
     /**
      * Deletes the row with the specified offsetKey from the offset storage.
      *
+     * <p>STRICT form: this is the first half of the delete-then-insert pair that
+     * rewrites the connector's offset
+     * ({@code DebeziumJdbcStorageOperations.updateDebeziumStorageStatus}), so a
+     * failure that is reported as success would leave TWO rows for the key and a
+     * stale one that may win under {@code FINAL}. The lenient form returns
+     * normally after exhausting its retries (spec 08.01 FM-08.01-6).</p>
+     *
      * @param offsetKey The offset key.
      * @param props     Startup properties.
      * @param connection Database connection.
@@ -85,15 +91,21 @@ public class DebeziumOffsetStorage {
         String query = String.format(
                 "delete from %s where offset_key='%s'", tableName, offsetKey);
         DBMetadata dbMetadata = new DBMetadata(props);
-        dbMetadata.executeSystemQuery(connection, query);
+        dbMetadata.executeSystemQueryOrThrow(connection, query);
     }
 
     /**
      * Deletes records from the schema history table that match the offsetKey.
      *
+     * <p>STRICT form: the caller
+     * ({@code DebeziumJdbcStorageOperations.deleteSchemaHistory}) reports this as
+     * the schema history having been deleted, and a lenient failure would leave
+     * the rows in place while the operator is told they are gone.</p>
+     *
      * @param offsetKey  The offset key.
      * @param tableName  The schema history table name.
      * @param connection Database connection.
+     * @param props      connector properties.
      * @throws SQLException If a database error occurs.
      */
     public void deleteSchemaHistoryTable(String offsetKey, String tableName,
@@ -106,7 +118,7 @@ public class DebeziumOffsetStorage {
                 tableName, offsetKey);
         log.info("Deleting schema history table query: " + query);
         DBMetadata dbMetadata = new DBMetadata(props);
-        dbMetadata.executeSystemQuery(connection, query);
+        dbMetadata.executeSystemQueryOrThrow(connection, query);
     }
 
     /**
@@ -114,7 +126,7 @@ public class DebeziumOffsetStorage {
      *
      * @param props      Startup properties.
      * @param connection Database connection.
-     * @return The latest record timestamp as a string.
+     * @return The latest record timestamp as epoch seconds text, or null when the table has no row.
      * @throws SQLException If a database error occurs.
      */
     public String getDebeziumLatestRecordTimestamp(Properties props,
@@ -127,8 +139,11 @@ public class DebeziumOffsetStorage {
 
         // I14-scan-allowed: the connector-owned offset table (spec 09.03 section 3),
         // a handful of rows keyed by offset_key; read by the restart monitor.
+        // Epoch seconds, not the column's text: record_insert_ts is a zone-less DateTime, so its text is wall-clock
+        // digits in the server zone. toUnixTimestamp returns the instant, whatever zone the connector's JVM runs in
+        // (Spec 07.03 section 3.1.10).
         String query = String.format(
-                "select max(record_insert_ts) from %s", tableName);
+                "select toUnixTimestamp(max(record_insert_ts)) from %s", tableName);
         DBMetadata dbMetadata = new DBMetadata(props);
         return dbMetadata.executeSystemQuery(connection, query);
     }
@@ -404,7 +419,10 @@ public class DebeziumOffsetStorage {
             sql.setString(1, deterministicId);
             sql.setString(2, offsetKey);
             sql.setString(3, offsetVal);
-            sql.setTimestamp(4, new Timestamp(currentTs));
+            // record_insert_ts is a zone-less DateTime (spec 07.03 section 3.1.2). A Timestamp bind renders the
+            // instant in the JVM's default zone, so the bind is the epoch second instead: ClickHouse reads an integer
+            // into DateTime as an instant. Truncated to the second, as DateTime is.
+            sql.setLong(4, currentTs / 1000L);
             sql.setInt(5, DEFAULT_RECORD_INSERT_SEQ);
             sql.executeUpdate();
         }

@@ -255,10 +255,18 @@ def is_rm_recursive_force(line: str) -> bool:
     return any(RM_RECURSIVE_RE.match(t) for t in tokens) and any(RM_FORCE_RE.match(t) for t in tokens)
 
 
-def is_destructive_line(line: str) -> bool:
+def is_destructive_line(line: str, legacy: bool = False) -> bool:
+    """Whether a line is a destructive site.
+
+    ``legacy`` classifies the physical line the way this gate did before commit
+    642b448058 gave it the embedded-config rule (``code_text``). A commit made
+    under that rule attested the count it could see, so it is scored under that
+    rule too: refining the counter must not retroactively invalidate an attested,
+    published commit.
+    """
     if is_comment_only(line):
         return False
-    code = code_text(line)
+    code = line if legacy else code_text(line)
     if not code:
         return False
     candidates = [code]
@@ -323,26 +331,20 @@ def parse_trailers(message: str) -> List[Dict[str, str]]:
     return result
 
 
-def destructive_sites(added: Dict[str, List[Tuple[int, str]]]) -> List[Tuple[str, int]]:
+def destructive_sites(added: Dict[str, List[Tuple[int, str]]],
+                      legacy: bool = False) -> List[Tuple[str, int]]:
     return [(path, lineno)
             for path, lines in sorted(added.items()) if not exempt_from_code_gates(path)
-            for lineno, text in lines if is_destructive_line(text)]
+            for lineno, text in lines if is_destructive_line(text, legacy)]
 
 
-def check_commit_attestation(sha: str, message: str,
-                             added: Dict[str, List[Tuple[int, str]]]) -> List[Finding]:
-    """One commit's own sites must be attested by that commit's own message."""
-    sites = destructive_sites(added)
-    if not sites:
-        return []
-    path, line = sites[0]
-    short = sha[:10]
-    expected = f"Destructive-Op-Check: sites={len(sites)}; result=pass"
-    trailers = parse_trailers(message)
-    if not trailers:
-        return [Finding(path, line, "destructive",
-                        f"commit {short} adds {len(sites)} destructive site(s) but its message has no "
-                        f"'{expected}' trailer")]
+COMMIT_REF_RE = re.compile(r"^[0-9a-f]{7,40}$")
+
+
+def _evaluate_trailers(trailers: Sequence[Dict[str, str]], short: str,
+                       path: str, line: int, site_count: int,
+                       allowed: set, expected: str,
+                       squashed: bool) -> List[Finding]:
     findings: List[Finding] = []
     bad_results = [t.get("result", "") for t in trailers if t.get("result", "").lower() not in ("pass", "passed")]
     if bad_results:
@@ -351,22 +353,151 @@ def check_commit_attestation(sha: str, message: str,
                                 f"{bad_results[0] or '<missing>'}; every site must be reviewed and warned "
                                 "(result=pass)"))
     values = [t.get("sites", "") for t in trailers]
+    total = sum(int(v) for v in values) if all(v.isdigit() for v in values) else None
+    if total is None or (total < site_count if squashed else total not in allowed):
+        findings.append(Finding(path, line, "destructive",
+                                f"commit {short}: Destructive-Op-Check trailer(s) attest sites="
+                                f"{'+'.join(v or '<missing>' for v in values)} but the commit adds "
+                                f"{site_count} destructive site(s); expected '{expected}'"))
+    return findings
+
+
+def _collect_followup_trailers(
+    commits: Sequence[Tuple[str, str, Dict[str, List[Tuple[int, str]]]]],
+    is_descendant,
+) -> Tuple[Dict[str, List[Dict[str, str]]], List[Finding]]:
+    """Resolve ``Destructive-Op-Check: commit=<sha>; sites=<N>; result=pass``
+    trailers in descendant commits back to their target ancestor commit.
+
+    A commit already published to a shared branch cannot be amended without
+    rewriting history; a strict descendant commit may attest it by an
+    unambiguous >= 7-hex SHA prefix. A targeted trailer never attests the
+    commit that carries it."""
+    all_shas = [sha for sha, _, _ in commits]
+    by_target: Dict[str, Dict[str, List[Dict[str, str]]]] = {}
+    findings: List[Finding] = []
+    for att_sha, message, _ in commits:
+        for trailer in parse_trailers(message):
+            if "commit" not in trailer:
+                continue
+            ref = trailer["commit"].lower()
+            if not COMMIT_REF_RE.match(ref):
+                findings.append(Finding(
+                    "(commit)", 0, "destructive",
+                    f"commit {att_sha[:10]}: Destructive-Op-Check has invalid commit="
+                    f"{trailer['commit']!r}; expected a 7-40 hex commit SHA prefix",
+                ))
+                continue
+            matches = [sha for sha in all_shas if sha.lower().startswith(ref)]
+            if not matches:
+                continue
+            if len(matches) > 1:
+                findings.append(Finding(
+                    "(commit)", 0, "destructive",
+                    f"commit {att_sha[:10]}: Destructive-Op-Check commit={ref} is ambiguous "
+                    f"across {len(matches)} commits; use a longer SHA prefix",
+                ))
+                continue
+            target_sha = matches[0]
+            if not is_descendant(target_sha, att_sha):
+                findings.append(Finding(
+                    "(commit)", 0, "destructive",
+                    f"commit {att_sha[:10]}: Destructive-Op-Check commit={ref} must be in a "
+                    f"strict descendant commit of {target_sha[:10]}",
+                ))
+                continue
+            by_target.setdefault(target_sha, {}).setdefault(att_sha, []).append(trailer)
+    resolved: Dict[str, List[Dict[str, str]]] = {}
+    for target_sha, per_attester in by_target.items():
+        attesters = list(per_attester)
+        # If a newer descendant follow-up supersedes an earlier follow-up for
+        # the same target commit, keep only the maximal (un-superseded) ones.
+        latest = [a for a in attesters
+                  if not any(other != a and is_descendant(a, other) for other in attesters)]
+        resolved[target_sha] = [t for a in latest for t in per_attester[a]]
+    return resolved, findings
+
+
+# The commit that stopped counting a Kubernetes ConfigMap's embedded configuration
+# file as one destructive site (``code_text``). A commit at or before it counted
+# under the older rule, so it may attest either count; a commit after it counted
+# only under the current rule, so there the legacy count is stale, not correct.
+LEGACY_COUNTER_REFINED_SHA = "642b4480581c650fd4690da42dc6d65dff921d85"
+
+
+def is_legacy_counter_commit(repo: str, sha: str,
+                             refined: str = LEGACY_COUNTER_REFINED_SHA) -> bool:
+    """Whether ``sha`` was scored only by the pre-refinement counter.
+
+    True at or before the refinement commit. Asking git keeps the answer right
+    on a rewritten history, and a repository without that commit (a shallow
+    clone, or a test fixture) grants no allowance: failing closed here means a
+    stale count is reported rather than silently accepted."""
+    if sha == refined:
+        return True
+    try:
+        return is_ancestor(repo, sha, refined)
+    except GitError:
+        return False
+
+
+def check_commit_attestation(sha: str, message: str,
+                             added: Dict[str, List[Tuple[int, str]]],
+                             followup_trailers: Sequence[Dict[str, str]] = (),
+                             is_legacy: bool = False) -> List[Finding]:
+    """One commit's own sites must be attested by that commit's own message
+    (or, for an already-published commit on a shared branch, by a targeted
+    follow-up trailer in a strict descendant commit).
+
+    ``is_legacy`` says the attested commit was made before the counter was
+    refined (see ``LEGACY_COUNTER_REFINED_SHA``), which is the only case in which
+    the count that older counter produced is an acceptable answer. Without that
+    ordering the allowance would attest every future commit, and a counter
+    regression would pass silently instead of being reported."""
+    sites = destructive_sites(added)
+    if not sites:
+        return []
+    allowed = {len(sites)}
+    # The count a commit can honestly attest is the one the counter of its own
+    # time produced. A commit made before the refinement attested the legacy
+    # count, so accepting it is correct, not stale. Only a positive count is an
+    # answer: a commit here adds at least one site.
+    legacy_sites = destructive_sites(added, legacy=True)
+    if is_legacy and legacy_sites and len(legacy_sites) != len(sites):
+        allowed.add(len(legacy_sites))
+    path, line = sites[0]
+    short = sha[:10]
+    expected = " or ".join(f"Destructive-Op-Check: sites={n}; result=pass" for n in sorted(allowed))
     # A squash merge ("subject (#N)") concatenates the trailers of the PR's
     # commits, each of which was checked exactly in that PR. Their sum can
     # exceed the squashed diff's net count when the PR reworked a destructive
     # line, never fall short of it.
     squashed = bool(SQUASH_SUBJECT_RE.search(message.strip().splitlines()[0] if message.strip() else ""))
-    total = sum(int(v) for v in values) if all(v.isdigit() for v in values) else None
-    if total is None or (total < len(sites) if squashed else total != len(sites)):
-        findings.append(Finding(path, line, "destructive",
-                                f"commit {short}: Destructive-Op-Check trailer(s) attest sites="
-                                f"{'+'.join(v or '<missing>' for v in values)} but the commit adds "
-                                f"{len(sites)} destructive site(s); expected '{expected}'"))
-    return findings
+    all_trailers = parse_trailers(message)
+    # On a non-squash commit, trailers targeting another commit (commit=<sha>)
+    # never attest the carrying commit's own sites. On a squash merge, all
+    # concatenated trailers from the squashed PR belong to the squashed diff.
+    own_trailers = all_trailers if squashed else [t for t in all_trailers if "commit" not in t]
+    if own_trailers:
+        own_findings = _evaluate_trailers(own_trailers, short, path, line, len(sites),
+                                          allowed, expected, squashed)
+        if not own_findings:
+            return []
+        if followup_trailers:
+            return _evaluate_trailers(followup_trailers, short, path, line, len(sites),
+                                      allowed, expected, False)
+        return own_findings
+    if followup_trailers:
+        return _evaluate_trailers(followup_trailers, short, path, line, len(sites),
+                                  allowed, expected, False)
+    return [Finding(path, line, "destructive",
+                    f"commit {short} adds {len(sites)} destructive site(s) but its message has no "
+                    f"'{expected}' trailer")]
 
 
 def check_destructive(added: Dict[str, List[Tuple[int, str]]], head_text,
-                      commits: Sequence[Tuple[str, str, Dict[str, List[Tuple[int, str]]]]]) -> List[Finding]:
+                      commits: Sequence[Tuple[str, str, Dict[str, List[Tuple[int, str]]]]],
+                      is_descendant=None, is_legacy=None) -> List[Finding]:
     """Warning comments are checked on the head version of every line the
     change adds; attestation is checked per commit (``commits`` holds
     ``(sha, message, lines that commit adds)`` for each non-merge commit)."""
@@ -389,8 +520,18 @@ def check_destructive(added: Dict[str, List[Tuple[int, str]]], head_text,
                     f"(>= {MIN_WARNING_TEXT} chars: what is destroyed and how the "
                     f"blast radius is bounded) within {WARNING_WINDOW} lines",
                 ))
+    if is_descendant is None:
+        idx = {sha: i for i, (sha, _, _) in enumerate(commits)}
+        is_descendant = lambda anc, desc: anc != desc and idx[desc] < idx[anc]
+    followups, followup_findings = _collect_followup_trailers(commits, is_descendant)
+    findings += followup_findings
+    # ``sha`` is the commit whose sites are being attested, whether the trailer
+    # sits in its own message or in a follow-up descendant, so this one call is
+    # the target-commit scoping for both paths.
     for sha, message, commit_added in commits:
-        findings += check_commit_attestation(sha, message, commit_added)
+        legacy = is_legacy(sha) if is_legacy is not None else False
+        findings += check_commit_attestation(sha, message, commit_added, followups.get(sha, ()),
+                                             is_legacy=legacy)
     return findings
 
 
@@ -685,7 +826,8 @@ def check_hygiene(added: Dict[str, List[Tuple[int, str]]], head_text) -> Tuple[L
 # driver
 # --------------------------------------------------------------------------
 
-def run_gates(repo: str, base: str, head: str, gates: Iterable[str]) -> Tuple[List[Finding], List[str]]:
+def run_gates(repo: str, base: str, head: str, gates: Iterable[str],
+              legacy_refined: str = LEGACY_COUNTER_REFINED_SHA) -> Tuple[List[Finding], List[str]]:
     gates = list(gates)
     mb = effective_base(repo, merge_base(repo, base, head), head)
     added = parse_added_lines(changed_diff(repo, mb, head))
@@ -703,7 +845,14 @@ def run_gates(repo: str, base: str, head: str, gates: Iterable[str]) -> Tuple[Li
     findings: List[Finding] = []
     notices: List[str] = []
     if "destructive" in gates:
-        findings += check_destructive(added, head_text, range_commits(repo, mb, head))
+        def _is_descendant(ancestor: str, descendant: str) -> bool:
+            return ancestor != descendant and is_ancestor(repo, ancestor, descendant)
+
+        def _is_legacy(sha: str) -> bool:
+            return is_legacy_counter_commit(repo, sha, legacy_refined)
+
+        findings += check_destructive(added, head_text, range_commits(repo, mb, head),
+                                      is_descendant=_is_descendant, is_legacy=_is_legacy)
     if "merge-stop" in gates:
         findings += check_merge_stop(added)
     if "license" in gates:

@@ -99,6 +99,16 @@ public class KeylessTablePreflight {
     /** Escape hatch, for a source the operator knows is safe. */
     static final String SKIP_PROPERTY = "keyless.table.check.skip";
 
+    /**
+     * The connector's TLS settings, read with Debezium's own MySQL field names. The
+     * truststore is forwarded to Connector/J as {@code trustCertificateKeyStoreUrl} /
+     * {@code trustCertificateKeyStorePassword}, which have no {@code database.}-prefixed
+     * equivalent in Debezium 3.1.3.
+     */
+    static final String SSL_MODE = "database.ssl.mode";
+    static final String SSL_TRUSTSTORE = "database.ssl.truststore";
+    static final String SSL_TRUSTSTORE_PASSWORD = "database.ssl.truststore.password";
+
     /** Matches the rule used by {@link KeylessTableWarning} so banners align. */
     private static final String BANNER_RULE =
             "========================================================================";
@@ -153,7 +163,7 @@ public class KeylessTablePreflight {
         try (Connection conn = DriverManager.getConnection(url, user, password)) {
             // Before anything is executed: the connector must not change the
             // server it replicates from.
-            makeReadOnly(conn);
+            makeReadOnly(conn, props);
             String version = scalar(conn, "SELECT VERSION()");
             boolean gipkSupported = supportsGipk(version);
 
@@ -175,11 +185,14 @@ public class KeylessTablePreflight {
                 return;
             }
 
+            // Read once and reused: the banner advice depends on whether GIPK is
+            // actually ON, so the real value is passed rather than assumed.
+            boolean gipk = gipkEnabledGlobally(conn, props);
             if (!keyless.isEmpty()) {
-                log.error(warningPreExisting(keyless));
+                log.error(warningPreExisting(keyless, gipk));
                 return;
             }
-            if (gipkEnabledGlobally(conn)) {
+            if (gipk) {
                 log.info("Keyless-table check passed: no table without a PRIMARY KEY or UNIQUE key, and "
                         + "sql_generate_invisible_primary_key is ON so any created from now on will "
                         + "receive one from MySQL.");
@@ -196,11 +209,38 @@ public class KeylessTablePreflight {
                         + "the server owner's call -- the connector does not set it.");
             }
         } catch (Exception e) {
-            // Never block a healthy pipeline on this check itself.
+            // Never block a healthy pipeline on this check itself. The driver can echo the
+            // connection URL inside its own message, and the URL carries the truststore
+            // password (Connector/J has no other way to receive it), so it is redacted here.
             log.warn("Keyless-table check could not run ({}). Continuing. If the source holds a table "
                     + "with no PRIMARY KEY and no UNIQUE key, its ClickHouse copy may silently "
-                    + "disagree with MySQL.", e.toString());
+                    + "disagree with MySQL.", redactSecrets(e.toString(), props));
         }
+    }
+
+    /**
+     * Removes the configured truststore password from text about to be logged.
+     *
+     * <p>Connector/J accepts {@code trustCertificateKeyStorePassword} only as a connection
+     * property, so the preflight URL carries it and any driver message that quotes the URL
+     * would carry it too. This class therefore never logs that URL directly, and EVERY message
+     * it logs from a caught exception is passed through this method -- including the
+     * read-only request of {@code makeReadOnly} and the {@code @@GLOBAL} read, which run on
+     * the very connection whose URL carries the password.</p>
+     *
+     * @param text  the text about to be logged.
+     * @param props the connector properties, read for the truststore password.
+     * @return the text with every occurrence of the password replaced.
+     */
+    static String redactSecrets(String text, Properties props) {
+        if (text == null) {
+            return null;
+        }
+        String secret = props == null ? null : props.getProperty(SSL_TRUSTSTORE_PASSWORD);
+        if (secret == null || secret.isEmpty()) {
+            return text;
+        }
+        return text.replace(secret, "<redacted>");
     }
 
     /**
@@ -218,13 +258,16 @@ public class KeylessTablePreflight {
      * <p>So {@code database.ssl.mode} drives it, with Debezium's own default of
      * {@code preferred} when unset: TLS when the server offers it, plaintext
      * when it does not, and no silent bypass either way.
-     * {@code allowPublicKeyRetrieval} is only needed for
-     * {@code caching_sha2_password} over an unencrypted link, so it is set only
-     * in that case.</p>
+     * {@code verify_ca} and {@code verify_identity} stay DISTINCT, because
+     * Connector/J verifies the hostname only under
+     * {@code sslMode=VERIFY_IDENTITY}; {@code allowPublicKeyRetrieval} is set only
+     * for {@code disabled}, the one mode whose credential exchange is necessarily
+     * unencrypted.</p>
      *
      * @param host the MySQL host.
      * @param port the MySQL port.
-     * @param props the connector properties, read for {@code database.ssl.mode}.
+     * @param props the connector properties, read for {@code database.ssl.mode} and the
+     *              truststore settings.
      * @return a JDBC URL whose transport security matches the connector's.
      */
     static String jdbcUrl(String host, String port, Properties props) {
@@ -241,18 +284,80 @@ public class KeylessTablePreflight {
                 url.append("&useSSL=true&requireSSL=true&verifyServerCertificate=false");
                 break;
             case "verify_ca":
+                // sslMode is the property that decides verification. The legacy
+                // useSSL/requireSSL pair is ignored by Connector/J once sslMode is
+                // set explicitly (Connector/J manual, "Security"); it is kept so the
+                // URL still reads as TLS-only to an operator. VERIFY_CA checks the
+                // chain and NOT the hostname.
+                url.append("&useSSL=true&requireSSL=true&sslMode=VERIFY_CA");
+                appendTrustStore(url, props);
+                break;
             case "verify_identity":
-                url.append("&useSSL=true&requireSSL=true&verifyServerCertificate=true");
+                // VERIFY_IDENTITY is the only mode that verifies the hostname.
+                // Emitting verifyServerCertificate=true, as this did, validated the
+                // chain only, so a valid certificate for ANY host was accepted.
+                url.append("&useSSL=true&requireSSL=true&sslMode=VERIFY_IDENTITY");
+                appendTrustStore(url, props);
                 break;
             case "preferred":
             default:
                 // Debezium's default: TLS if the server offers it, plaintext if
-                // not. Public key retrieval covers the plaintext fallback.
-                url.append("&useSSL=true&requireSSL=false&verifyServerCertificate=false")
-                        .append("&allowPublicKeyRetrieval=true");
+                // not. allowPublicKeyRetrieval is NOT set here: a plaintext
+                // fallback is not a reason to allow the RSA public-key exchange a
+                // man in the middle can abuse for caching_sha2_password.
+                url.append("&useSSL=true&requireSSL=false&verifyServerCertificate=false");
                 break;
         }
         return url.toString();
+    }
+
+    /**
+     * Appends the configured truststore, in Connector/J's own property names.
+     *
+     * <p>Only the verifying modes call this: in {@code required} or {@code preferred}
+     * mode the certificate chain is not checked, so a truststore would have no effect,
+     * and in {@code disabled} mode there is no TLS at all. Both values are URL-encoded
+     * so a path or password containing {@code &}, {@code =} or {@code +} survives.</p>
+     *
+     * @param url   the URL being built.
+     * @param props the connector properties.
+     */
+    private static void appendTrustStore(StringBuilder url, Properties props) {
+        // Read through the constants, so the keys this class forwards are exactly the
+        // keys ConfigKeyCheck registers: ConfigKeyCheckTest scans the property reads of
+        // this module and fails on an argument it cannot resolve to a key.
+        String path = blankToNull(props.getProperty(SSL_TRUSTSTORE));
+        if (path != null) {
+            url.append("&trustCertificateKeyStoreUrl=").append(urlEncode(path));
+        }
+        String password = blankToNull(props.getProperty(SSL_TRUSTSTORE_PASSWORD));
+        if (password != null) {
+            // Never logged: jdbcUrl's result is only handed to DriverManager, and
+            // every message this class logs is passed through redactSecrets.
+            url.append("&trustCertificateKeyStorePassword=").append(urlEncode(password));
+        }
+    }
+
+    /**
+     * A configured value with its surrounding whitespace removed.
+     *
+     * @param value the value, or null.
+     * @return the trimmed value, or null when it was absent or blank.
+     */
+    private static String blankToNull(String value) {
+        if (value == null || value.trim().isEmpty()) {
+            return null;
+        }
+        return value.trim();
+    }
+
+    private static String urlEncode(String value) {
+        try {
+            return java.net.URLEncoder.encode(value, "UTF-8");
+        } catch (java.io.UnsupportedEncodingException e) {
+            // UTF-8 is guaranteed by the JVM specification.
+            throw new IllegalStateException("UTF-8 is not supported", e);
+        }
     }
 
     /**
@@ -287,8 +392,9 @@ public class KeylessTablePreflight {
      * the distinction the old {@code SET GLOBAL} got wrong.</p>
      *
      * @param conn the freshly opened connection to the source.
+     * @param props the connector properties, read for the truststore password to redact.
      */
-    private static void makeReadOnly(Connection conn) {
+    private static void makeReadOnly(Connection conn, Properties props) {
         try {
             conn.setReadOnly(true);
             if (!conn.isReadOnly()) {
@@ -298,7 +404,8 @@ public class KeylessTablePreflight {
             }
         } catch (Exception e) {
             log.warn("Could not set the keyless-table check's connection read-only ({}). The check "
-                    + "still issues only SELECTs, enforced client-side.", e.toString());
+                    + "still issues only SELECTs, enforced client-side.",
+                    redactSecrets(e.toString(), props));
         }
     }
 
@@ -353,18 +460,20 @@ public class KeylessTablePreflight {
      * Whether the server will give newly created keyless tables a key.
      *
      * @param conn an open connection to the source.
+     * @param props the connector properties, read for the truststore password to redact.
      * @return true when the global {@code sql_generate_invisible_primary_key}
      *         is ON. Unreadable is reported as false: the advice that follows
      *         is then merely redundant, never wrongly reassuring.
      */
-    private static boolean gipkEnabledGlobally(Connection conn) {
+    private static boolean gipkEnabledGlobally(Connection conn, Properties props) {
         try {
             // One round trip: MySQL renders this as 1/0 or ON/OFF depending on
             // version and client, so both spellings are accepted.
             String value = scalar(conn, "SELECT @@GLOBAL.sql_generate_invisible_primary_key");
             return "ON".equalsIgnoreCase(value) || "1".equals(value);
         } catch (Exception e) {
-            log.debug("Could not read @@GLOBAL.sql_generate_invisible_primary_key: {}", e.toString());
+            log.debug("Could not read @@GLOBAL.sql_generate_invisible_primary_key: {}",
+                    redactSecrets(e.toString(), props));
             return false;
         }
     }
@@ -416,6 +525,15 @@ public class KeylessTablePreflight {
      * collapse this check exists to prevent -- so the test is per index, with
      * {@code GROUP BY s.index_name} and a {@code HAVING} that requires zero
      * nullable members.</p>
+     *
+     * <p>A UNIQUE index is also disqualified unless it covers a WHOLE column.
+     * {@code information_schema.statistics} reports a prefix index as
+     * {@code sub_part = N}, and two rows whose values agree in their first N
+     * characters collide on it; an expression (functional) index reports
+     * {@code column_name = NULL} with the expression beside it, so its
+     * "columns" are not columns of the row at all. Neither is a row identity,
+     * so both are excluded from the candidate set and only a {@code NOT NULL}
+     * index over whole, real columns counts.</p>
      */
     static String keylessTablesQuery(String databaseFilter) {
         return
@@ -434,6 +552,8 @@ public class KeylessTablePreflight {
                         + "      WHERE s.table_schema = t.table_schema "
                         + "        AND s.table_name = t.table_name "
                         + "        AND s.non_unique = 0 "
+                        + "        AND s.sub_part IS NULL "
+                        + "        AND s.column_name IS NOT NULL "
                         + "      GROUP BY s.index_name "
                         + "      HAVING SUM(CASE WHEN c.is_nullable = 'YES' THEN 1 ELSE 0 END) = 0) "
                         + "ORDER BY t.table_schema, t.table_name";
@@ -488,12 +608,23 @@ public class KeylessTablePreflight {
      */
     static List<String> withoutExcluded(List<String> keyless, Properties props) {
         List<java.util.regex.Pattern> excludes =
-                compilePatterns(props.getProperty(DdlCaptureFilter.TABLE_EXCLUDE_LIST));
+                compilePatterns(props.getProperty(DdlCaptureFilter.TABLE_EXCLUDE_LIST), props);
         List<java.util.regex.Pattern> includes =
-                compilePatterns(props.getProperty(DdlCaptureFilter.TABLE_INCLUDE_LIST));
+                compilePatterns(props.getProperty(DdlCaptureFilter.TABLE_INCLUDE_LIST), props);
+
+        List<java.util.regex.Pattern> databaseExcludes =
+                compilePatterns(props.getProperty(DdlCaptureFilter.DATABASE_EXCLUDE_LIST), props);
 
         List<String> inScope = new ArrayList<>();
         for (String table : keyless) {
+            // The schema is everything before the first dot of the fully-qualified name.
+            int dot = table.indexOf('.');
+            String database = dot < 0 ? table : table.substring(0, dot);
+            if (matchesAny(databaseExcludes, database)) {
+                log.info("Keyless table {} is in a database excluded by database.exclude.list, so "
+                        + "it is not replicated and is not reported.", table);
+                continue;
+            }
             if (matchesAny(excludes, table)) {
                 log.info("Keyless table {} is excluded by table.exclude.list, so it is not "
                         + "replicated and is not reported.", table);
@@ -517,8 +648,11 @@ public class KeylessTablePreflight {
      * this list can only ever REMOVE tables from the reported set: treating a
      * broken pattern as matching would silently exclude a genuinely keyless
      * table from the check.</p>
+     *
+     * @param csv   the configured list.
+     * @param props the connector properties, read for the truststore password to redact.
      */
-    private static List<java.util.regex.Pattern> compilePatterns(String csv) {
+    private static List<java.util.regex.Pattern> compilePatterns(String csv, Properties props) {
         List<java.util.regex.Pattern> patterns = new ArrayList<>();
         if (csv == null || csv.trim().isEmpty()) {
             return patterns;
@@ -529,10 +663,15 @@ public class KeylessTablePreflight {
                 continue;
             }
             try {
-                patterns.add(java.util.regex.Pattern.compile(pattern));
+                // Case-insensitive, like Debezium's own table filters and DdlCaptureFilter:
+                // MySQL names are case-insensitive on lower_case_table_names=1/2 servers, so
+                // a list written in another case must still match the name the scan returns.
+                patterns.add(java.util.regex.Pattern.compile(pattern,
+                        java.util.regex.Pattern.CASE_INSENSITIVE));
             } catch (java.util.regex.PatternSyntaxException e) {
                 log.warn("Ignoring unparseable table list pattern '{}' when deciding whether a "
-                        + "keyless table blocks startup: {}", pattern, e.getMessage());
+                        + "keyless table blocks startup: {}", pattern,
+                        redactSecrets(e.getMessage(), props));
             }
         }
         return patterns;
@@ -602,8 +741,15 @@ public class KeylessTablePreflight {
                 + "Set " + SKIP_PROPERTY + "=true to stop reporting them (the divergence remains).";
     }
 
-    static String warningPreExisting(List<String> keyless) {
-        return KeylessTableWarning.banner(keyless, true)
+    /**
+     * @param keyless fully-qualified {@code db.table} names found keyless.
+     * @param gipkEnabled whether {@code sql_generate_invisible_primary_key} is
+     *                    actually ON; the banner's advice differs, and claiming
+     *                    ON when it is OFF would tell the operator that new
+     *                    tables are safe when they are not.
+     */
+    static String warningPreExisting(List<String> keyless, boolean gipkEnabled) {
+        return KeylessTableWarning.banner(keyless, gipkEnabled)
                 + "\nREPLICATING ANYWAY -- THESE TABLES WILL DIVERGE until each one above has a "
                 + "primary key. Their ClickHouse copies are NOT trustworthy in the meantime: rows "
                 + "MySQL considers distinct collapse into one, and an UPDATE or DELETE cannot be "

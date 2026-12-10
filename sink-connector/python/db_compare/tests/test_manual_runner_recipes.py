@@ -104,7 +104,7 @@ def run_driver_config(driver, args):
 def driver_namespace(**overrides):
     values = dict(
         mysql_user=None, defaults_file="~/.my.cnf", mysql_database="shop", mysql_port=3306,
-        source_timezone="UTC", tables_regex="orders", threads=1, binary_encoding="hex", where=None,
+        source_timezone="UTC", tables_regex="orders", threads=1, binary_encoding="base64", where=None,
         debug_output=False, lock_tables_on_source=False, sleep_after_lock=0, lock_wait_timeout=30,
         fail_on_lock_timeout=False, no_wc=True, include_partitions_regex=None,
         exclude_tables_regex=None, non_partitioned_tables_only=False,
@@ -138,12 +138,12 @@ class TestNoWc(unittest.TestCase):
         self.assertEqual([call.args[0] for call in calculate.call_args_list], ["orders"])
 
     def test_legacy_mysql_side(self):
-        self.check_side(lm, ["--mysql_host", "h", "--mysql_database", "shop", "--tables_regex", "orders", "--no_wc"],
-                        "calculate_checksum")
+        self.check_side(lm, ["--mysql_host", "h", "--mysql_database", "shop", "--tables_regex", "orders", "--no_wc",
+                             "--source_timezone", "UTC"], "calculate_checksum")
 
     def test_packaged_mysql_side(self):
-        self.check_side(pm, ["--mysql_host", "h", "--mysql_database", "shop", "--tables_regex", "orders", "--no_wc"],
-                        "calculate_checksum")
+        self.check_side(pm, ["--mysql_host", "h", "--mysql_database", "shop", "--tables_regex", "orders", "--no_wc",
+                             "--source_timezone", "UTC"], "calculate_checksum")
 
     def test_legacy_mysql_count(self):
         self.check_side(lmc, ["--mysql_host", "h", "--mysql_database", "shop", "--include_tables_regex", "orders",
@@ -160,7 +160,7 @@ class TestNoWc(unittest.TestCase):
                                   patch.object(module, "resolve_credentials_from_config", return_value=("u", "p")),
                                   patch.object(module, "get_connection", return_value=MagicMock()))
         self.assertEqual(code, 0, logs)
-        self.assertEqual([call.args[:2] for call in calculate.call_args_list], [("orders", None)])
+        self.assertEqual([call.args[:1] for call in calculate.call_args_list], [("orders",)])
 
     def test_legacy_clickhouse_count(self):
         self.check_clickhouse_count(lcc)
@@ -175,7 +175,7 @@ def clickhouse_select(module, exclude_tokens):
     columns = [("id", "Int32", 0, None, 0, 1), ("name", "String", 0, None, 0, 0),
                ("_version", "UInt64", 0, None, 0, 0), ("is_deleted", "UInt8", 0, None, 0, 0)]
     module.args = argparse.Namespace(
-        clickhouse_database="shop", exclude_columns=exclude_tokens, hex_columns=[], binary_encoding="hex",
+        clickhouse_database="shop", exclude_columns=exclude_tokens, hex_columns=[], binary_encoding="base64",
         include_floating_point_columns=False, include_json_columns=False, json_columns="", timestamp_columns="",
         source_timezone="UTC", min_datetime_value=DATETIME_MIN, max_datetime_value=DATETIME_MAX)
 
@@ -240,19 +240,25 @@ class TestClickHouseCount(unittest.TestCase):
         def execute_sql(conn, sql):
             executed.append(sql)
             if "from system.parts" in sql:
-                # what the server returns for match(partition,'None') or for 'p.*'
+                # what the server returns for match(partition,'None') or for 'p.*':
+                # distinct partition_id values, a String in every ClickHouse version
                 return ([("202609",), ("202610",)], 2) if overrides.get("include_partitions_regex") else ([], 0)
+            if "from system.columns" in sql:
+                # (name, type, 0, 0, is_in_partition_key, is_in_sorting_key): dt is in both keys
+                return ([("dt", "Date", 0, 0, 1, 1)], 1)
+            if "engine_full" in sql:
+                return ([("ReplacingMergeTree(_version, is_deleted) ORDER BY dt",)], 1)
             if "from system.tables" in sql:
                 return ([("toYYYYMM(dt)",)], 1)
-            if "'202609'" in sql:
+            if "202609" in sql:
                 return ([(10,)], 1)
-            if "'202610'" in sql:
+            if "202610" in sql:
                 return ([(20,)], 1)
             return ([(42,)], 1)
         with patch.object(module, "get_connection", return_value=MagicMock()), \
                 patch.object(module, "execute_sql", side_effect=execute_sql), \
                 unittest.TestCase().assertLogs(level="INFO") as logs:
-            module.calculate_table_count("orders", partition_key, "u", "p")
+            module.calculate_table_count("orders", "u", "p")
         return logs.output, executed
 
     def check(self, module):
@@ -261,7 +267,8 @@ class TestClickHouseCount(unittest.TestCase):
         self.assertFalse(any("'None'" in sql for sql in executed), executed)
         logs, executed = self.count(module, "toYYYYMM(dt)", include_partitions_regex="p.*", where="x > 0")
         self.assertIn("INFO:root:Count for table shop.orders = 30", logs)
-        self.assertTrue(any("toYYYYMM(dt) = '202609'" in sql and "and x > 0" in sql for sql in executed), executed)
+        self.assertTrue(any("and _partition_id = '202609' and (x > 0)" in sql for sql in executed), executed)
+        self.assertFalse(any("toYYYYMM(dt) =" in sql for sql in executed), executed)
         # --no_wc passes no partition key; it is read when a partition regex needs it
         logs, executed = self.count(module, None, include_partitions_regex="p.*")
         self.assertIn("INFO:root:Count for table shop.orders = 30", logs)
@@ -341,7 +348,7 @@ class TestDebugOutput(InTemporaryDirectory):
     def test_legacy_mysql_side(self):
         lm.args = argparse.Namespace(
             mysql_host="h", mysql_port=3306, mysql_database="shop", where="id > 0", ignore_tables_regex=None,
-            threads_per_table=1, chunk_size=10000, debug_output=True, debug_limit=None, binary_encoding="hex",
+            threads_per_table=1, chunk_size=10000, debug_output=True, debug_limit=None, binary_encoding="base64",
             min_date_value="1900-01-01", max_date_value="2299-12-31", min_datetime_value=DATETIME_MIN,
             max_datetime_value=DATETIME_MAX, source_timezone="UTC")
         with patch.object(lm, "get_mysql_connection", return_value=MagicMock()), \
