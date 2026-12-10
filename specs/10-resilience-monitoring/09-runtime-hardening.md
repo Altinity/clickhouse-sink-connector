@@ -73,6 +73,39 @@ system databases and the inner tables of materialized views (`.inner%`). Nothing
 anchored to the whole name; an unparseable pattern fails safe (the table is kept in the scan). `warningPreExisting` receives
 whether GIPK is enabled and passes it to `KeylessTableWarning.banner`, so the banner states the real mode.
 
+**What counts as a row identity.** `keylessTablesQuery` requires a UNIQUE key whose every column is `NOT NULL`, and
+additionally requires `statistics.sub_part IS NULL` and `statistics.column_name IS NOT NULL`. A UNIQUE **prefix** index
+(`UNIQUE KEY uq (name(10))`, reported as `sub_part = 10`) is not a row identity: two rows agreeing in their first ten
+characters collide on it. An **expression** index reports `column_name = NULL` with the expression beside it, so its
+"columns" are not columns of the row. Accepting either was a false PASS — the table was reported as keyed and the ERROR
+banner suppressed — which is the one outcome worse than a false report
+(`KeylessTablePreflightTest.testPrefixAndExpressionIndexesAreNotRowIdentity`).
+
+**Transport (the preflight's JDBC URL).** `KeylessTablePreflight.jdbcUrl` is the URL every MySQL preflight shares
+(`MySqlSourceWait`, `BinlogRowImagePreflight`, `ForeignKeyCascadePreflight`, `KeylessTablePreflight` itself), so it must
+mean the same thing as the connector's own transport. `database.ssl.mode` drives it, with Debezium's default `preferred`:
+
+| `database.ssl.mode` | URL parameters | Effect |
+|---|---|---|
+| `disabled` | `useSSL=false&allowPublicKeyRetrieval=true` | plaintext; public key retrieval is required for `caching_sha2_password` |
+| `preferred` (default) | `useSSL=true&requireSSL=false&verifyServerCertificate=false` | TLS when offered, plaintext otherwise; **no** public key retrieval |
+| `required` | `useSSL=true&requireSSL=true&verifyServerCertificate=false` | TLS mandatory, no chain check |
+| `verify_ca` | `useSSL=true&requireSSL=true&sslMode=VERIFY_CA` | TLS mandatory, chain verified, **no** hostname check |
+| `verify_identity` | `useSSL=true&requireSSL=true&sslMode=VERIFY_IDENTITY` | TLS mandatory, chain **and hostname** verified |
+
+`verify_ca` and `verify_identity` are distinct because Connector/J verifies the hostname only under
+`sslMode=VERIFY_IDENTITY` (Connector/J manual, "Security": VERIFY_IDENTITY is "Like VERIFY_CA, but additionally verify
+that the server certificate matches the host to which the connection is attempted"). Collapsing both into
+`verifyServerCertificate=true` accepted a valid certificate for **any** host, on the connection that then sends
+`database.user` / `database.password`. `allowPublicKeyRetrieval` is set **only** for `disabled`: leaving it on for
+`preferred` let a man in the middle harvest the RSA public-key exchange even when TLS was available. The truststore is
+forwarded in Connector/J's own names — `trustCertificateKeyStoreUrl` from `database.ssl.truststore` and
+`trustCertificateKeyStorePassword` from `database.ssl.truststore.password`, both URL-encoded — because Debezium 3.1.3
+defines only `database.ssl.mode` for the MySQL connector. The password is never logged: the catch block passes driver
+messages through `redactSecrets`, which replaces the configured value with `<redacted>`
+(`KeylessTablePreflightTest.testVerifyCaAndVerifyIdentityAreDistinct`, `.testPublicKeyRetrievalIsOnlyAllowedWhenTlsIsDisabled`,
+`.testTrustStoreIsForwardedInConnectorJNames`, `.testTrustStorePasswordIsRedactedFromReportedFailures`).
+
 ---
 
 ## 4. Invariants Preserved
@@ -103,6 +136,13 @@ whether GIPK is enabled and passes it to `KeylessTableWarning.banner`, so the ba
 - Preflight: `KeylessTablePreflightTest.testPreExistingWarningReflectsGipkOffAndOn()`,
   `.testTableExcludeListIsCaseInsensitive()`, `.testTableIncludeListIsCaseInsensitive()`,
   `.testDatabaseExcludeListIsRespected()`, `.testUnparseableDatabaseExcludePatternFailsSafe()`.
+- Preflight row identity (§3.6): `KeylessTablePreflightTest.testPrefixAndExpressionIndexesAreNotRowIdentity()`,
+  `.testUniqueIndexCountsOnlyWhenEveryColumnIsNotNull()`.
+- Preflight transport (§3.6): `KeylessTablePreflightTest.testJdbcUrlHonoursTheConnectorsSslMode()`,
+  `.testJdbcUrlDefaultsToPreferredNotPlaintext()`, `.testVerifyCaAndVerifyIdentityAreDistinct()`,
+  `.testPublicKeyRetrievalIsOnlyAllowedWhenTlsIsDisabled()`, `.testTrustStoreIsForwardedInConnectorJNames()`,
+  `.testTrustStorePasswordIsRedactedFromReportedFailures()`; `MySqlSourceWaitTest.probeUsesThePreflightUrlAndLogin()`
+  (the probe uses the same URL).
 
 ---
 

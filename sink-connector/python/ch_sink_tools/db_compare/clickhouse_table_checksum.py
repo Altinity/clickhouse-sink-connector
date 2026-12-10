@@ -76,6 +76,14 @@ def compute_checksum(table, clickhouse_user, clickhouse_password, statements):
                     logging.debug(str(x))
                     (cnt, a, b, c, d) = x[0:5]
                     clamped = x[5] if len(x) > 5 else 0
+                    null_hashes = x[6] if len(x) > 6 else 0
+                    if null_hashes:
+                        # A NULL row hash is counted by count(*) but skipped by sum(),
+                        # so the row would silently contribute 0 to a..d. Both sides
+                        # guard every piece against NULL (spec 11.02 section 3.5); one
+                        # that still appears must stop the checksum, never be summed.
+                        raise ValueError(f"{null_hashes} row hash(es) are NULL in {args.clickhouse_database}.{table}: "
+                                         "the row string of those rows is NULL, so they cannot be compared; no checksum computed")
                     checksum = checksum_from_aggregate(cnt, a, b, c, d)
                     if clamped > 0:
                         (min_datetime_value, max_datetime_value) = datetime_bounds(args)
@@ -318,13 +326,49 @@ def build_clickhouse_row_expression(columns_metadata, options):
     return (select, nullables, columns, data_types, clamped_count_expression(clamped_flags), skipped)
 
 
+# The engines whose MergeTree mode makes FINAL legal. MergeTreeData::supportsFinal()
+# (ClickHouse 24.8, src/Storages/MergeTree/MergeTreeData.cpp:533-541) returns true for
+# exactly the Collapsing, Summing, Aggregating, Replacing, Graphite and
+# VersionedCollapsing modes; plain MergeTree and ReplicatedMergeTree are mode Ordinary
+# there, so the server answers Code 181 ILLEGAL_FINAL
+# (src/Interpreters/InterpreterSelectQuery.cpp:950-955). The Replicated* and Shared*
+# variants keep their mode, so the name alone decides.
+_FINAL_ENGINE_RE = re.compile(
+    r"^\s*(?:Replicated|Shared)?"
+    r"(?:VersionedCollapsing|Collapsing|Replacing|Aggregating|Summing|Graphite)MergeTree\s*(?:\(|\s|$)",
+    re.IGNORECASE)
+
+
+def engine_supports_final(engine_full: str) -> bool:
+    """True when ``engine_full`` names an engine that accepts the FINAL modifier.
+
+    ``engine_full`` is ``system.tables.engine_full``: the engine name followed by its
+    arguments and clauses, e.g. ``ReplacingMergeTree(_version, is_deleted) ORDER BY id``
+    or ``ReplicatedMergeTree('/clickhouse/tables/{shard}/t', '{replica}') ORDER BY id``.
+    Only the name is read, anchored at the start, and the name must end before its
+    arguments, so ``ReplacingMergeTreeBackup`` is not taken for ``ReplacingMergeTree``.
+
+    An empty or unrecognised engine answers False. That is the safe direction: a
+    statement without FINAL runs on every engine, while FINAL on a plain MergeTree is
+    Code 181 ILLEGAL_FINAL, and an empty ``engine_full`` (the catalog has no row, the
+    table is a View, or the read failed) must not turn a count into a crash.
+    ``CoalescingMergeTree`` is deliberately absent: it does not exist in ClickHouse
+    24.8, the version these tools run against (spec 11.02 section 3.7).
+    """
+    if not isinstance(engine_full, str):
+        # Whatever the catalog read handed back is not an engine name; never a
+        # reason to fail the statement.
+        return False
+    return bool(_FINAL_ENGINE_RE.match(engine_full))
+
+
 def sign_column_from_engine(engine_full):
     """The row filter column implied by the engine (spec 11.02 section 3.8):
     the sign of CollapsingMergeTree / VersionedCollapsingMergeTree (and their
     Replicated variants, whose first two arguments are the quoted ZooKeeper
     path and replica name); '' for every other engine -- ReplacingMergeTree
     (_version, is_deleted) drops deleted rows under FINAL by itself."""
-    match = re.match(r"\s*(?:Replicated)?(?:Versioned)?CollapsingMergeTree\s*\((.*?)\)", engine_full or "")
+    match = re.match(r"\s*(?:Replicated|Shared)?(?:Versioned)?CollapsingMergeTree\s*\((.*?)\)", engine_full or "")
     if not match:
         return ''
     arguments = [argument.strip() for argument in match.group(1).split(',')]
@@ -486,7 +530,7 @@ def fstr(template, partition_expression):
             return template.replace('{partition_expression}', str(partition_expression))
         return template
 
-def select_table_statements(table, query, select_query, order_by, external_column_types, _where, clamped_expression="0", final_per_partition=False, sign_column=""):
+def select_table_statements(table, query, select_query, order_by, external_column_types, _where, clamped_expression="0", final_per_partition=False, sign_column="", supports_final=True):
     statements = []
     limit = ""
     if args.debug_limit:
@@ -503,12 +547,17 @@ def select_table_statements(table, query, select_query, order_by, external_colum
     if sign_column:
         where += f" and {sign_column} > 0 "
 
+    # FINAL only where the engine accepts it (engine_supports_final): on a plain
+    # MergeTree the server answers Code 181 ILLEGAL_FINAL and the whole run dies
+    # (spec 11.02 section 3.7).
+    final = " final" if supports_final else ""
     # do_not_merge_across_partitions_select_final only when the partition key
     # is a function of the sorting key (spec 11.02 section 3.7); otherwise an
     # UPDATE that moved a row to another partition would leave its old
-    # version visible and the table would look DIFFERENT while equal.
+    # version visible and the table would look DIFFERENT while equal. It is a
+    # modifier OF FINAL, so it goes with it.
     settings = []
-    if final_per_partition:
+    if final_per_partition and supports_final:
         settings.append("do_not_merge_across_partitions_select_final=1")
     max_memory_usage = args.max_memory_usage
     if max_memory_usage:
@@ -524,7 +573,8 @@ def select_table_statements(table, query, select_query, order_by, external_colum
       coalesce(sum(toUInt128(reinterpretAsUInt64(reverse(unhex(substring(hash, 9, 8)))))),0) as "b",
       coalesce(sum(toUInt128(reinterpretAsUInt64(reverse(unhex(substring(hash, 17, 8)))))),0) as "c",
       coalesce(sum(toUInt128(reinterpretAsUInt64(reverse(unhex(substring(hash, 25, 8)))))),0) as "d",
-      coalesce(sum(clamped),0) as "clamped"
+      coalesce(sum(clamped),0) as "clamped",
+      countIf(hash is null) as "null_hashes"
     from (
      select hex(MD5(
 
@@ -533,14 +583,14 @@ def select_table_statements(table, query, select_query, order_by, external_colum
       )) as "hash",
       {clamped_expression} as clamped
 
-      from {source_table} final where {where} /*order by {order_by}*/ {limit}
+      from {source_table}{final} where {where} /*order by {order_by}*/ {limit}
 
 	  ) as t{settings_clause}"""
     statements.append(sql)
     if args.debug_output:
         # The per-row strings, written to out.<table>.ch.txt by
         # compute_checksum after the aggregate (spec 13.06 D-13.06-27).
-        statements.append(f"""select  {select_query}  as "hash"   from {source_table} final where  {where} {limit}{settings_clause}""")
+        statements.append(f"""select  {select_query}  as "hash"   from {source_table}{final} where  {where} {limit}{settings_clause}""")
     return statements
 
 
@@ -586,14 +636,19 @@ def calculate_checksum(table, clickhouse_user, clickhouse_password, where, parti
         # section 3.5); there is no separate count pre-check.
         # generate the file from ClickHouse
         sign_column = getattr(args, "sign_column", "")
+        # engine_full decides both the sign filter and whether FINAL is legal
+        # (engine_supports_final), so it is read once, here, for both.
+        engine_full = get_engine_full(conn, args.clickhouse_database, table)
+        supports_final = engine_supports_final(engine_full)
         if not sign_column:
-            engine_full = get_engine_full(conn, args.clickhouse_database, table)
             sign_column = sign_column_from_engine(engine_full)
-            logging.info(f"Row filter for {args.clickhouse_database}.{table}: sign column '{sign_column}' derived from engine {engine_full}")
+        logging.info(f"Row filter for {args.clickhouse_database}.{table}: sign column '{sign_column}' derived from engine "
+                     f"{engine_full}; FINAL {'applied' if supports_final else 'not applied, the engine does not support it'}")
         (query, select_query, distributed_by,
          external_table_types, clamped_expression, final_per_partition) = get_table_checksum_query(conn, table)
         statements = select_table_statements(
-            table, query, select_query, distributed_by, external_table_types, where, clamped_expression, final_per_partition, sign_column)
+            table, query, select_query, distributed_by, external_table_types, where, clamped_expression, final_per_partition,
+            sign_column, supports_final)
     finally:
         conn.close()
     compute_checksum(table, clickhouse_user, clickhouse_password, statements)

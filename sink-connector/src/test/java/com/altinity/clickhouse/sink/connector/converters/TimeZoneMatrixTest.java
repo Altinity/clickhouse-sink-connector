@@ -6,17 +6,21 @@ import com.altinity.clickhouse.sink.connector.converters.DebeziumConverter.Times
 import com.altinity.clickhouse.sink.connector.converters.DebeziumConverter.ZonedTimestampConverter;
 import com.altinity.clickhouse.sink.connector.metadata.DataTypeRange;
 import com.altinity.clickhouse.sink.connector.metadata.TableMetaDataWriter;
+import com.altinity.clickhouse.sink.connector.model.ClickHouseStruct;
 import com.clickhouse.data.ClickHouseDataType;
 import org.junit.jupiter.api.Test;
 
+import java.lang.reflect.Proxy;
 import java.math.BigDecimal;
 import java.math.RoundingMode;
+import java.sql.PreparedStatement;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -180,19 +184,76 @@ class TimeZoneMatrixTest {
     }
 
     @Test
-    void kafkaTimestampTextIsTheWallClockInTheExplicitServerZone() {
-        long instantMs = 1_780_315_200_000L; // 2026-06-01T12:00:00Z, outside every zone's ambiguous hour
+    void kafkaTimestampEpochSecondNamesTheSameInstantInEveryZone() {
+        // _timestamp is Nullable(DateTime): a String is parsed in the column's zone (or the server's
+        // when the column declares none), so wall-clock text rendered in the CONFIGURED zone stored a
+        // shifted instant whenever the configured and server zones differed. The numeric epoch second
+        // is the same instant in every zone and reads back the same in every zone (Spec 07.03 3.1.9).
+        long instantMs = 1_780_315_200_000L; // 2026-06-01T12:00:00Z
+        assertEquals(1_780_315_200L, TableMetaDataWriter.kafkaTimestampEpochSecond(instantMs));
         for (ZoneId zone : ZONES) {
-            String text = TableMetaDataWriter.kafkaTimestampText(instantMs, zone);
-            assertEquals(Instant.ofEpochMilli(instantMs).atZone(zone).toLocalDateTime()
-                    .format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss")), text, "zone=" + zone);
-            assertEquals(instantMs, LocalDateTime.parse(text.replace(' ', 'T')).atZone(zone).toInstant().toEpochMilli(),
-                    "round trip in zone=" + zone);
+            // Independent reference: render the wall clock in the zone, read it back in that same zone.
+            long readBack = LocalDateTime.ofInstant(Instant.ofEpochMilli(instantMs), zone)
+                    .atZone(zone).toInstant().getEpochSecond();
+            assertEquals(1_780_315_200L, readBack, "zone=" + zone);
         }
     }
 
     @Test
-    void kafkaTimestampTextRefusesAMissingZone() {
-        assertThrows(NullPointerException.class, () -> TableMetaDataWriter.kafkaTimestampText(0L, null));
+    void kafkaTimestampEpochSecondDistinguishesTheDstFallBackFold() {
+        // America/Chicago on 2024-11-03: 06:30Z is CDT, 07:30Z is CST, and BOTH are 01:30 local.
+        // The old wall-clock text rendered one string for both, so ClickHouse stored one instant; the
+        // epoch seconds differ by exactly the hour the fold repeats.
+        ZoneId chicago = ZoneId.of("America/Chicago");
+        long firstMs = 1_730_615_400_000L;  // 2024-11-03T06:30:00Z, first 01:30
+        long secondMs = 1_730_619_000_000L; // 2024-11-03T07:30:00Z, second 01:30
+        assertEquals(LocalDateTime.ofInstant(Instant.ofEpochMilli(firstMs), chicago),
+                LocalDateTime.ofInstant(Instant.ofEpochMilli(secondMs), chicago),
+                "precondition: the two instants share one Chicago wall clock");
+        assertEquals(3_600L, TableMetaDataWriter.kafkaTimestampEpochSecond(secondMs)
+                - TableMetaDataWriter.kafkaTimestampEpochSecond(firstMs),
+                "the fold's second pass must not collapse onto the first");
+    }
+
+    @Test
+    void kafkaTimestampEpochSecondFloorsPreEpochMillis() {
+        // Truncating toward zero would name a LATER instant for a negative value; DateTime stores
+        // seconds, and the earlier second is the one that contains the instant.
+        assertEquals(0L, TableMetaDataWriter.kafkaTimestampEpochSecond(500L));
+        assertEquals(-1L, TableMetaDataWriter.kafkaTimestampEpochSecond(-1L));
+        assertEquals(-1L, TableMetaDataWriter.kafkaTimestampEpochSecond(-500L));
+        assertEquals(-2L, TableMetaDataWriter.kafkaTimestampEpochSecond(-1_001L));
+    }
+
+    @Test
+    void kafkaTimestampIsBoundAsANumberNotWallClockText() throws Exception {
+        // The regression this pins: a String bound to _timestamp Nullable(DateTime) is parsed in the
+        // column/server zone (five hours off for a configured!=server zone) and two distinct Kafka
+        // timestamps in a DST fall-back fold render to one string. setLong is zone-free.
+        AtomicReference<String> setter = new AtomicReference<>();
+        AtomicReference<Object> bound = new AtomicReference<>();
+        PreparedStatement ps = (PreparedStatement) Proxy.newProxyInstance(
+                TimeZoneMatrixTest.class.getClassLoader(),
+                new Class<?>[]{PreparedStatement.class},
+                (proxy, method, args) -> {
+                    if ("setLong".equals(method.getName())) {
+                        setter.set("setLong");
+                        bound.set(args[1]);
+                        return null;
+                    }
+                    if (method.getName().startsWith("set") && args != null && args.length == 2 && args[0] instanceof Integer
+                            && ((Integer) args[0]) == 1) {
+                        setter.set(method.getName());
+                        bound.set(args[1]);
+                    }
+                    return null;
+                });
+
+        ClickHouseStruct record = new ClickHouseStruct();
+        record.setTimestamp(1_730_620_200_000L); // 2024-11-03T09:00:00Z
+        TableMetaDataWriter.addKafkaMetaData("_timestamp", record, 1, ps);
+
+        assertEquals("setLong", setter.get(), "a String bind is re-parsed in the column's zone");
+        assertEquals(1_730_620_200L, bound.get(), "the epoch second of the record timestamp");
     }
 }

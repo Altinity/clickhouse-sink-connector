@@ -204,10 +204,50 @@ public class ClickHouseStruct {
 
     /**
      * Timestamp in seconds from sourceOffset (ts_sec).
+     *
+     * <p>Only the Debezium-engine constructor populates it (from
+     * {@code source.ts_sec}); the Kafka Connect path builds structs with the
+     * 9-argument constructor and fills {@code ts_ms} instead. Read it through
+     * {@link #effectiveEventTimestampSeconds()} rather than directly.</p>
      */
     @Getter
     @Setter
     private long tsSec = UNINITIALIZED_VALUE;
+
+    /**
+     * The event's source time in epoch seconds, from whichever timestamp the
+     * record actually carries.
+     *
+     * <p>{@link #tsSec} is populated only by the Debezium engine, from
+     * {@code source.ts_sec}. On the Kafka Connect path it stays at the
+     * {@link #UNINITIALIZED_VALUE} sentinel while {@link #ts_ms} IS populated
+     * ({@link #setAdditionalMetaData} reads it from the source struct), so
+     * reading {@code getTsSec()} there and clamping the negative sentinel to
+     * zero wrote every SCD2 validity boundary as epoch 0 -- 1970-01-01 -- with
+     * no error: zero-length history intervals, one 1970 partition, and a TTL
+     * that expired closed versions immediately (spec 12.03 section 3.6).</p>
+     *
+     * <p>Falls back in the order the lightweight engine already uses
+     * ({@code DebeziumChangeEventCapture.tsSec}): {@code ts_sec}, then the
+     * source commit time {@code ts_ms}, then the envelope time
+     * {@code debezium_ts_ms}. Returns 0, the {@code DateTime} floor, only when
+     * the record carries no time at all.</p>
+     *
+     * @return the event's source time in epoch seconds, or 0 when the record
+     *         carries none
+     */
+    public long effectiveEventTimestampSeconds() {
+        if (this.tsSec > 0) {
+            return this.tsSec;
+        }
+        if (this.ts_ms > 0) {
+            return this.ts_ms / 1000L;
+        }
+        if (this.debezium_ts_ms > 0) {
+            return this.debezium_ts_ms / 1000L;
+        }
+        return 0L;
+    }
 
     /**
      * Version number for ReplacingMergeTree engines.
@@ -267,6 +307,25 @@ public class ClickHouseStruct {
     @Getter
     @Setter
     ClickHouseConverter.CDC_OPERATION cdcOperation;
+
+    /**
+     * The raw Debezium envelope operation ({@code op}: {@code "c"}, {@code "u"},
+     * {@code "d"}, {@code "r"}, {@code "t"}), or {@code null} when the record
+     * carries none (a hand-built record, a non-Debezium producer, a schema-less
+     * envelope).
+     *
+     * <p>It is kept beside {@link #cdcOperation} because the two are not
+     * interchangeable: {@code ClickHouseConverter} maps both {@code op = c} and
+     * {@code op = r} to {@link ClickHouseConverter.CDC_OPERATION#CREATE} --
+     * section selection, batch grouping and {@code CdcOperation} all depend on
+     * that -- so the CDC operation alone cannot tell a snapshot READ from a
+     * streamed insert. Only the replication-history {@code _operation} column
+     * needs the distinction (Spec 12.03 sections 3.1 and 3.7: a snapshot row
+     * stores {@code 'r'}), and it reads it from here.</p>
+     */
+    @Getter
+    @Setter
+    String sourceOperation;
 
     /**
      * Debezium record committer instance.
@@ -420,6 +479,19 @@ public class ClickHouseStruct {
         setAfterStruct(afterStruct);
         this.setAdditionalMetaData(metadata);
         this.cdcOperation = operation;
+
+        // Read the raw Debezium op ("c", "u", "d", "r", "t") before anything
+        // derives the CDC operation from it. cdcOperation maps BOTH "c" and
+        // "r" to CREATE (section selection depends on that), so the snapshot
+        // marker is lost here and is only recoverable from the envelope. A
+        // non-String or empty value leaves it unset: the reader then falls
+        // back to the CDC operation (Spec 12.03 sections 3.1, 3.7).
+        if (metadata != null) {
+            Object rawOperation = metadata.get(OPERATION);
+            if (rawOperation instanceof String && !((String) rawOperation).isEmpty()) {
+                this.sourceOperation = (String) rawOperation;
+            }
+        }
     }
 
     /**
@@ -492,6 +564,15 @@ public class ClickHouseStruct {
                     && source.get(TS_MS) instanceof Long) {
                 // indicates the time that the change was made in the database.
                 this.setTs_ms((Long) source.get(TS_MS));
+            }
+            if (fieldNames.contains(TS_SEC)
+                    && source.get(TS_SEC) instanceof Long) {
+                // Some PostgreSQL / Oracle connectors publish source.ts_sec
+                // alongside source.ts_ms. When it is there it is the exact
+                // second the event was captured at, so it is preferred over the
+                // ms/1000 fallback that effectiveEventTimestampSeconds()
+                // otherwise uses.
+                this.setTsSec((Long) source.get(TS_SEC));
             }
             if (convertedValue.get(TS_MS) instanceof Long) {
                 this.setDebezium_ts_ms((Long) convertedValue.get(TS_MS));

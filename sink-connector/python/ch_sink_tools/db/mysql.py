@@ -41,8 +41,14 @@ def quote_identifier(name):
 
 
 def sql_literal(value):
-    """``value`` as a single-quoted MySQL string literal (backslash and quote escaped)."""
-    return "'" + str(value).replace("\\", "\\\\").replace("'", "\\'") + "'"
+    """``value`` as a single-quoted MySQL string literal.
+
+    A quote is doubled rather than backslash-escaped: doubling is the one form that
+    quotes correctly under both the default mode and NO_BACKSLASH_ESCAPES, where a
+    backslash escapes nothing and a value holding a quote could break out of the
+    literal. The backslash is doubled for the default mode (harmless under
+    NO_BACKSLASH_ESCAPES, where it is a literal backslash either way)."""
+    return "'" + str(value).replace("\\", "\\\\").replace("'", "''") + "'"
 
 
 def mysql_error_code(exc):

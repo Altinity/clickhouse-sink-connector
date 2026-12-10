@@ -664,6 +664,73 @@ public class ConfigKeyCheckTest {
         Assertions.assertTrue(f.detail().contains("schema.history.internal.jdbc.table.ddl"), f.detail());
     }
 
+    /**
+     * Kafka Connect's converter, transform and predicate namespaces are prefixes
+     * with a free-form suffix, and Debezium reads them. Treating every under them
+     * as UNKNOWN refused a strict-mode start for the very key the IGNORED reason
+     * for {@code converter.schemas.enable} tells the operator to use.
+     */
+    @Test
+    @DisplayName("a strict start accepts the converter, transform and predicate options Debezium reads")
+    public void strictModeAcceptsConverterTransformAndPredicateOptions() {
+        Properties p = strictProps(
+                "value.converter.schemas.enable", "false",
+                "key.converter.schemas.enable", "false",
+                "value.converter.schema.registry.url", "http://registry:8081",
+                "headers.converter", "org.apache.kafka.connect.storage.StringConverter",
+                "headers.converter.schemas.enable", "false",
+                "transforms.t1.type", "io.debezium.transforms.ExtractNewRecordState",
+                "transforms.t1.drop.tombstones", "false",
+                "predicates.isNull.type", "org.apache.kafka.connect.transforms.predicates.RecordIsTombstone",
+                "converters.upper.type", "org.apache.kafka.connect.transforms.InsertField$Value",
+                "converters.upper.static.field", "origin");
+        Assertions.assertEquals(List.of(), findingsStrict(p),
+                "every key above is read by Kafka Connect or Debezium, so none may refuse a strict start");
+        Assertions.assertDoesNotThrow(() -> ConfigKeyCheck.check(p), "strict start");
+    }
+
+    /**
+     * The bare spellings stay dead. Matching is exact, and a pass-through prefix
+     * only covers the namespaced form, so {@code converter.schemas.enable} is still
+     * IGNORED (and still logged) rather than quietly accepted through
+     * {@code converters.}.
+     */
+    @Test
+    @DisplayName("the bare converter.schemas.enable is still ignored, not accepted through a prefix")
+    public void bareConverterKeyStaysIgnored() {
+        Properties p = strictProps("converter.schemas.enable", "false");
+        ConfigKeyCheck.Finding f = only(p);
+        Assertions.assertEquals(ConfigKeyCheck.Kind.IGNORED, f.kind(), f.toString());
+        Assertions.assertFalse(f.fatal(), "a dead shipped key never refuses, in either mode");
+        Assertions.assertTrue(f.detail().contains("value.converter.schemas.enable"),
+                "the reason must name the key to use instead: " + f.detail());
+        Assertions.assertDoesNotThrow(() -> ConfigKeyCheck.check(p), "an ignored key never refuses");
+
+        // And the neighbouring dead spelling is still ignored too.
+        Assertions.assertEquals(ConfigKeyCheck.Kind.IGNORED, only(props("schemas.enable", "false")).kind());
+    }
+
+    @Test
+    @DisplayName("a misspelling under a converter prefix is accepted (the suffix belongs to the converter)")
+    public void converterOptionNamesAreNotValidated() {
+        // The suffix is the converter's own vocabulary, so the check cannot enumerate it.
+        // This is the documented cost of the pass-through (spec 10.07 section 7); what
+        // matters is that it is NOT also a refusal.
+        Properties p = strictProps("value.converter.thisIsTheConvertersOwnOption", "x");
+        Assertions.assertEquals(List.of(), findingsStrict(p));
+        // A prefix with an empty suffix is not a key.
+        Assertions.assertFalse(ConfigKeyCheck.isKnown("transforms.", ConfigKeyCheck.knownKeys()));
+        Assertions.assertFalse(ConfigKeyCheck.isKnown("value.converter.", ConfigKeyCheck.knownKeys()));
+    }
+
+    @Test
+    @DisplayName("the truststore keys the keyless preflight forwards are known")
+    public void truststoreKeysAreKnown() {
+        Set<String> known = ConfigKeyCheck.knownKeys();
+        Assertions.assertTrue(ConfigKeyCheck.isKnown("database.ssl.truststore", known));
+        Assertions.assertTrue(ConfigKeyCheck.isKnown("database.ssl.truststore.password", known));
+    }
+
     /** Collects what ConfigKeyCheck logs while one test runs. */
     private static final class CapturingAppender extends AbstractAppender {
         private final List<LogEvent> events = java.util.Collections.synchronizedList(new ArrayList<>());

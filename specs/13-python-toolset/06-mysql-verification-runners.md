@@ -785,7 +785,7 @@ and table into `'...'` literals.
 Exit codes: 0, also when nothing matched; 1 on any exception (`Exception in main thread` + traceback); 2 on
 argparse errors. A credential `assert` failure exits 1 with a raw traceback, outside the `try`.
 
-### 3.10 ClickHouse side script (legacy, LC415-509)
+### 3.10 ClickHouse side script (legacy, LC610-656, CC670-713)
 
 | Flag | Default | Effect | Honoured? |
 |---|---|---|---|
@@ -809,17 +809,19 @@ argparse errors. A credential `assert` failure exits 1 with a raw traceback, out
 | `--include_floating_point_columns`, `--include_json_columns`, `--json_columns` | False, False, `''` | 11.02 §3.9 | yes |
 | `--char_columns` (ClickHouse side) | `''` | 11.02 §3.3 CHAR PAD SPACE: trailing spaces are trimmed from the named `String` columns on the ClickHouse side only. A standalone ClickHouse run must pass it | yes (the driver forwards the MySQL `char` names) |
 
-Per table (`calculate_checksum`, LC364-400):
+Per table (`calculate_checksum`, LC610-656):
 
 1. Substitute the partition expression if the where contains the placeholder. The forwarded `--partition_key`
    wins. Otherwise the side reads `system.tables.partition_key`, which is a list of rows. With no row, the
    list `[]` is substituted as the text `[]`. With `''`, a WARNING is logged and an empty string substituted.
    Both give a ClickHouse syntax error.
-2. Read `engine_full` and derive the sign column. Read `system.columns` (`name, type,
-   if(match(type,'Nullable'),1,0), numeric_scale, is_in_partition_key, is_in_sorting_key`).
+2. Read `engine_full`: it decides whether `FINAL` is legal (`engine_supports_final()`, §3.10
+   above) and, unless `--sign_column` was given, the sign column. Read `system.columns` (`name,
+   type, if(startsWith(type,'Nullable(') or startsWith(type,'LowCardinality(Nullable('),1,0),
+   numeric_scale, is_in_partition_key, is_in_sorting_key`).
 3. Apply the exclusion and un-exclusion rule. A column in the exclusion list is kept if `_<name>` also exists
    **and** the name is a connector metadata name.
-4. Build the row expression, then issue (LC327-344):
+4. Build the row expression, then issue (LC533-595):
 
 ```sql
 select count(*) as "cnt",
@@ -830,7 +832,16 @@ from ( select hex(MD5( <pieces joined by ||'#'||> )) as "hash", <clamped express
 [ settings do_not_merge_across_partitions_select_final=1[, max_memory_usage = N] ]
 ```
 
-`FINAL` is always applied. Deleted rows are removed by `FINAL` only for `ReplacingMergeTree(ver, is_deleted)`
+`FINAL` is applied only when the engine accepts it: `engine_supports_final()` reads the
+engine name from `system.tables.engine_full` (`get_engine_full()`, the same read the sign
+column uses) and answers true for `ReplacingMergeTree`, `CollapsingMergeTree`,
+`VersionedCollapsingMergeTree`, `AggregatingMergeTree`, `SummingMergeTree` and
+`GraphiteMergeTree` and their `Replicated*` / `Shared*` variants — the modes
+`MergeTreeData::supportsFinal()` lists (24.8 `MergeTreeData.cpp:533-541`). A plain
+`MergeTree`, a `ReplicatedMergeTree`, a `Memory` table or an unreadable engine is hashed
+**without** `FINAL` (`Code: 181 ILLEGAL_FINAL` otherwise), and
+`do_not_merge_across_partitions_select_final` is written only together with `FINAL`.
+Deleted rows are removed by `FINAL` only for `ReplacingMergeTree(ver, is_deleted)`
 tables. For an older `ReplacingMergeTree(_version)` table that has an `is_deleted` column but no engine
 `is_deleted` argument, no filter is derived. Its delete markers survive `FINAL` and are counted, which is noise
 (code-read; 11.02 §3.8). The WHERE is applied to the merged rows. `optimize_move_to_prewhere_if_final` is not
@@ -864,7 +875,7 @@ equal values give byte-identical text (expressions compared, not executed).
 | `bit(n>1)` → `String` | `lower(hex(cast(c as binary)))` under every `--binary_encoding`: the connector stores BIT(n>1) as lower-case hex text under every `binary.handling.mode` (base64 applies to binary/varbinary/blob only; observed end to end). Before the fix `--binary_encoding base64` rendered base64 (D-13.06-38) | `toString` (raw: `lower(hex(c))` if listed) | yes | base64 (driver-forced) | `toString` | only when the connector stores base64 |
 | `enum('float','x')` → `String` | `` `c` `` (classified on `DATA_TYPE`) | `toString` | yes | **skipped** (`'float' in COLUMN_TYPE`) | `toString` | no (column sets differ, noise, D-13.06-20) |
 | `set('realtime','b')` → `String` | `` `c` `` | `toString` | yes | **skipped** (`'real'` substring) | `toString` | no |
-| `json` → `String` | skipped unless opted in. Opt-in: eleven `REGEXP_REPLACE`s over `json_pretty` | skipped if listed in `--json_columns` (the driver derives the list) | not compared by default | skipped by default with a WARNING (`--include_json_columns` now defaults to False). Opt-in: the same regexes | skipped by default with a WARNING: native JSON types and the `--json_columns` the packaged driver derives from MySQL. Opt-in: `toString` (stored text) | not compared by default, as in legacy. Before the fix JSON was always compared with one-sided normalisation, so `{"a": 1.0}` against `{"a":1}` compared EQUAL (D-13.06-7) |
+| `json` → `String` | skipped unless opted in. Opt-in: eleven `REGEXP_REPLACE`s over `json_pretty`. The second replacement is `CONCAT('":', '$1')`, never the bare `'":$1'`: SQLAlchemy 2.0.54's bind pattern includes `$` in the name, so the bare form compiled to a `$1` parameter and pymysql raised `KeyError: '$1'` (D-13.06-42) | skipped if listed in `--json_columns` (the driver derives the list) | not compared by default | skipped by default with a WARNING (`--include_json_columns` now defaults to False). Opt-in: the same regexes | skipped by default with a WARNING: native JSON types and the `--json_columns` the packaged driver derives from MySQL. Opt-in: `toString` (stored text) | not compared by default, as in legacy. Before the fix JSON was always compared with one-sided normalisation, so `{"a": 1.0}` against `{"a":1}` compared EQUAL (D-13.06-7) |
 | `blob`, `binary(n)`, `varbinary(n)` → `String` | hex mode: `lower(hex(cast(c as binary)))`. base64: `replace(to_base64(...),'\n','')`. raw: hex | hex/base64: `toString("c")`. raw: `lower(hex("c"))` for `--hex_columns` | yes with a matching mode (11.02 §3.6) | base64 (forced by the driver). Note `cast(` `` `c` ``as binary)` with no space, which is valid | `toString`. `--hex_columns` means `toString(unhex(c))` (the inverse), never passed | only when the connector uses base64 |
 | spatial (`point`, `geometry`, ...) → per Spec 07.06 | binary rendering of MySQL's internal SRID+WKB | `toString` | **not determined** (depends on the connector's spatial encoding) | binary rendering | `toString` | not determined |
 | `char`/`varchar`/`text`, one collation in the table | `` `c` `` (the outer `convert(concat_ws(...) using utf8mb4)` turns it into UTF-8) | `toString` | yes (MySQL strips CHAR trailing spaces, and so does Debezium; `PAD_CHAR_TO_FULL_LENGTH` not considered) | same | same | yes |
@@ -976,12 +987,22 @@ option compares two hosts (there is no `--dr_host`): run the runner once per hos
 
 Behaviour per table:
 
-1. Without `--include_partitions_regex`: one `select count(*) cnt from <db>.<table> final where 1=1 [and
-   <where>] settings do_not_merge_across_partitions_select_final=1` over the whole table.
-2. With it: read `select distinct partition from system.parts where ... active and
-   match(partition,'<include_partitions_regex>')`, run the same count per partition with `and <partition_key> =
-   '<partition>'` (no filter when the partition key is empty), then sum. With `--no_wc` (`--tables_regex` is
+1. Without `--include_partitions_regex`: one `select count(*) cnt from <db>.<table> [final] where 1=1
+   [and <where>] [and <sign> > 0] [settings do_not_merge_across_partitions_select_final=1]` over the
+   whole table. `final` is written only when `engine_supports_final(engine_full)` is true, and the
+   per-partition setting only when `FINAL` is written **and** every partition-key column is in the
+   sorting key (11.02 §3.7); a plain `MergeTree` is therefore counted without either, instead of
+   dying with `Code: 181 ILLEGAL_FINAL`.
+2. With it: read `select distinct partition_id from system.parts where ... active and
+   match(partition,'<include_partitions_regex>')`, run the same count per partition with
+   `and _partition_id = '<partition_id>'`, then sum. With `--no_wc` (`--tables_regex` is
    the table name) the partition key is read from `system.tables`.
+   Filtering on ClickHouse's `_partition_id` virtual column avoids emitting `system.parts.partition`
+   into SQL expressions: `system.parts.partition` is a display string (raw unescaped values for `String`
+   keys, `tuple()` for non-partitioned tables), so filtering by `<partition_key> = <partition>` fails
+   with syntax errors on string/tuple partitions and returns `0` on unpartitioned tables (`partition_id = 'all'`).
+   Filtering by `_partition_id` works uniformly across numeric, date, string, composite tuple, and
+   unpartitioned tables (`partition_predicate()`).
 
 Faults:
 
@@ -991,9 +1012,13 @@ Faults:
   partition key) and now counts the named table.
 - The partition filter is added only when a regex is given and the table is partitioned. If the regex matched
   partitions without a filter, each partition would count the whole table.
-- The per-partition-`FINAL` setting is always on (11.02 §3.7 explains why that over-counts rows moved between
-  partitions), even though the code's own comment calls it unsafe.
-- No sign filter is applied. `FINAL` drops `is_deleted` rows only for `ReplacingMergeTree(ver, is_deleted)`.
+- `FINAL` and the per-partition-`FINAL` setting are decided per table, not unconditionally: the engine
+  decides `FINAL` (`engine_supports_final()`, 11.02 §3.7) and the partition key decides the setting
+  (11.02 §3.7 explains why an unconditional setting over-counts rows moved between partitions). The
+  statement and the decision are pinned by `db_compare/tests/test_db_compare_fixes.py::
+  TestCountSqlIsGatedOnEngineSupport`.
+- The sign filter is derived from the engine (or from `--sign_column`), the same filter the checksum
+  applies (11.02 §3.8). `FINAL` drops `is_deleted` rows only for `ReplacingMergeTree(ver, is_deleted)`.
 
 ### 3.15 Shared modules as used by these runners
 
@@ -1075,9 +1100,9 @@ Faults:
 |---|---|
 | `compute_checksum` | LC reads 6 values, logs the clamp WARNING and uses `checksum_from_aggregate`. PC hashes every returned value (5) inline. Same formula |
 | `get_table_checksum_query` | LC: `build_clickhouse_row_expression` (list-join, `'Bool' in type`, `toDecimalString`, six-digit datetime in the UTC or source zone with the shared clamp, raw hex, JSON skip by type or `--json_columns`), un-exclusion only for connector metadata names, and the per-partition `FINAL` decision. PC: inline loop (`'Bool' ==` exact, a PostgreSQL-style `to_char` for types containing `timestamp` or equal to `date` that never match ClickHouse types, trim-based `DateTime64(0`/`(6` clamp with the given bounds, `toString(unhex(c))` for `--hex_columns`, JSON skip by type (case-insensitive) or `--json_columns` with a WARNING, separator before each compared column), un-exclusion for **any** excluded column whose `_`-prefixed twin exists, an unused `excluded_columns_str` |
-| `SINK_METADATA_COLUMNS`, `is_datetime_type`, `clickhouse_datetime_rendering`, `clickhouse_column_expression`, `build_clickhouse_row_expression`, `get_engine_full`, `sign_column_from_engine`, `partition_key_within_sorting_key`, `warned_tables` | LC only |
+| `SINK_METADATA_COLUMNS`, `is_datetime_type`, `clickhouse_datetime_rendering`, `clickhouse_column_expression`, `build_clickhouse_row_expression`, `get_engine_full`, `engine_supports_final`, `sign_column_from_engine`, `partition_key_within_sorting_key`, `warned_tables` | LC only. `engine_supports_final` is also imported by both count runners |
 | `fstr` | literal (LC) against `eval` (PC) |
-| `select_table_statements` | LC: settings only when needed (per-partition `FINAL`, memory), sign column passed in. PC: always `do_not_merge_across_partitions_select_final=1`, sign from `args.sign_column` |
+| `select_table_statements` | LC: `FINAL` only when `supports_final`, settings only when needed (per-partition `FINAL` with `FINAL`, memory), sign column passed in. PC: always `do_not_merge_across_partitions_select_final=1`, sign from `args.sign_column` |
 | `calculate_checksum` | LC: engine-derived sign. PC: sign from `--sign_column`. Neither runs a count pre-check (PC's dead `select count(*)` pre-check was removed, D-13.06-25 fixed) |
 | `main` / parser | PC no longer runs `CREATE FUNCTION ... format_decimal` (unused; it needed the DDL privilege, D-13.06-25 fixed). PC defaults: `--sign_column _sign`, `--exclude_columns nargs='*'`, `--include_json_columns` False, `--json_columns ''`, min/max `1900-01-01 00:00:00` / `2299-12-31 23:59:59` (the max was `2299-12-31 23:59:59.000000`). PC lacks `--binary_encoding`, `--source_timezone` and `--timestamp_columns`, so the legacy driver's flags would make it exit 2 |
 
@@ -1219,6 +1244,11 @@ The suite was run on 2026-10-01 from `sink-connector/python` with the toolset ve
   - `sink-connector/python/db_compare/tests/test_json_column_hint.py` (the MySQL side's JSON WARNING names
     `--json_columns <list>` for `clickhouse_table_checksum.py`, both copies; the ClickHouse side's warning has no
     hint; both drivers relay the side note without it, unchanged and without the word WARNING; D-13.06-41)
+- JSON opt-in under SQLAlchemy 2.0.54 (D-13.06-42):
+  - `sink-connector/python/db_compare/tests/test_db_compare_fixes.py::TestJsonExpressionSurvivesSQLAlchemyText`
+    (the expression compiles with no bind parameters and pymysql's `%` substitution
+    keeps working; the 2.0.54 bind pattern is shown to match the old literal and
+    not the fix, so the assertion bites on any installed version)
 - Where quoting (§3.13):
   - `sink-connector/python/db_compare/tests/test_top_level_where_quoting.py::ClickHouseWhereQuotingTestCase::test_partition_date_uses_plain_quotes`
   - `sink-connector/python/db_compare/tests/test_top_level_where_quoting.py::WhereOverrideNormalizationTestCase::test_legacy_escaped_quotes_are_folded`
@@ -1378,7 +1408,7 @@ cross-referenced where this spec adds a trigger or corrects them.
   - **Trigger**: a table, database or **column** whose name contains `checksum` (any case) appears in a side
     script's own log lines. Column cases: `Not compared ... 1 floating point column ['checksum_ratio']`,
     `Excluded columns, [...]` / `Excluding column ...` for an ignored column, `Row filter ... engine
-    <engine_full>` when it names such a column, `FINAL per partition: ... ['checksum_date']`.
+    <engine_full>; FINAL ...` when it names such a column, `FINAL per partition: ... ['checksum_date']`.
   - **Behaviour**: `grep -i checksum` keeps two lines per side. Each parses to `(None, None)`, and
     `analyze_differences` logs `No difference` (LT343-355). This extends FM-11.02-2, which names only database
     and table names.
@@ -1697,7 +1727,35 @@ cross-referenced where this spec adds a trigger or corrects them.
     end to end `sink-connector/python/tests_e2e/mysql/test_mysql_06_null_flags.py::test_job_matches_a_replica_with_non_nullable_twins`.
   - **FIXED**: D-13.06-40. One value-based flag per compared column on both sides, in both copies.
 
-Summary: 24 failure modes, 10 DEFECT, 10 GAP.
+- **FM-13.06-25 The JSON opt-in crashes on SQLAlchemy 2.0.54+**
+  - **Trigger**: `--include_json_columns` on a table with a `json` column, with
+    SQLAlchemy 2.0.54 or newer installed (a fresh install from
+    `requirements.txt`, whose `sqlalchemy>=1.4` resolves to 2.x).
+  - **Behaviour**: the JSON expression's second replacement was the bare
+    literal `'":$1'`. SQLAlchemy 2.0.54 widened the bind-parameter pattern to
+    `(?<![:\w\$\x5c]):([\w\$]+)(?![:\w\$])`, so `$` is part of the bind name
+    and `:$1` compiled to a parameter named `$1`; `pymysql`'s `query % args`
+    then raised `KeyError: '$1'`. The table gets no verdict (the side reports
+    `no valid checksum`, the run exits 1). Measured end to end with SQLAlchemy
+    2.0.54 and pymysql 1.2.3: seven tables, five MATCH, two ERROR.
+  - **Detection**: the side's traceback names `KeyError: '$1'` and the driver
+    reports the table ERROR. A default run never reaches the expression (JSON
+    is excluded by default), so only an opt-in run fails.
+  - **Blast radius**: every table with a `json` column in an opt-in run gets no
+    verdict.
+  - **Recovery**: run without `--include_json_columns` (the default), or on
+    SQLAlchemy 1.4 / 2.1.x, which keep `$` out of the bind-name class.
+  - **RTO**: one run.
+  - **Test**: `sink-connector/python/db_compare/tests/test_db_compare_fixes.py::TestJsonExpressionSurvivesSQLAlchemyText`
+    (`test_the_bind_pattern_of_2_0_54_matches_the_old_literal_and_not_the_fix`
+    pins both directions against the 2.0.54 pattern, so the check bites whatever
+    version is installed).
+  - **FIXED**: D-13.06-42. The replacement is `CONCAT('":', '$1')`: MySQL
+    evaluates it to the same literal, so the checksum is unchanged, and the
+    colon and the group reference sit in separate string literals, which no
+    version of the pattern can match.
+
+Summary: 25 failure modes, 10 DEFECT, 10 GAP.
 
 ## 7. Defect Register
 
@@ -1747,3 +1805,4 @@ LCC/PCC the ClickHouse count runners.
 | D-13.06-39 | S2 | legacy | `install.sh:4` | reproduced end to end (`install.sh: line 4: PYTHONPATH: unbound variable` under the job's `set -euo pipefail`) | FIXED: `export PYTHONPATH="${PYTHONPATH:-}":.`. Test: `test_scheduled_job_findings.py::TestInstallShUnderStrictMode::test_sources_with_pythonpath_unset`; e2e `tests_e2e/mysql/test_mysql_01_production_job.py::test_job_sources_install_sh_under_set_euo_pipefail`. Was: a job sourcing `install.sh` after `set -u` with `PYTHONPATH` unset died before any checksum. |
 | D-13.06-40 | S1 | both | `db_compare/mysql_table_checksum.py` (`build_mysql_row_expression`); `db_compare/clickhouse_table_checksum.py` (`build_clickhouse_row_expression`); `ch_sink_tools/db_compare/mysql_table_checksum.py` and `ch_sink_tools/db_compare/clickhouse_table_checksum.py` (`get_table_checksum_query`) | reproduced end to end (a MySQL `tinyint(1) GENERATED ALWAYS AS (...) STORED` column, nullable but never NULL, replicated as a non-Nullable `Int8`: the `--debug_output` row strings were identical except the trailing flags, `0000000010` on MySQL against `000000001` on ClickHouse; every row differed and the scheduled job reported a `Checksum difference` for a table whose values were all equal) | FIXED in both copies: the trailing null-flags element holds one value-based flag per compared column (after exclusions and the floating-point/JSON skips) on both sides, nullable or not: `ISNULL(c)` on MySQL, `case when c is null then '1' else '0' end` on ClickHouse. The per-value NULL guards are unchanged, so a MySQL NULL against a non-Nullable default still differs in its flag. Tests: `test_checksum_fidelity.py::TestNullFlagsOverEveryComparedColumn::test_nullability_mismatch_gives_the_same_flags_on_both_sides`, `::test_excluded_and_skipped_columns_contribute_no_flag`, `::test_table_without_nullable_columns_gets_one_flag_per_column`, `::test_returned_nullables_are_still_the_declared_nullable_columns`; packaged `test_packaged_checksum_verdicts.py::TestPackagedNullFlagsOverEveryComparedColumn::test_nullability_mismatch_gives_the_same_flags_on_both_sides`, `::test_excluded_and_skipped_columns_contribute_no_flag`, `::test_table_without_nullable_columns_gets_one_flag_per_column`; e2e `tests_e2e/mysql/test_mysql_06_null_flags.py::test_job_matches_a_replica_with_non_nullable_twins`, `::test_manual_recipe_is_equal_for_a_replica_with_non_nullable_twins`, and, for real changes still being reported, `::test_planted_difference_in_a_replica_with_non_nullable_twins_fails_the_job`, `::test_null_against_the_non_nullable_default_fails_the_job`. Was: each side flagged only the columns its own catalog declares nullable, so a column declared nullable on one side and not on the other made every row hash differently on clean data. It hid nothing, but every scheduled run failed on every such table. |
 | D-13.06-41 | S3 | both | `db/checksum_common.py` (`warn_not_compared`, `json_columns_hint`); `db_compare/mysql_table_checksum.py` (`get_table_checksum_query`); `db_compare/top_level_table_checksum.py` (`side_note_text`); `ch_sink_tools/db_compare/mysql_table_checksum.py`, `ch_sink_tools/db_compare/top_level_table_checksum.py` (same functions) | reproduced with the manual recipe in a production-shaped sandbox (both side scripts standalone with the same `--exclude_columns` and no `--json_columns` on a table with a JSON column: the MySQL side skips the column with its WARNING, the ClickHouse side cannot tell the JSON-origin String from any other String and hashes it, so every row string has one more field and every row differs) | FIXED: the MySQL side's JSON WARNING keeps its level and prefix and adds `; pass --json_columns <list> to clickhouse_table_checksum.py so both row strings skip them`. The scheduled job is unaffected: both drivers already derive the JSON columns from MySQL and forward them as `--json_columns`, and they drop the hint from the side note they relay, so the job log is unchanged and gains no WARNING. Test: `test_json_column_hint.py` (both copies). Was: the warning named only `--include_json_columns`, and the documented recipe reported every row of such a table DIFFERENT. |
+| D-13.06-42 | S2 | both | `ch_sink_tools/db_compare/mysql_table_checksum.py` (`mysql_column_expression`, JSON branch); spec 11.02 §3.9 | reproduced end to end (SQLAlchemy 2.0.54 + pymysql 1.2.3, `--include_json_columns` on a seven-table schema: two tables ERROR with `KeyError: '$1'`) and at unit level in both installed versions (2.0.54 matches `$1` in the pre-fix literal, 2.1.9 does not) | FIXED: the second JSON replacement is `CONCAT('":', '$1')` instead of the bare `'":$1'`. MySQL evaluates `CONCAT` to the same literal, so the checksum the server computes is unchanged; separating the colon from the group reference in two string literals leaves nothing for any version of the bind pattern to match. Test: `test_db_compare_fixes.py::TestJsonExpressionSurvivesSQLAlchemyText`. Was: SQLAlchemy 2.0.54 includes `$` in the bind-name class, so the bare literal compiled to a `$1` bind parameter and pymysql's `query % args` raised `KeyError: '$1'`. |

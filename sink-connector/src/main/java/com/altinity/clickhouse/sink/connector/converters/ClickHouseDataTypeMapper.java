@@ -1342,10 +1342,12 @@ public class ClickHouseDataTypeMapper {
         if (fraction % keptUnits == 0) {
             return null;
         }
-        String sourceDigits = String.format("%0" + sourceScale + "d", fraction);
+        // Locale.ROOT: the default locale renders non-ASCII digits under ar-EG/fa-IR, so the
+        // report text would not be the digits the operator must compare (Spec 07.10).
+        String sourceDigits = String.format(Locale.ROOT, "%0" + sourceScale + "d", fraction);
         String storedDigits = targetScale == 0
                 ? ""
-                : String.format("%0" + targetScale + "d", fraction / keptUnits);
+                : String.format(Locale.ROOT, "%0" + targetScale + "d", fraction / keptUnits);
         policy.lossy(LossyConversionReporter.Kind.FRACTION_TRUNCATE, sourceDigits, storedDigits);
         return storedDigits;
     }

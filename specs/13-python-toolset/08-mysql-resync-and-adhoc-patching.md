@@ -334,13 +334,19 @@ is the live table.
 ### 3.6 `canary_ratio` (`:372-384`)
 - The sorting key must be a plain comma-separated list of identifiers (`plain_identifiers`). Otherwise the
   function returns `None` and the table is skipped **without any log line** (D-13.08-24).
-- It reads `SELECT name FROM system.columns WHERE database='<schema>' AND table='<t>'` and passes the set to
-  `canary_filter`. `_version` is always excluded from the hash. Each delete marker the live table has
+- It reads `SELECT name FROM system.columns WHERE database=<schema> AND table=<t>` (both values through
+  `sql_str()`) and passes the set to `canary_filter`. `_version` is excluded **only when the live table has it**:
+  a pre-created `ReplacingMergeTree` (`auto.create.tables: false`) need not, and `* EXCEPT (_version)` on such a
+  table raised `DB::Exception: There's no column '_version'`. Each delete marker the live table has
   (`is_deleted`, `_is_deleted`, `__is_deleted`) is also excluded and the live side is filtered with
   `` `<marker>` = 0``; a `_sign` column is excluded and filtered with `` `_sign` > 0`` (the connector writes `1` for a live
   row and `-1` only for a DELETE). The conditions are joined with `AND`. Only columns the live table has are
   named, since `* EXCEPT` of an absent column is an error. With none of them there is no filter
   (D-13.08-35).
+- **A canary comparison that fails fails CLOSED.** The call is wrapped: a query error is recorded as a
+  `CANARY_FAILED` report row and added to the canary-gate failures, so no REPLACE is issued and the run still
+  writes `report_<ts>.tsv`, `schema_drift_<ts>.sql` and `drop_ch_only_<ts>.sql`. It used to escape `cmd_patch`:
+  the operator got a traceback, no report at all, and `LOG_FILE` stayed open.
 - Statement:
   ```
   SELECT countIf(r.h = l.h), count()

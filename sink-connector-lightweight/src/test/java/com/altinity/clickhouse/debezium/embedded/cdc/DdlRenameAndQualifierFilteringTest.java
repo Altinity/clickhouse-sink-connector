@@ -117,6 +117,50 @@ public class DdlRenameAndQualifierFilteringTest {
                 capture().retainCapturedRenamePairs(ddl, sr, mysqlProps("table.include.list", "db1\\.orders")));
     }
 
+    /**
+     * The production path decides by the rename TARGET, not by "an include list exists".
+     *
+     * <p>With {@code table.include.list=db1\.orders}, a pair that renames an uncaptured
+     * table into another uncaptured name is dropped: pre-fix the include list merely
+     * being non-empty kept it, and ClickHouse gained a table Debezium's row filter never
+     * fills. A pair renamed INTO the captured name is still kept -- that rename is how
+     * the captured table is created.</p>
+     */
+    @Test
+    @DisplayName("SC-6(a): a rename into a table no include rule names is not pulled in")
+    public void renameTargetOutsideTheIncludeListIsDropped() throws Exception {
+        Properties include = mysqlProps("table.include.list", "db1\\.orders");
+        SourceRecord sr = ddlRecord("db1", "RENAME TABLE db1.audit TO db1.audit2, db1.tmp TO db1.orders",
+                "db1.audit", "db1.tmp");
+
+        assertEquals("RENAME TABLE db1.tmp TO db1.orders",
+                capture().retainCapturedRenamePairs(
+                        "RENAME TABLE db1.audit TO db1.audit2, db1.tmp TO db1.orders", sr, include),
+                "db1.audit2 is named by no include rule, so that pair must be dropped");
+    }
+
+    /**
+     * The include test judges the TARGET's database, not the pair source's.
+     *
+     * <p>{@code database.include.list=db1} and {@code RENAME TABLE db2.b TO db1.c}: the
+     * source database {@code db2} is not included, but the target {@code db1} is, so the
+     * rename creates a table the connector was asked to replicate and must be kept.
+     * Judging the source database instead -- which the deprecated two-argument form does
+     * -- drops it.</p>
+     */
+    @Test
+    @DisplayName("SC-6(a): the rename target is judged in its own database")
+    public void renameTargetIsJudgedInItsOwnDatabase() throws Exception {
+        Properties dbInclude = mysqlProps("database.include.list", "db1");
+        SourceRecord sr = ddlRecord("db2", "RENAME TABLE db2.b TO db1.c, db2.x TO db2.y",
+                "db2.b", "db2.x");
+
+        assertEquals("RENAME TABLE db2.b TO db1.c",
+                capture().retainCapturedRenamePairs("RENAME TABLE db2.b TO db1.c, db2.x TO db2.y",
+                        sr, dbInclude),
+                "db1 is included and db2 is not: the pair must be kept on its TARGET's database");
+    }
+
     @Test
     @DisplayName("SC-6(a): a RENAME with no captured pair is dropped, one with every pair captured is unchanged")
     public void noneOrAllCapturedPairs() throws Exception {

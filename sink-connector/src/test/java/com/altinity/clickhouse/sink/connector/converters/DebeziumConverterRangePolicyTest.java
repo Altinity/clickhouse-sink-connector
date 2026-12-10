@@ -37,6 +37,7 @@ import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -451,9 +452,33 @@ public class DebeziumConverterRangePolicyTest {
         assertEquals(Instant.ofEpochSecond(9_223_372_036L, 854_775_807L), DataTypeRange.dateTime64Max(9));
         assertEquals(Long.MAX_VALUE,
                 Math.addExact(Math.multiplyExact(9_223_372_036L, 1_000_000_000L), 854_775_807L));
-        assertEquals(DataTypeRange.dateTime64Max(6), DataTypeRange.clickHouseMaxSupportedDateTime64());
         assertThrows(IllegalArgumentException.class, () -> DataTypeRange.dateTime64Max(10));
         assertThrows(IllegalArgumentException.class, () -> DataTypeRange.dateTime64Max(-1));
+    }
+
+    /**
+     * The deprecated constant's NAME says "max supported", but its VALUE must stay the historical
+     * saturation instant. Pointing it at {@code dateTime64Max(6)} made every caller that still clamps
+     * with it store {@code .999999} for one source value while every earlier release stored
+     * {@code .000} -- a different ReplacingMergeTree sorting key, the exact regression
+     * {@code DATETIME64_SATURATION_MAX} documents (Spec 07.03 section 3.1.8).
+     */
+    @Test
+    @DisplayName("The deprecated max constant is the saturation instant, and both public names agree")
+    @SuppressWarnings("deprecation")
+    public void deprecatedMaxConstantIsTheSaturationInstant() {
+        assertEquals(DataTypeRange.DATETIME64_SATURATION_MAX, DataTypeRange.CLICKHOUSE_MAX_SUPPORTED_DATETIME64,
+                "an old caller bound this value for an out-of-range row");
+        assertEquals(Instant.ofEpochSecond(DataTypeRange.DATETIME64_MAX, 0),
+                DataTypeRange.CLICKHOUSE_MAX_SUPPORTED_DATETIME64,
+                "2299-12-31 23:59:59.000 UTC, the value releases before 2.11.1 stored");
+        assertEquals(DataTypeRange.DATETIME64_SATURATION_MAX, DataTypeRange.clickHouseMaxSupportedDateTime64(),
+                "the method form must not disagree with the field it replaces");
+        // The acceptance bound is a different number at scale 6, and that difference is the point.
+        assertEquals(Instant.ofEpochSecond(DataTypeRange.DATETIME64_MAX, 999_999_000),
+                DataTypeRange.dateTime64Max(6));
+        assertNotEquals(DataTypeRange.dateTime64Max(6), DataTypeRange.CLICKHOUSE_MAX_SUPPORTED_DATETIME64,
+                "saturation is not acceptance; conflating them splits the sorting key");
     }
 
     @Test

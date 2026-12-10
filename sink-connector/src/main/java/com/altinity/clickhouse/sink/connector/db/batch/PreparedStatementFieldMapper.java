@@ -84,6 +84,93 @@ public class PreparedStatementFieldMapper {
     }
 
     /**
+     * Whether this column is a Kafka metadata column the connector binds
+     * itself because {@code store.kafka.metadata=true}
+     * ({@code handleKafkaMetadata}, Spec 04.03 section 3.6).
+     *
+     * <p>Three conditions, each one the handler's own: the feature must be
+     * enabled; the name must be one of the {@link KafkaMetaData} columns; and
+     * the column must be present in this statement's column map with a
+     * declared type. The last one matters because the column map is what
+     * {@code handleKafkaMetadata} tests before it binds, and a null declared
+     * type makes {@code ColumnData} omit the column from the INSERT entirely.
+     * A column named like a metadata column that no enabled path will bind is
+     * NOT exempt, so it keeps failing loudly as a stale cache.</p>
+     *
+     * <p>The name comparison is EXACT, not case-insensitive, because
+     * {@code handleKafkaMetadata} looks the {@link KafkaMetaData} column up in
+     * the parameter-index map with that exact spelling: a table hand-created as
+     * {@code _TIMESTAMP} gets a placeholder from
+     * {@code QueryFormatter.isKafkaMetaDataColumn} (which is case-insensitive)
+     * that the handler then never fills, so exempting it would write NULL
+     * instead of failing. Only a column the handler provably binds is exempt.</p>
+     *
+     * @param config                 the connector configuration
+     * @param columnName             the ClickHouse column being bound
+     * @param columnNameToDataTypeMap the statement's column map
+     * @return true when {@code handleKafkaMetadata} will bind this column
+     */
+    static boolean isKafkaMetadataColumn(ClickHouseSinkConnectorConfig config, String columnName,
+                                         Map<String, String> columnNameToDataTypeMap) {
+        if (columnName == null || config == null || !config.getBoolean(
+                ClickHouseSinkConnectorConfigVariables.STORE_KAFKA_METADATA.toString())) {
+            return false;
+        }
+        if (columnNameToDataTypeMap == null || columnNameToDataTypeMap.get(columnName) == null) {
+            return false;
+        }
+        for (KafkaMetaData metaDataColumn : KafkaMetaData.values()) {
+            if (metaDataColumn.getColumn().equals(columnName)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Whether this column is the configured raw-data column the connector
+     * writes itself because {@code store.raw.data=true}
+     * ({@code handleRawDataStorage}, Spec 04.03 section 3.6).
+     *
+     * <p>The conditions are the handler's own, so the exemption and the bind
+     * can never disagree: the feature must be enabled; the column must be the
+     * one named by {@code store.raw.data.column} (an empty default matches no
+     * column); its declared type must be present and contain {@code String},
+     * which is the type the handler requires before it writes JSON into it; and
+     * it must be in this statement's column map. A raw-data column whose type
+     * the handler would refuse is not exempt, so it still fails loudly rather
+     * than being silently NULL-filled.</p>
+     *
+     * <p>The name comparison is EXACT for the same reason as
+     * {@link #isKafkaMetadataColumn}: {@code handleRawDataStorage} looks the
+     * parameter index up under the CONFIGURED spelling, so a table
+     * hand-created as {@code RAW} for {@code store.raw.data.column=raw} would
+     * leave that placeholder unset.</p>
+     *
+     * @param config                 the connector configuration
+     * @param columnName             the ClickHouse column being bound
+     * @param columnNameToDataTypeMap the statement's column map
+     * @return true when {@code handleRawDataStorage} will bind this column
+     */
+    static boolean isRawDataColumn(ClickHouseSinkConnectorConfig config, String columnName,
+                                   Map<String, String> columnNameToDataTypeMap) {
+        if (columnName == null || config == null || !config.getBoolean(
+                ClickHouseSinkConnectorConfigVariables.STORE_RAW_DATA.toString())) {
+            return false;
+        }
+        String configured = config.getString(
+                ClickHouseSinkConnectorConfigVariables.STORE_RAW_DATA_COLUMN.toString());
+        if (configured == null || configured.isEmpty() || !configured.equals(columnName)) {
+            return false;
+        }
+        if (columnNameToDataTypeMap == null) {
+            return false;
+        }
+        String declaredType = columnNameToDataTypeMap.get(columnName);
+        return declaredType != null && declaredType.contains("String");
+    }
+
+    /**
      * Whether the incoming change event actually carries this column.
      *
      * <p>A column the record does not carry is intentionally absent from the
@@ -492,6 +579,34 @@ public class PreparedStatementFieldMapper {
                     ps.setNull(index, Types.OTHER);
                     continue;
                 }
+                if (isKafkaMetadataColumn(config, colName, columnNameToDataTypeMap)
+                        || isRawDataColumn(config, colName, columnNameToDataTypeMap)) {
+                    // A column the connector itself populates, never the source
+                    // record: handleKafkaMetadata (store.kafka.metadata) and
+                    // handleRawDataStorage (store.raw.data) bind it AFTER this
+                    // loop, into the same placeholder. Absent from the record's
+                    // schema is its normal state, not a stale cache -- the guard
+                    // below used to fail every such batch forever, so a table
+                    // with the Kafka metadata columns of doc/Kafka_metadata.md
+                    // and store.kafka.metadata=true could never be written at
+                    // all (Spec 04.03 section 3.6).
+                    //
+                    // Exempt ONLY the columns an ENABLED path will actually bind:
+                    // the Kafka metadata column names come from the same
+                    // KafkaMetaData enum handleKafkaMetadata iterates and must be
+                    // spelled exactly as its map lookup spells them, and the raw
+                    // data column must be the configured column of a String type
+                    // -- the test handleRawDataStorage itself applies. So a
+                    // dropped column, a Kafka metadata column with
+                    // store.kafka.metadata=false, and a raw data column the
+                    // handler would skip all still fail loudly below.
+                    //
+                    // NULL first: a handler may legitimately bind no value at all
+                    // (a null _key sets nothing), and an unset parameter makes the
+                    // driver's addBatch() fail on a null the operator cannot read.
+                    ps.setNull(index, Types.OTHER);
+                    continue;
+                }
                 throw new StaleSchemaCacheException(String.format(
                         "Column %s is present in the ClickHouse table but absent from the "
                                 + "record's schema, and the INSERT reserved a placeholder for "
@@ -674,8 +789,8 @@ public class PreparedStatementFieldMapper {
             if (config.getBoolean(ClickHouseSinkConnectorConfigVariables.STORE_KAFKA_METADATA.toString())) {
                 if (columnNameToDataTypeMap.containsKey(metaDataColName)) {
                     if (columnNameToIndexMap != null && columnNameToIndexMap.containsKey(metaDataColName)) {
-                        TableMetaDataWriter.addKafkaMetaData(metaDataColName, record, columnNameToIndexMap.get(metaDataColName), ps,
-                                serverTimeZone);
+                        TableMetaDataWriter.addKafkaMetaData(metaDataColName, record,
+                                columnNameToIndexMap.get(metaDataColName), ps);
                     }
                 }
             }
@@ -747,7 +862,10 @@ public class PreparedStatementFieldMapper {
         // deleted_time / deleted_from_time (DateTime): DELETE and UPDATE close at the
         // event time; the open-row sentinel is used otherwise.
         // DateTime (UInt32) has no negative instants; 0 is its floor, as in ReplicationHistoryHandler.
-        long eventEpochSeconds = Math.max(0L, record.getTsSec());
+        // effectiveEventTimestampSeconds() resolves ts_sec -> ts_ms -> debezium_ts_ms: on the Kafka
+        // Connect path ts_sec is never populated, and Math.max(0L, -1) turned every validity boundary
+        // into epoch 0 (1970-01-01) with no error.
+        long eventEpochSeconds = Math.max(0L, record.effectiveEventTimestampSeconds());
         long sentinelEpochSeconds = DataTypeRange.DATETIME32_MAX_TTL;
 
         // Handle deleted_time column
@@ -766,8 +884,51 @@ public class PreparedStatementFieldMapper {
 
         // Handle operation column
         if(columnNameToDataTypeMap.containsKey(OPERATION_COLUMN) && columnNameToIndexMap.containsKey(OPERATION_COLUMN)) {
-            ps.setString(columnNameToIndexMap.get(OPERATION_COLUMN), record.getCdcOperation().getOperation());
+            ps.setString(columnNameToIndexMap.get(OPERATION_COLUMN), historyOperationCode(record));
         }
+    }
+
+    /**
+     * The single-letter code stored in {@code _operation} for one record
+     * (Spec 12.03 section 3.7: {@code 'C'}, {@code 'r'}, {@code 'U'}, {@code 'D'}).
+     *
+     * <p>{@code record.getCdcOperation().getOperation()} alone cannot answer
+     * this: {@code ClickHouseConverter} maps the snapshot {@code op = r} to
+     * {@link ClickHouseConverter.CDC_OPERATION#CREATE} together with the
+     * streamed {@code op = c} (section selection and batch grouping need
+     * both), so it reported EVERY snapshot row as {@code 'C'}. An operator
+     * could not tell a row captured by the initial snapshot from one the
+     * replica inserted, and a consumer filtering on {@code 'r'} found none
+     * (Spec 12.03 section 3.1).</p>
+     *
+     * <p>The raw envelope operation decides it. {@code op = r} binds
+     * {@code 'r'} ({@link ClickHouseConverter.CDC_OPERATION#READ}); every
+     * other operation -- {@code c}, {@code u}, {@code d}, {@code t}, and any
+     * value this connector does not recognise -- keeps the existing CDC code
+     * ({@code 'C'}, {@code 'U'}, {@code 'D'}, {@code 'T'}), so streamed rows
+     * are unchanged. A record with no raw operation at all falls back the same
+     * way. The match is case-insensitive, as every other operation comparison
+     * in this class is.</p>
+     *
+     * <p>Snapshot detection deliberately does NOT use
+     * {@code source.snapshot}: Debezium emits {@code "true"}, {@code "first"},
+     * {@code "first_in_data_collection"}, {@code "last"},
+     * {@code "last_in_data_collection"} and {@code "incremental"} there, all
+     * of which describe snapshot-phase records that carry {@code op = r} or a
+     * real {@code c}/{@code u}/{@code d}; the envelope {@code op} is the one
+     * field that says which code the row must carry.</p>
+     *
+     * @param record the record whose code is being bound
+     * @return the single-letter operation code, never null
+     */
+    static String historyOperationCode(ClickHouseStruct record) {
+        ClickHouseConverter.CDC_OPERATION cdcOperation = record.getCdcOperation();
+        String code = cdcOperation == null ? null : cdcOperation.getOperation();
+        String raw = record.getSourceOperation();
+        if (raw != null && raw.equalsIgnoreCase(ClickHouseConverter.CDC_OPERATION.READ.getOperation())) {
+            return ClickHouseConverter.CDC_OPERATION.READ.getOperation();
+        }
+        return code;
     }
 
     /**
@@ -1029,20 +1190,26 @@ public class PreparedStatementFieldMapper {
 
     /**
      * Handles raw data storage if configured.
+     *
+     * <p>The two tests are the same two {@link #isRawDataColumn} applies, so the
+     * bind-time exemption and this handler cannot disagree: a column the
+     * exemption skipped stays bound here, and a column this handler would skip
+     * is never exempted. The declared type is fetched by the CONFIGURED name and
+     * read through the null-safe {@link #isRawDataColumn}, which also fixes the
+     * NPE {@code rawDataColumnDataType.contains(...)} threw when the configured
+     * column was absent from the table: the map lookup answered null and the
+     * short-circuit never protected it.</p>
      */
     private void handleRawDataStorage(Map<String, Integer> columnNameToIndexMap,
                                        PreparedStatement ps,
                                        Struct struct,
                                        ClickHouseSinkConnectorConfig config,
                                        Map<String, String> columnNameToDataTypeMap) throws Exception {
-        if (config.getBoolean(ClickHouseSinkConnectorConfigVariables.STORE_RAW_DATA.toString())) {
-            String userProvidedColName = config.getString(ClickHouseSinkConnectorConfigVariables.STORE_RAW_DATA_COLUMN.toString());
-            String rawDataColumnDataType = columnNameToDataTypeMap.get(userProvidedColName);
-            if (columnNameToDataTypeMap.containsKey(userProvidedColName) && rawDataColumnDataType.contains("String")) {
-                if (columnNameToIndexMap.containsKey(userProvidedColName)) {
-                    TableMetaDataWriter.addRawData(struct, columnNameToIndexMap.get(userProvidedColName), ps);
-                }
-            }
+        String userProvidedColName = config.getString(
+                ClickHouseSinkConnectorConfigVariables.STORE_RAW_DATA_COLUMN.toString());
+        if (isRawDataColumn(config, userProvidedColName, columnNameToDataTypeMap)
+                && columnNameToIndexMap.containsKey(userProvidedColName)) {
+            TableMetaDataWriter.addRawData(struct, columnNameToIndexMap.get(userProvidedColName), ps);
         }
     }
 

@@ -217,7 +217,11 @@ effect.
 8. **Verify**: live `count()` after the replacements must equal the dump rows
    (plus the rows of replica-only partitions that were kept). `REPLACED_OK` /
    `REPLACED_VERIFY_FAIL` per table; a TSV report (`report_<ts>.tsv`) and a log
-   are written under `<dump-base>/patch_<stamp>/`.
+   are written under `<dump-base>/patch_<stamp>/`. The report is written from the
+   rows collected so far even when the run aborts (a query error, a Ctrl-C): a
+   canary that cannot run becomes a `CANARY_FAILED` row and fails the gate, and
+   the log handle is closed on the way out (`main()`'s `finally`), so an operator
+   always gets the per-table account of what was loaded and what is reusable.
 
 ### 3.4 What `patch` does not do
 It does not compare values table-wide (that is the checksum, spec 11.02, which

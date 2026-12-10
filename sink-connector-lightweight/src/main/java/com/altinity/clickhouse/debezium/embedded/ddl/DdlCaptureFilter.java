@@ -83,17 +83,24 @@ public final class DdlCaptureFilter {
     }
 
     /**
-     * Decides whether a {@code RENAME TABLE src TO dst} pair should be kept when
-     * {@code src} is NOT captured but {@code dst} IS captured.
+     * Whether an INCLUDE rule is in force for the database of a rename's source table.
      *
-     * <p>A pair is kept when an explicit include filter pulls {@code dst} into
-     * the captured set (for example {@code table.include.list=db1\.orders} with
-     * {@code RENAME TABLE tmp TO orders}, or {@code database.include.list=prod}
-     * with {@code RENAME TABLE staging.t TO prod.t}). When no include rule pulls
-     * {@code dst} in — e.g. pure {@code table.exclude.list=db1\.orders} with
-     * {@code RENAME TABLE orders TO orders_old} — {@code src} was explicitly
-     * excluded and never existed in ClickHouse, so the pair is dropped.</p>
+     * <p>This answers only the "is an include rule in force, rather than mere absence
+     * of an exclude rule" half of the question, and it judges the SOURCE database --
+     * it does not look at the table a rename creates. It is kept only so existing
+     * callers compile; the connector uses
+     * {@link #isRenameTargetPulledIntoInclude(String, String, Properties)}, which
+     * tests the rename TARGET itself and cannot pull in a table no include rule
+     * names.</p>
+     *
+     * @param sourceDatabase the database of the pair's source table.
+     * @param props          the connector properties.
+     * @return true when {@code table.include.list} is set, or the source database is
+     *         named by {@code database.include.list}.
+     * @deprecated use {@link #isRenameTargetPulledIntoInclude(String, String, Properties)}
+     *         with the rename target; this form cannot see the target.
      */
+    @Deprecated
     public static boolean isRenameTargetPulledIntoInclude(String sourceDatabase, Properties props) {
         String tableInclude = props.getProperty(TABLE_INCLUDE_LIST);
         if (tableInclude != null && !tableInclude.trim().isEmpty()) {
@@ -105,6 +112,54 @@ public final class DdlCaptureFilter {
             return !passes(sourceDatabase, dbInclude, props.getProperty(DATABASE_EXCLUDE_LIST));
         }
         return false;
+    }
+
+    /**
+     * Whether an INCLUDE rule actually covers the rename TARGET, which is what
+     * decides whether a {@code RENAME TABLE src TO dst} pair creates a table the
+     * connector was asked to replicate.
+     *
+     * <p>A target outside every include rule is NOT pulled in: with
+     * {@code table.include.list=db\.a}, the pair {@code RENAME TABLE db.b TO db.c}
+     * is not covered and the pair must be dropped, while
+     * {@code RENAME TABLE db.b TO db.a} is covered and must be kept. Testing
+     * merely that {@code table.include.list} is non-empty, as the older form of
+     * this decision did, keeps both and creates a table the row filter never
+     * fills.</p>
+     *
+     * <p>Only an include rule counts. Being outside an exclude list is not the
+     * same as being asked for: a rename into an excluded-only configuration is
+     * how an excluded table would reappear on the sink under a new name.</p>
+     *
+     * @param targetDatabase the SOURCE database of the rename target.
+     * @param targetTable    the SOURCE table name of the rename target.
+     * @param props          the connector properties.
+     * @return true only when an include rule names the target.
+     */
+    public static boolean isRenameTargetPulledIntoInclude(String targetDatabase, String targetTable,
+                                                           Properties props) {
+        if (targetTable != null && !targetTable.isEmpty()) {
+            String identifier = targetDatabase == null || targetDatabase.isEmpty()
+                    ? targetTable
+                    : targetDatabase + "." + targetTable;
+            if (matchesInclude(identifier, props.getProperty(TABLE_INCLUDE_LIST))) {
+                return true;
+            }
+        }
+        return targetDatabase != null && !targetDatabase.isEmpty()
+                && matchesInclude(targetDatabase, props.getProperty(DATABASE_INCLUDE_LIST));
+    }
+
+    /**
+     * Whether a non-blank include list contains at least one entry that matches
+     * {@code identifier} in full. An entry that does not compile matches nothing,
+     * the same rule {@link #passes} applies.
+     */
+    private static boolean matchesInclude(String identifier, String includeCsv) {
+        if (includeCsv == null || includeCsv.trim().isEmpty()) {
+            return false;
+        }
+        return matchesAny(compile(includeCsv), identifier);
     }
 
     private static boolean passes(String identifier, String includeCsv, String excludeCsv) {

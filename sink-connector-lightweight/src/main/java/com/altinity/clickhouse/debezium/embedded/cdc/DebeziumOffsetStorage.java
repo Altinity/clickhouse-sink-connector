@@ -68,6 +68,13 @@ public class DebeziumOffsetStorage {
     /**
      * Deletes the row with the specified offsetKey from the offset storage.
      *
+     * <p>STRICT form: this is the first half of the delete-then-insert pair that
+     * rewrites the connector's offset
+     * ({@code DebeziumJdbcStorageOperations.updateDebeziumStorageStatus}), so a
+     * failure that is reported as success would leave TWO rows for the key and a
+     * stale one that may win under {@code FINAL}. The lenient form returns
+     * normally after exhausting its retries (spec 08.01 FM-08.01-6).</p>
+     *
      * @param offsetKey The offset key.
      * @param props     Startup properties.
      * @param connection Database connection.
@@ -84,15 +91,21 @@ public class DebeziumOffsetStorage {
         String query = String.format(
                 "delete from %s where offset_key='%s'", tableName, offsetKey);
         DBMetadata dbMetadata = new DBMetadata(props);
-        dbMetadata.executeSystemQuery(connection, query);
+        dbMetadata.executeSystemQueryOrThrow(connection, query);
     }
 
     /**
      * Deletes records from the schema history table that match the offsetKey.
      *
+     * <p>STRICT form: the caller
+     * ({@code DebeziumJdbcStorageOperations.deleteSchemaHistory}) reports this as
+     * the schema history having been deleted, and a lenient failure would leave
+     * the rows in place while the operator is told they are gone.</p>
+     *
      * @param offsetKey  The offset key.
      * @param tableName  The schema history table name.
      * @param connection Database connection.
+     * @param props      connector properties.
      * @throws SQLException If a database error occurs.
      */
     public void deleteSchemaHistoryTable(String offsetKey, String tableName,
@@ -105,7 +118,7 @@ public class DebeziumOffsetStorage {
                 tableName, offsetKey);
         log.info("Deleting schema history table query: " + query);
         DBMetadata dbMetadata = new DBMetadata(props);
-        dbMetadata.executeSystemQuery(connection, query);
+        dbMetadata.executeSystemQueryOrThrow(connection, query);
     }
 
     /**

@@ -158,7 +158,7 @@ Changed:
 | javax.xml.bind:jaxb-api:2.3.1 | CDDL-1.1 | licenses/CDDL-1.1.md |
 | org.antlr:antlr4-runtime:4.13.1 | BSD-3-Clause | https://opensource.org/license/bsd-3-clause |
 | org.antlr:antlr4-runtime:4.13.2 | BSD-3-Clause | https://opensource.org/license/bsd-3-clause |
-| org.apache.avro:avro:1.9.0 | Apache-2.0 | https://www.apache.org/licenses/LICENSE-2.0.txt |
+| org.apache.avro:avro:1.11.4 | Apache-2.0 | https://www.apache.org/licenses/LICENSE-2.0.txt |
 | org.apache.commons:commons-lang3:3.12.0 | Apache-2.0 | https://www.apache.org/licenses/LICENSE-2.0.txt |
 | org.apache.httpcomponents.client5:httpclient5:5.4.4 | Apache-2.0 | https://www.apache.org/licenses/LICENSE-2.0.txt |
 | org.apache.httpcomponents.core5:httpcore5:5.3.4 | Apache-2.0 | https://www.apache.org/licenses/LICENSE-2.0.txt |

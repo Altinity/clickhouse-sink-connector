@@ -96,7 +96,10 @@ public class DebeziumConverter {
      * the source offset.
      */
     public static boolean sameZone(ZoneId a, ZoneId b) {
-        return a.equals(b) || a.getRules().equals(b.getRules());
+        // ZoneRules instances are cached per provider, so the identity check settles the common case
+        // (same id, or two ids java.time maps to one rules object) without the full transition-table
+        // comparison ZoneRules.equals performs. This runs once or twice per temporal value per row.
+        return a.equals(b) || a.getRules() == b.getRules() || a.getRules().equals(b.getRules());
     }
 
     /**

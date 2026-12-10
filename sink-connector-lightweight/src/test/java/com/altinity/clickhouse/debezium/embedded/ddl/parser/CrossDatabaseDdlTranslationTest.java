@@ -216,4 +216,144 @@ public class CrossDatabaseDdlTranslationTest {
         // DESTRUCTIVE: none -- string assertion on the translator output; no database is contacted.
         assertEquals("TRUNCATE TABLE `db1`.t", translate(service, "TRUNCATE TABLE t"));
     }
+
+    // ------------------------------------------------------------------
+    // CREATE TABLE
+    //
+    // The CREATE used to ignore the statement's own qualifier while
+    // ALTER/DROP/TRUNCATE/RENAME honoured it: `USE db1; CREATE TABLE db2.t`
+    // created db1.t, and the following `ALTER TABLE db2.t` targeted db2.t, so
+    // the ALTER failed with Code: 60 UNKNOWN_TABLE -- terminal for the stream.
+    // ------------------------------------------------------------------
+
+    @Test
+    @DisplayName("USE db1; CREATE TABLE db2.t creates db2.t, the table the following ALTER targets")
+    public void createTableKeepsExplicitDatabase() {
+        assertEquals("CREATE TABLE if not exists `db2`.t(id Int32 NOT NULL ,`_version` UInt64,"
+                        + "`is_deleted` UInt8) Engine=ReplacingMergeTree(_version,is_deleted) ORDER BY id",
+                translate("CREATE TABLE db2.t (id INT PRIMARY KEY)"));
+        // DESTRUCTIVE: none -- string assertion on the translator output; no database is contacted.
+        assertEquals("CREATE TABLE if not exists `db2`.t(id Int32 NOT NULL ,`_version` UInt64,"
+                        + "`is_deleted` UInt8) Engine=ReplacingMergeTree(_version,is_deleted) ORDER BY id",
+                translate("CREATE TABLE `db2`.t (id INT PRIMARY KEY)"));
+    }
+
+    @Test
+    @DisplayName("An unqualified CREATE TABLE falls back to the session database")
+    public void createTableUnqualifiedUsesSessionDatabase() {
+        assertEquals("CREATE TABLE if not exists `db1`.t(id Int32 NOT NULL ,`_version` UInt64,"
+                        + "`is_deleted` UInt8) Engine=ReplacingMergeTree(_version,is_deleted) ORDER BY id",
+                translate("CREATE TABLE t (id INT PRIMARY KEY)"));
+    }
+
+    @Test
+    @DisplayName("CREATE and the ALTER that follows it land in the SAME database")
+    public void createAndAlterAgreeOnTheDatabase() {
+        MySQLDDLParserService service = parser(new HashMap<>());
+        String created = translate(service, "CREATE TABLE db2.t (id INT PRIMARY KEY)");
+        String altered = translate(service, "ALTER TABLE db2.t ADD COLUMN c INT");
+        assertTrue(created.contains("`db2`.t"), created);
+        assertTrue(altered.contains("`db2`.t"), altered);
+        // Both statements name the table's OWN database; the session database
+        // is only the fallback for an unqualified name.
+        assertEquals("db2", sessionDatabaseOf(created, altered));
+    }
+
+    /** Asserts both statements name the same database and returns it, for a readable failure. */
+    private static String sessionDatabaseOf(String created, String altered) {
+        String createdDb = created.substring(created.indexOf('`') + 1, created.indexOf('`', created.indexOf('`') + 1));
+        String alteredDb = altered.substring(altered.indexOf('`') + 1, altered.indexOf('`', altered.indexOf('`') + 1));
+        assertEquals(createdDb, alteredDb, "CREATE and ALTER must target one database");
+        return createdDb;
+    }
+
+    @Test
+    @DisplayName("A dotted backticked CREATE table name is not cut at the inner dot")
+    public void createTableBacktickedNamesWithDots() {
+        assertEquals("CREATE TABLE if not exists `my.db`.`t.1`(id Int32 NOT NULL ,`_version` UInt64,"
+                        + "`is_deleted` UInt8) Engine=ReplacingMergeTree(_version,is_deleted) ORDER BY id",
+                translate("CREATE TABLE `my.db`.`t.1` (id INT PRIMARY KEY)"));
+    }
+
+    @Test
+    @DisplayName("Replication-history mode still routes a qualified CREATE to the history database")
+    public void historyModeCreateIgnoresExplicitDatabase() {
+        Map<String, String> extra = new HashMap<>();
+        extra.put(ClickHouseSinkConnectorConfigVariables.REPLICATION_HISTORY_ENABLE.toString(), "true");
+        String created = translate(parser(extra), "CREATE TABLE db2.t (id INT PRIMARY KEY)");
+        assertTrue(created.contains("`" + SESSION_DB + "`.t"),
+                "the history database is fixed by configuration: " + created);
+        // DESTRUCTIVE: none -- string assertion on the translator output; no database is contacted.
+        assertFalse(created.contains("db2"), created);
+    }
+
+    // ------------------------------------------------------------------
+    // The destination chain on an EXPLICIT qualifier (prefix / suffix /
+    // override map)
+    //
+    // The session database is resolved through prefix + schema suffix +
+    // override map by the record path. An explicit `db2.t` used to bypass the
+    // prefix and the suffix entirely, so the DDL named a database the record
+    // path never writes to: Code: 81 UNKNOWN_DATABASE, non-retryable.
+    // ------------------------------------------------------------------
+
+    @Test
+    @DisplayName("clickhouse.common.database.prefix applies to an explicit qualifier too")
+    public void prefixAppliesToExplicitDatabase() {
+        Map<String, String> extra = new HashMap<>();
+        extra.put(ClickHouseSinkConnectorConfigVariables.CLICKHOUSE_COMMON_DATABASE_PREFIX.toString(), "pre_");
+        MySQLDDLParserService service = parser(extra);
+
+        assertEquals("ALTER TABLE `pre_db2`.t ADD COLUMN IF NOT EXISTS c Nullable(Int32)",
+                translate(service, "ALTER TABLE db2.t ADD COLUMN c INT"));
+        // DESTRUCTIVE: none -- string assertions on the translator output; no database is contacted.
+        assertEquals("DROP TABLE if exists pre_db2.t", translate(service, "DROP TABLE db2.t"));
+        assertEquals("TRUNCATE TABLE `pre_db2`.t", translate(service, "TRUNCATE TABLE db2.t"));
+        assertEquals("RENAME TABLE if exists pre_db2.a to pre_db2.b",
+                translate(service, "RENAME TABLE db2.a TO db2.b"));
+        assertTrue(translate(service, "CREATE TABLE db2.t (id INT PRIMARY KEY)").contains("`pre_db2`.t"));
+    }
+
+    @Test
+    @DisplayName("An unqualified statement keeps the session database, prefix included")
+    public void prefixKeepsTheSessionDatabaseForAnUnqualifiedName() {
+        Map<String, String> extra = new HashMap<>();
+        extra.put(ClickHouseSinkConnectorConfigVariables.CLICKHOUSE_COMMON_DATABASE_PREFIX.toString(), "pre_");
+        // The session database is the name the caller already resolved, so it
+        // is used verbatim: the prefix is a property of the SOURCE name.
+        assertEquals("TRUNCATE TABLE `db1`.t", translate(parser(extra), "TRUNCATE TABLE t"));
+    }
+
+    @Test
+    @DisplayName("clickhouse.common.schema.template applies to an explicit qualifier too")
+    public void schemaSuffixAppliesToExplicitDatabase() {
+        Map<String, String> extra = new HashMap<>();
+        extra.put(ClickHouseSinkConnectorConfigVariables.CLICKHOUSE_DATABASE_SCHEMA_SUFFIX.toString(), "true");
+        extra.put(ClickHouseSinkConnectorConfigVariables.CLICKHOUSE_COMMON_SCHEMA_TEMPLATE.toString(), "_{{ schema }}");
+        assertEquals("ALTER TABLE `db2_db2`.t ADD COLUMN IF NOT EXISTS c Nullable(Int32)",
+                translate(parser(extra), "ALTER TABLE db2.t ADD COLUMN c INT"));
+    }
+
+    @Test
+    @DisplayName("clickhouse.database.override.map wins over the prefix on an explicit qualifier")
+    public void overrideMapWinsOverPrefixOnExplicitDatabase() {
+        Map<String, String> extra = new HashMap<>();
+        extra.put(ClickHouseSinkConnectorConfigVariables.CLICKHOUSE_COMMON_DATABASE_PREFIX.toString(), "pre_");
+        extra.put(ClickHouseSinkConnectorConfigVariables.CLICKHOUSE_DATABASE_OVERRIDE_MAP.toString(),
+                "pre_db2:final2");
+        assertEquals("ALTER TABLE `final2`.t ADD COLUMN IF NOT EXISTS c Nullable(Int32)",
+                translate(parser(extra), "ALTER TABLE db2.t ADD COLUMN c INT"));
+    }
+
+    @Test
+    @DisplayName("The override map still matches the RAW source name when no prefix is configured")
+    public void overrideMapMatchesTheRawSourceName() {
+        Map<String, String> extra = new HashMap<>();
+        extra.put(ClickHouseSinkConnectorConfigVariables.CLICKHOUSE_DATABASE_OVERRIDE_MAP.toString(), "db2:ch2");
+        MySQLDDLParserService service = parser(extra);
+        assertEquals("ALTER TABLE `ch2`.t ADD COLUMN IF NOT EXISTS c Nullable(Int32)",
+                translate(service, "ALTER TABLE db2.t ADD COLUMN c INT"));
+        // A RENAME side is resolved through the same chain as the statement's own database.
+        assertEquals("RENAME TABLE if exists ch2.a to ch2.b", translate(service, "RENAME TABLE db2.a TO db2.b"));
+    }
 }

@@ -66,6 +66,12 @@ LEGACY_SIGN_COLUMN = "_sign"
 # Delete-marker column names the connector has used across versions.
 DELETE_MARKER_COLUMNS = ("is_deleted", "_is_deleted", "__is_deleted")
 LOG_FILE = None
+# Writes the per-table report from the rows collected so far; set by cmd_patch once its
+# output paths exist, called by main()'s finally on ANY failure, so an aborted run still
+# leaves report_<ts>.tsv behind (spec 11.04).
+REPORT_WRITER = None
+REPORT_COLUMNS = ["schema", "table", "status", "dump_rows", "restore_rows", "canary", "partitions_replaced",
+                  "ch_only_partitions", "live_before", "live_after"]
 
 
 def log(msg: str) -> None:
@@ -468,6 +474,7 @@ def run_loader(args, restore_db: str, schema: str, table: str, table_dir: str, l
 
 def read_offset_rows(ch: ClickHouse, offset_table: str) -> list[list[str]]:
     """Every connector row of the offset store: [offset_key, offset_val, seconds since the row was written]."""
+    # ``offset_table`` is the qualified <db>.<table> the operator passes, never a bare identifier.
     return ch.rows(f"SELECT offset_key, offset_val, dateDiff('second', record_insert_ts, now()) "
                    f"FROM {offset_table} FINAL ORDER BY offset_key")
 
@@ -497,7 +504,7 @@ def connector_position_refusal(args, ch: ClickHouse):
 
 
 def column_names(ch: ClickHouse, schema: str, table: str) -> set:
-    return {r[0] for r in ch.rows(f"SELECT name FROM system.columns WHERE database='{schema}' AND table='{table}'")}
+    return {r[0] for r in ch.rows(f"SELECT name FROM system.columns WHERE database={sql_str(schema)} AND table={sql_str(table)}")}
 
 
 def canary_filter(live_columns: set) -> tuple[list[str], str]:
@@ -508,7 +515,9 @@ def canary_filter(live_columns: set) -> tuple[list[str], str]:
     live table has are named (``* EXCEPT`` of an absent column is an error). Deleted rows are not compared: a live
     marker must be 0 and a live ``_sign`` positive (the connector writes 1, and -1 only for a DELETE)."""
     markers = [c for c in DELETE_MARKER_COLUMNS if c in live_columns]
-    exclude = ["_version"] + markers
+    # _version only when the live table has it: a pre-created ReplacingMergeTree
+    # (auto.create.tables: false) need not, and * EXCEPT of an absent column is an error.
+    exclude = [c for c in ("_version",) if c in live_columns] + markers
     conditions = [f"{q(c)} = 0" for c in markers]
     if LEGACY_SIGN_COLUMN in live_columns:
         exclude.append(LEGACY_SIGN_COLUMN)
@@ -531,7 +540,7 @@ def canary_ratio(ch: ClickHouse, schema: str, restore_db: str, table: str, sorti
 
 
 def cmd_patch(args) -> int:
-    global LOG_FILE
+    global LOG_FILE, REPORT_WRITER
     # the loader refuses a run without a zone; refuse here first, before anything is written (spec 11.02 section 3.2)
     if args.source_timezone is None:
         sys.exit("--source_timezone is required: pass the IANA time zone the connector interprets MySQL DATETIME values in "
@@ -563,6 +572,16 @@ def cmd_patch(args) -> int:
         log(f"canary list: {args.canary_list} ({len(canary)} tables)")
     table_re = re.compile(args.tables)
     report: list[list[str]] = []
+
+    def write_report():
+        """Write the per-table report rows collected so far (main() calls this on an abort too)."""
+        with open(report_path, "w") as f:
+            f.write("\t".join(REPORT_COLUMNS) + "\n")
+            f.write("".join("\t".join((r + [""] * len(REPORT_COLUMNS))[:len(REPORT_COLUMNS)]) + "\n" for r in report))
+
+    # main()'s finally writes the rows collected so far on ANY failure, so a query
+    # error still leaves the operator the per-table account (spec 11.04).
+    REPORT_WRITER = write_report
     drift_sql = [f"-- schema drift found by ch-mysql-resync {ts}: MySQL-only columns. REVIEW the suggested types, apply, re-run for these tables."]
     drop_sql = [f"-- ClickHouse-only partitions/tables found by ch-mysql-resync {ts}.",
                 "-- DESTRUCTIVE: every statement below removes data that exists in ClickHouse but NOT in the MySQL dump",
@@ -591,7 +610,7 @@ def cmd_patch(args) -> int:
         all_tables = dump_tables(dump_dir, schema)
         tables = [t for t in all_tables if table_re.search(t)]
         log(f"== {schema}: {len(tables)}/{len(all_tables)} tables selected from {dump_dir}")
-        live = {r[0]: r for r in ch.rows(f"SELECT name, engine, partition_key, sorting_key, total_rows FROM system.tables WHERE database = '{schema}'")}
+        live = {r[0]: r for r in ch.rows(f"SELECT name, engine, partition_key, sorting_key, total_rows FROM system.tables WHERE database = {sql_str(schema)}")}
         for t in sorted(set(live) - set(all_tables)):
             if live[t][1] != "View":
                 # DESTRUCTIVE: emitted as a COMMENTED-OUT statement in the drop file only; this tool never executes a
@@ -602,7 +621,7 @@ def cmd_patch(args) -> int:
         # Existing tables of the scratch database with their comments: the scratch marker (scratch_marker) proves a
         # table there is a scratch copy made by this tool, and for --skip-load which dump it was loaded from.
         scratch = {r[0]: (r[1] if len(r) > 1 else "")
-                   for r in ch.rows(f"SELECT name, comment FROM system.tables WHERE database = '{restore_db}'")}
+                   for r in ch.rows(f"SELECT name, comment FROM system.tables WHERE database = {sql_str(restore_db)}")}
 
         todo, signed = [], set()
         for t in tables:
@@ -615,7 +634,7 @@ def cmd_patch(args) -> int:
                 log(f"   {schema}.{t}: engine {live[t][1]} -> skipped")
                 continue
             mcols = parse_mysql_ddl(open(os.path.join(dump_dir, f"{schema}@{t}.sql"), encoding="utf-8", errors="replace").read())
-            ccols = {r[0]: r[1] for r in ch.rows(f"SELECT name, default_kind FROM system.columns WHERE database='{schema}' AND table='{t}' ORDER BY position")}
+            ccols = {r[0]: r[1] for r in ch.rows(f"SELECT name, default_kind FROM system.columns WHERE database={sql_str(schema)} AND table={sql_str(t)} ORDER BY position")}
             history = sorted(HISTORY_COLUMNS & (set(ccols) - {c[0] for c in mcols}))
             if history:
                 report.append([schema, t, "SCD2_REFUSED", ",".join(history)])
@@ -703,7 +722,15 @@ def cmd_patch(args) -> int:
                 ch.write(f"ALTER TABLE {q(restore_db)}.{q(t)} MODIFY COMMENT {sql_str(scratch_marker(schema, t, args.stamp, dump_rows[t]))}")
             ratio = ""
             if f"{schema}.{t}" in canary:
-                res = canary_ratio(ch, schema, restore_db, t, live[t][3])
+                try:
+                    res = canary_ratio(ch, schema, restore_db, t, live[t][3])
+                except Exception as error:
+                    # Fail CLOSED: a canary comparison that could not run is not evidence of agreement. Letting the
+                    # exception escape aborted the whole run before the report was written (no report_<ts>.tsv).
+                    canary_below.append(f"{schema}.{t} CANARY_FAILED: {error}")
+                    log(f"   !! canary {schema}.{t}: comparison failed ({error}) -> the canary gate fails")
+                    report.append([schema, t, "CANARY_FAILED", str(dump_rows[t]), str(rcount)])
+                    continue
                 if res:
                     same, n = res
                     canary_evaluated += 1
@@ -764,7 +791,7 @@ def cmd_patch(args) -> int:
     # ---------------------------------------------------------------- phase 2: replace, list replica-only partitions, verify
     for schema, restore_db, t, live_row, drows in ready:
         partitioned = live_row[2] != ""
-        lparts = {r[0]: int(r[1]) for r in ch.rows(f"SELECT partition_id, sum(rows) FROM system.parts WHERE database='{schema}' AND table='{t}' AND active GROUP BY partition_id")}
+        lparts = {r[0]: int(r[1]) for r in ch.rows(f"SELECT partition_id, sum(rows) FROM system.parts WHERE database={sql_str(schema)} AND table={sql_str(t)} AND active GROUP BY partition_id")}
         before = sum(lparts.values())
         if not args.apply and not args.skip_load:
             # The REPLACE plan is derived from the scratch table's partitions, which only exist after a real load:
@@ -773,7 +800,7 @@ def cmd_patch(args) -> int:
                 f"(REPLACE plan is computed from the scratch table after the load; use --skip-load on a loaded scratch table for the exact plan)")
             set_status(schema, t, "DRY_RUN", ["n/a", "n/a", str(before), ""])
             continue
-        rparts = {r[0]: int(r[1]) for r in ch.rows(f"SELECT partition_id, sum(rows) FROM system.parts WHERE database='{restore_db}' AND table='{t}' AND active GROUP BY partition_id")}
+        rparts = {r[0]: int(r[1]) for r in ch.rows(f"SELECT partition_id, sum(rows) FROM system.parts WHERE database={sql_str(restore_db)} AND table={sql_str(t)} AND active GROUP BY partition_id")}
         stmts, ch_only = plan_replace(schema, t, restore_db, partitioned, rparts, lparts)
         for s in stmts:
             ch.write(s)
@@ -793,10 +820,7 @@ def cmd_patch(args) -> int:
         log(f"   {schema}.{t}: {status} partitions_replaced={len(stmts)} ch_only_partitions={len(ch_only)} before={before} after={after} dump_rows={drows}")
         set_status(schema, t, status, [str(len(stmts)), str(len(ch_only)), str(before), str(after)])
 
-    columns = ["schema", "table", "status", "dump_rows", "restore_rows", "canary", "partitions_replaced", "ch_only_partitions", "live_before", "live_after"]
-    with open(report_path, "w") as f:
-        f.write("\t".join(columns) + "\n")
-        f.write("".join("\t".join((r + [""] * len(columns))[:len(columns)]) + "\n" for r in report))
+    write_report()
     open(drift_path, "w").write("\n".join(drift_sql) + "\n")
     open(drop_path, "w").write("\n".join(drop_sql) + "\n")
     counts = {}
@@ -816,6 +840,9 @@ def cmd_patch(args) -> int:
             "start the connector, then re-run the checksum job.")
     LOG_FILE.close()
     LOG_FILE = None
+    # The normal return tears the writer down as well: a cmd_patch entered without
+    # main() (an in-process caller) must not leave an armed writer for the next call.
+    REPORT_WRITER = None
     return 1 if failed else 0
 
 
@@ -944,7 +971,21 @@ def main(argv=None) -> int:
     r.set_defaults(func=cmd_rewind_sql)
 
     args = ap.parse_args(argv)
-    return args.func(args)
+    try:
+        return args.func(args)
+    finally:
+        # A failure inside cmd_patch (a query error, a Ctrl-C) must still leave the
+        # operator the per-table account of what was loaded and what is reusable, so
+        # the report rows collected so far are written and the log handle closed here.
+        # REPORT_WRITER is None until cmd_patch has set its paths up, and is cleared
+        # once this finally has run it.
+        global REPORT_WRITER, LOG_FILE
+        if REPORT_WRITER is not None:
+            REPORT_WRITER()
+            REPORT_WRITER = None
+        if LOG_FILE is not None:
+            LOG_FILE.close()
+            LOG_FILE = None
 
 
 if __name__ == "__main__":

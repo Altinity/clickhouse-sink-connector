@@ -121,7 +121,12 @@ Sorting key `(server_id, logfile, position, sequence, _time)`:
   `ClickHouseBatchWriter.persistRecords`), before any data-table write, on a
   `DbWriter` obtained for `<history db>.<history table>` — gated on
   `enable` alone, so in mode 3 as well. The whole batch is inserted with one
-  `input()` INSERT and `executeBatch()`. A failure propagates: the batch is
+  `input()` INSERT and `executeBatch()`. The returned `int[]` is inspected by
+  `PreparedStatementExecutor.failOnExecuteFailed` (spec 03.06 §3.2, FM-03.06-4):
+  a driver may report a failed statement in that array instead of throwing, and
+  a discarded answer let the caller treat the audit row as written. Any
+  `Statement.EXECUTE_FAILED` entry throws an `SQLException` naming the failed
+  count and the statement. A failure propagates: the batch is
   not acknowledged and is retried (10.02), so **an audit-table failure stops
   data replication in mode 2** — by design of the ordering, and the
   correct behaviour for mode 3 where the audit table is the replica.
@@ -189,6 +194,7 @@ table receives the same coordinates again — collapsed by `FINAL` (§3.2).
 - `BinLogHistoryTest.timeColumnBindsTheInstantAsEpochTextForEveryZoneCombination()`, `timeColumnKeepsTheSecondOccurrenceOfAnOverlapHour()`, `timeColumnBindsDigitsInTheSecondBeforeTheEpoch()`, `timeColumnIgnoresEmptyZoneNames()` — T1: the bound `_time` is the epoch text of `ts_ms` for equal and different source/server zones, for an overlap-hour instant and for empty zone names.
 - `DebeziumConverterTest.instantEpochTextRendersTheInstantUnchanged()`, `instantEpochTextBindsDigitsInTheSecondBeforeTheEpoch()` — T1 helper contract, including the digits fallback in the unbindable second.
 - `specs/lean/HistoryTimeInstant.lean`, `specs/dafny/HistoryTimeInstant.dfy`, `specs/tla/HistoryTimeInstant.tla` (with `.cfg`), `specs/hypothesis/test_history_time_instant.py` — T1 checked four ways over one model of `instantEpochText`. Lean and Dafny prove, for every integer `ts_ms`, that the epoch text is read back exactly (six fraction digits hold a millisecond instant without truncation), that the digits fallback fires exactly for `-1000 < ts_ms < 0` and is exact there, that the UTC digits the old code bound are read `offset` late in a zone of fixed offset (18000 s in `America/Chicago` summer, 21600 s in winter), and that the second occurrence of a fall-back hour is not storable as digits but is as epoch text. TLC checks the same invariants exhaustively for every millisecond from -2200 to 2200 and for four zones on a coarse clock (it proves only inside those bounds). The Hypothesis file is a model of the Java, not the Java: it is pinned to the values `DebeziumConverterTest` asserts and takes zone transitions from the system tz database. Run: `lean specs/lean/HistoryTimeInstant.lean`; `dafny verify specs/dafny/HistoryTimeInstant.dfy`; `java -cp tla2tools.jar tlc2.TLC -config specs/tla/HistoryTimeInstant.cfg specs/tla/HistoryTimeInstant.tla`; `pytest specs/hypothesis`. The Lean file uses core only and builds with Lean 4.34.1 (it is not part of `formal_specs/lean`, whose toolchain is pinned separately).
+- `BinLogHistoryBatchResultTest.executeFailedEntryThrows()`, `BinLogHistoryBatchResultTest.oneFailedEntryAmongSuccessesThrows()`, `BinLogHistoryBatchResultTest.allSuccessCompletes()`, `BinLogHistoryBatchResultTest.nullAnswerCompletes()`, `BinLogHistoryBatchResultTest.messageCountsTheFailures()` — §3.4: every entry of the driver's `executeBatch()` answer is checked; an `EXECUTE_FAILED` entry throws, naming the count and the statement, and an absent answer is nothing to check.
 - `BinLogHistoryIT.testBinLogHistory()` — end to end in mode 2: the table exists with exactly 19 columns of the expected names, `ddl != ''` rows exist for replayed DDL, `_operation = 'DELETE'` rows exist under `FINAL` for a source DELETE (its `_time`-equals-`ts_sec` check is present but not invoked).
 - `ReplicationLogOnlyIT.testReplicationLogOnlyWritesToBinlogHistoryOnly()` — §3.4 in mode 3: rows are written to the audit table while the data table stays empty.
 - `DBMetadataRetryClassificationTest.testTableAlreadyExistsIsNotRetryable()` — `TABLE_ALREADY_EXISTS` / `DATABASE_ALREADY_EXISTS` on the history database are permanent, not retried.

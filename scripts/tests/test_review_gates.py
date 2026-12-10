@@ -204,23 +204,54 @@ class DestructiveGateTest(GateTestCase):
         findings = self.run_gate("destructive", f"purge\n\n{TRAILER_KEY}: sites=2; result=pass")
         self.assertEqual(len(findings), 1)
 
-    # A commit published before 642b448058 refined the counter attested the count
-    # that counter produced. A ConfigMap line whose only destructive word sits in
-    # the embedded file's comment was a site then and is not one now, so the
-    # refinement must not invalidate the commit: the release PR of a published
-    # line must not be blocked by a rule that improved after the fact.
+    # The counter was refined once, at a known commit: a ConfigMap line whose
+    # only destructive word sits in the embedded file's comment was a site
+    # before it and is not one now. The allowance is scoped to commits the
+    # refined counter never scored, so it cannot attest a count no counter of
+    # the commit's own time produced. A ConfigMap line stands in here because
+    # it is the one shape the two counters disagree on.
     CONFIGMAP = ('  config.yml: "# connector settings\\nname: \\"company-1\\"\\n'
                  '# the connector ignores drop and truncate events\\n"\n')
+
+    def run_gate_at(self, message, refined):
+        head = self.repo.snapshot(message)
+        findings, _ = rg.run_gates(self.repo.root, self.base, head, ["destructive"],
+                                   legacy_refined=refined)
+        return findings
+
+    def snapshot_refinement(self):
+        """A commit standing in for the counter refinement; it adds no site."""
+        return self.repo.snapshot("refine the counter")
 
     def test_configmap_comment_was_a_site_to_the_old_counter_only(self):
         added = {"k8s/connector-configmap.yaml": [(1, self.CONFIGMAP.rstrip("\n"))]}
         self.assertEqual(len(rg.destructive_sites(added)), 0)
         self.assertEqual(len(rg.destructive_sites(added, legacy=True)), 1)
 
-    def test_commit_may_attest_the_count_its_own_counter_produced(self):
+    def test_commit_before_the_refinement_may_attest_the_legacy_count(self):
         self.repo.write("tool/a.py", self.WARN + 'cur.execute("DROP TABLE a_tmp")\n')
         self.repo.write("k8s/connector-configmap.yaml", self.CONFIGMAP)
-        findings = self.run_gate("destructive", f"embed config\n\n{TRAILER_KEY}: sites=2; result=pass")
+        # The commit under test is recorded BEFORE the refinement, so the older
+        # counter scored it and its count is correct: sites=2 (1 + the ConfigMap).
+        self.repo.snapshot(f"embed config\n\n{TRAILER_KEY}: sites=2; result=pass")
+        refined = self.snapshot_refinement()
+        self.repo.write("tool/b.py", "x = 1\n")
+        findings = self.run_gate_at("after the refinement", refined)
+        self.assertEqual(findings, [])
+
+    def test_commit_after_the_refinement_attesting_only_the_legacy_count_is_rejected(self):
+        defined = self.snapshot_refinement()
+        self.repo.write("tool/a.py", self.WARN + 'cur.execute("DROP TABLE a_tmp")\n')
+        self.repo.write("k8s/connector-configmap.yaml", self.CONFIGMAP)
+        findings = self.run_gate_at(f"embed config\n\n{TRAILER_KEY}: sites=2; result=pass", defined)
+        self.assertEqual(len(findings), 1, [f.message for f in findings])
+        self.assertIn("sites=1", findings[0].message)
+
+    def test_commit_after_the_refinement_attesting_the_current_count_passes(self):
+        defined = self.snapshot_refinement()
+        self.repo.write("tool/a.py", self.WARN + 'cur.execute("DROP TABLE a_tmp")\n')
+        self.repo.write("k8s/connector-configmap.yaml", self.CONFIGMAP)
+        findings = self.run_gate_at(f"embed config\n\n{TRAILER_KEY}: sites=1; result=pass", defined)
         self.assertEqual(findings, [])
 
     def test_a_count_neither_counter_produces_is_still_reported(self):

@@ -145,17 +145,33 @@ def datetime_bounds(options):
 
 
 def saturation_floor(utc_bounds, zone):
-    """Start of the saturated last day of the range (spec 11.02 section 3.4):
-    the first instant of the UTC calendar day that holds the upper bound
-    (``2299-12-31 00:00:00`` UTC for the default range), rendered as a wall
-    clock of ``zone`` like the bounds themselves (``shift_datetime_bounds()``)
-    and never above the upper bound in that zone.
+    """Start of the saturated last day of the range (spec 11.02 section 3.4), or
+    None when the range must not be saturated.
 
-    Every value from this instant on renders as the upper bound on both sides,
-    so the representations of an out-of-range source value compare equal: the
-    connector stores ``2299-12-31 23:59:59.000000`` at every scale, and a bulk
-    load stores the source's own time of day on ``2299-12-31``
-    (``00:00:00``, ``05:59:00``, ...).
+    Saturation exists for the DEFAULT upper bound, ``2299-12-31 23:59:59``: it is
+    an end-of-day sentinel standing for "everything the connector had to clamp",
+    and the bulk load stores the source's own time of day on that last day
+    (``00:00:00``, ``05:59:00``, ...). Collapsing that whole day to one value is
+    therefore correct there, and it is what makes the two representations of an
+    out-of-range source value compare equal.
+
+    Any other upper bound -- a user ``--max_datetime_value`` such as
+    ``2024-06-01 12:00:00`` -- is a real instant in the middle of a day. Values
+    earlier on that day are ordinary, in-range, distinguishable source values:
+    collapsing them would make ``01:00:00`` and ``11:00:00`` hash identically (a
+    false equal). Such a bound is not saturated at all: the caller clamps
+    strictly at ``max_value`` (``saturate_from=None``), which clamps only the
+    values at or past the bound itself.
+
+    A bound at exactly midnight UTC keeps its saturation, but only from that
+    instant: values on the days before it are ordinary source values, and a west
+    zone renders the bound on the previous calendar day, so the floor is the
+    bound itself rendered in the zone, never the start of an earlier UTC day.
+
+    The floor is the first instant of the UTC calendar day of the end-of-day
+    sentinel (``2299-12-31 00:00:00`` UTC for the default range), rendered as a
+    wall clock of ``zone`` like the bounds themselves (``shift_datetime_bounds()``)
+    and never above the upper bound in that zone.
 
     The connector's stored saturated value is ONE value, never a per-scale one.
     A saturated value is part of the row's ReplacingMergeTree sorting key, so a
@@ -165,7 +181,19 @@ def saturation_floor(utc_bounds, zone):
     Sink-connector 2.11.1 briefly stored ``.999999`` at scale 6; the tolerance
     that used to be written here is what let that pass unnoticed.
     """
-    utc_floor = utc_bounds[1][:10] + " 00:00:00.000000"
+    upper = utc_bounds[1]
+    if upper == upper[:10] + " 23:59:59.000000":
+        # The end-of-day sentinel: every value on the last UTC day was out of range.
+        utc_floor = upper[:10] + " 00:00:00.000000"
+    elif upper == upper[:10] + " 00:00:00.000000":
+        # A bound at exactly midnight UTC: a west zone renders it on the previous
+        # calendar day, so the saturated day is the UTC day it starts, never earlier.
+        utc_floor = upper
+    else:
+        # A real instant in the middle of a day (e.g. 2024-06-01 12:00:00): values
+        # earlier on that day are ordinary in-range source values, so nothing is
+        # saturated and the caller clamps strictly at max_value.
+        return None
     (floor,) = shift_datetime_bounds((utc_floor,), zone)
     (_, upper) = shift_datetime_bounds(utc_bounds, zone)
     return min(floor, upper)
@@ -333,7 +361,7 @@ def resolve_source_zone(explicit, option_name="--source_timezone"):
     return explicit, "flag"
 
 
-def get_unix_timezone_from_mysql_timezone(timezone, source_timezone=None):
+def get_unix_timezone_from_mysql_timezone(timezone, source_timezone=None, dump_utc=False):
     """IANA zone name of a dump's TIMESTAMP text, decided without any implicit zone (Spec 13.04 section 3.9).
 
     A recorded MySQL time_zone value maps deterministically: '+00:00' (and '-00:00') is 'UTC'; another whole-hour
@@ -341,8 +369,16 @@ def get_unix_timezone_from_mysql_timezone(timezone, source_timezone=None):
     zone that happens to have that offset today, whose DST would shift part of the year; a named zone known to zoneinfo
     is used as is. A valid offset no IANA name represents (e.g. '+05:30') raises, as does a value out of MySQL's range
     or naming no zone. A dump that records no zone (None, empty, SYSTEM) takes source_timezone (--source_timezone),
-    which must pass validate_timezone; without it the load is refused. When both are given they must name the same zone.
-    Nothing falls back to UTC.
+    which must pass validate_timezone; without it the load is refused. Nothing falls back to UTC.
+
+    ``--source_timezone`` is the CONNECTOR's zone (``database.connectionTimeZone``), which is the zone a zone-less
+    DATETIME wall clock belongs to. It is NOT necessarily the zone of the dump's TIMESTAMP text: a MySQL Shell dump
+    runs its sessions with ``SET TIME_ZONE = '+00:00'`` (``tzUtc: true``, the default) whatever the connector's zone
+    is, so a non-UTC connector against a ``tzUtc`` dump is the normal case, not a contradiction. ``dump_utc`` says
+    the zone came from the ``tzUtc: true`` metadata (the dump is a UTC dump by construction), and then the recorded
+    zone is returned without the equality check. For a dump that merely RECORDS a zone (mydumper's
+    ``SET TIME_ZONE``), a disagreeing flag still raises: one of the two is then wrong, and loading either way shifts
+    every TIMESTAMP.
     """
     if source_timezone is not None:
         validate_timezone(source_timezone, '--source_timezone')
@@ -354,7 +390,7 @@ def get_unix_timezone_from_mysql_timezone(timezone, source_timezone=None):
                 f"loaded. Pass --source_timezone with the zone the source MySQL server stored them in (the connector's "
                 f"database.connectionTimeZone), for example --source_timezone America/Chicago.")
         return source_timezone
-    if source_timezone is not None and source_timezone != recorded:
+    if source_timezone is not None and source_timezone != recorded and not dump_utc:
         raise ValueError(
             f"--source_timezone {source_timezone} does not match the time zone the dump records ({recorded}). "
             f"The dump's TIMESTAMP values are in {recorded}: drop --source_timezone to load them in that zone.")

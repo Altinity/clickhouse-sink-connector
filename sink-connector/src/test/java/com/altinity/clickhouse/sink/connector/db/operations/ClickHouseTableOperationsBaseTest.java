@@ -6,6 +6,7 @@ import com.altinity.clickhouse.sink.connector.ClickHouseSinkConnectorConfigVaria
 import com.altinity.clickhouse.sink.connector.converters.ClickHouseDataTypeMapper;
 import com.altinity.clickhouse.sink.connector.db.operations.ClickHouseTableOperationsBase;
 import io.debezium.time.MicroTimestamp;
+import io.debezium.time.NanoTimestamp;
 import io.debezium.time.Timestamp;
 import io.debezium.time.ZonedTimestamp;
 import org.apache.kafka.connect.data.Decimal;
@@ -110,6 +111,30 @@ public class ClickHouseTableOperationsBaseTest {
         }
     }
 
+    /**
+     * A NanoTimestamp bound into an auto-created column must land on DateTime64(9, zone), the type the
+     * DDL path declares. A bare DateTime64 is scale 3, so the six sub-millisecond digits the bind
+     * writes were dropped silently, and the range policy then believed the column accepted scale 6.
+     */
+    @Test
+    public void nanoTimestampDeclaresScaleNineWithTheConfiguredZoneTest() {
+        Field[] fields = new Field[]{
+                new Field("nano", 0, SchemaBuilder.type(Schema.Type.INT64)
+                        .name(NanoTimestamp.SCHEMA_NAME).build()),
+                new Field("nano_null", 1, SchemaBuilder.type(Schema.Type.INT64)
+                        .name(NanoTimestamp.SCHEMA_NAME).optional().build()),
+        };
+
+        Map<String, String> props = new HashMap<>();
+        props.put(ClickHouseSinkConnectorConfigVariables.CLICKHOUSE_DATETIME_TIMEZONE.toString(), "America/Chicago");
+        props.put(ClickHouseSinkConnectorConfigVariables.SOURCE_DATETIME_TIMEZONE.toString(), "America/Chicago");
+        Map<String, String> result = new ClickHouseTableOperationsBase().getColumnNameToCHDataTypeMapping(fields,
+                new ClickHouseSinkConnectorConfig(ZoneFixtures.withZones(props)));
+
+        Assert.assertEquals("DateTime64(9, 'America/Chicago')", result.get("nano"));
+        Assert.assertEquals("Nullable(DateTime64(9, 'America/Chicago'))", result.get("nano_null"));
+    }
+
     private static Field sourceTyped(String name, int index, SchemaBuilder builder,
                                      String sourceType, Integer length) {
         builder.parameter(ClickHouseDataTypeMapper.DEBEZIUM_SOURCE_COLUMN_TYPE_PARAM, sourceType);
@@ -201,5 +226,35 @@ public class ClickHouseTableOperationsBaseTest {
                 .parameter(ClickHouseDataTypeMapper.DEBEZIUM_SOURCE_COLUMN_TYPE_PARAM,
                         sourceColumnType)
                 .build());
+    }
+
+    /**
+     * An INT64 field whose schema carries NO logical name must not throw.
+     *
+     * <p>The DateTime64 branch compares the schema name against the Debezium
+     * temporal logical types. Written as {@code f.schema().name().equalsIgnoreCase(...)}
+     * a null name threw NPE for every unnamed INT64 -- that is, for an ordinary
+     * BIGINT -- where the mapping must simply fall through and declare
+     * {@code Int64}.</p>
+     */
+    @Test
+    public void unnamedInt64FieldIsMappedWithoutNpe() {
+        Field[] fields = new Field[]{
+                new Field("plain_bigint", 0, SchemaBuilder.type(Schema.Type.INT64).build()),
+                new Field("plain_bigint_null", 1,
+                        SchemaBuilder.type(Schema.Type.INT64).optional().build()),
+                // A string field with no logical name exercises the ZonedTimestamp
+                // comparison of the same branch.
+                new Field("plain_string", 2, SchemaBuilder.type(Schema.Type.STRING).build()),
+        };
+
+        Map<String, String> result = new ClickHouseTableOperationsBase()
+                .getColumnNameToCHDataTypeMapping(fields,
+                        new ClickHouseSinkConnectorConfig(ZoneFixtures.withZones(new HashMap<>())));
+
+        Assert.assertEquals("an unnamed INT64 is a plain Int64, not a DateTime64",
+                "Int64", result.get("plain_bigint"));
+        Assert.assertEquals("Nullable(Int64)", result.get("plain_bigint_null"));
+        Assert.assertEquals("String", result.get("plain_string"));
     }
 }

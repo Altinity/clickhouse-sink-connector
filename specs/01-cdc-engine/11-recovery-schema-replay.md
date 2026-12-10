@@ -80,7 +80,7 @@ missing checkpoint, timeout, or unexpected error is a failed test.
   current-schema snapshot alone must not be described as reconstruction of
   lost history. Any already-skipped interval requires separate reconciliation.
 - RTO: no production recovery-time claim. The fixture and each engine run have
-  hard wall limits and run only inside the bounded boxcar sandbox.
+  hard wall limits and run only inside an isolated throwaway sandbox.
 
 ## 6. Cost
 

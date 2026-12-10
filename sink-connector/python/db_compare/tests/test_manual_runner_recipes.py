@@ -160,7 +160,7 @@ class TestNoWc(unittest.TestCase):
                                   patch.object(module, "resolve_credentials_from_config", return_value=("u", "p")),
                                   patch.object(module, "get_connection", return_value=MagicMock()))
         self.assertEqual(code, 0, logs)
-        self.assertEqual([call.args[:2] for call in calculate.call_args_list], [("orders", None)])
+        self.assertEqual([call.args[:1] for call in calculate.call_args_list], [("orders",)])
 
     def test_legacy_clickhouse_count(self):
         self.check_clickhouse_count(lcc)
@@ -240,7 +240,8 @@ class TestClickHouseCount(unittest.TestCase):
         def execute_sql(conn, sql):
             executed.append(sql)
             if "from system.parts" in sql:
-                # what the server returns for match(partition,'None') or for 'p.*'
+                # what the server returns for match(partition,'None') or for 'p.*':
+                # distinct partition_id values, a String in every ClickHouse version
                 return ([("202609",), ("202610",)], 2) if overrides.get("include_partitions_regex") else ([], 0)
             if "from system.columns" in sql:
                 # (name, type, 0, 0, is_in_partition_key, is_in_sorting_key): dt is in both keys
@@ -249,15 +250,15 @@ class TestClickHouseCount(unittest.TestCase):
                 return ([("ReplacingMergeTree(_version, is_deleted) ORDER BY dt",)], 1)
             if "from system.tables" in sql:
                 return ([("toYYYYMM(dt)",)], 1)
-            if "'202609'" in sql:
+            if "202609" in sql:
                 return ([(10,)], 1)
-            if "'202610'" in sql:
+            if "202610" in sql:
                 return ([(20,)], 1)
             return ([(42,)], 1)
         with patch.object(module, "get_connection", return_value=MagicMock()), \
                 patch.object(module, "execute_sql", side_effect=execute_sql), \
                 unittest.TestCase().assertLogs(level="INFO") as logs:
-            module.calculate_table_count("orders", partition_key, "u", "p")
+            module.calculate_table_count("orders", "u", "p")
         return logs.output, executed
 
     def check(self, module):
@@ -266,7 +267,8 @@ class TestClickHouseCount(unittest.TestCase):
         self.assertFalse(any("'None'" in sql for sql in executed), executed)
         logs, executed = self.count(module, "toYYYYMM(dt)", include_partitions_regex="p.*", where="x > 0")
         self.assertIn("INFO:root:Count for table shop.orders = 30", logs)
-        self.assertTrue(any("toYYYYMM(dt) = '202609'" in sql and "and (x > 0)" in sql for sql in executed), executed)
+        self.assertTrue(any("and _partition_id = '202609' and (x > 0)" in sql for sql in executed), executed)
+        self.assertFalse(any("toYYYYMM(dt) =" in sql for sql in executed), executed)
         # --no_wc passes no partition key; it is read when a partition regex needs it
         logs, executed = self.count(module, None, include_partitions_regex="p.*")
         self.assertIn("INFO:root:Count for table shop.orders = 30", logs)

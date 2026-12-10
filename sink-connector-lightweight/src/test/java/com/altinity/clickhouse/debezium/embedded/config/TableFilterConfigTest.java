@@ -70,7 +70,7 @@ class TableFilterConfigTest {
 
     @Test
     void absentBlankAndOtherIncludesAreUnchanged() {
-        for (String include : new String[] {null, "", " ", "app\\..*", "(?s).*", ".*,app\\.kept"}) {
+        for (String include : new String[] {null, "", " ", "app\\..*", "(?s)app\\..*", ".*,app\\.kept"}) {
             Properties props = filters(include, "app\\.blocked");
             Properties before = (Properties) props.clone();
             assertFalse(TableFilterConfig.removeRedundantInclude(props, INCLUDE, EXCLUDE));
@@ -103,5 +103,70 @@ class TableFilterConfigTest {
         assertEquals(normalized, props);
         assertEquals("app", props.getProperty("database.include.list"));
         assertEquals("unchanged", props.getProperty("offset.storage"));
+    }
+
+    /**
+     * The universal include has more than one spelling, and every one of them has
+     * to be recognized, or the operator's exclusion cannot be used at all.
+     *
+     * <p>{@code .*\..*} is the common one: the filter is matched against
+     * {@code database.table}, so operators write the qualified form. An inline
+     * flag and the anchored forms are the same pattern spelled differently. Before
+     * this, only the bare {@code .*} was normalized, so Debezium still refused the
+     * start for the include/exclude conflict.</p>
+     */
+    @Test
+    void everyUniversalIncludeSpellingIsNormalized() {
+        String[] universal = {
+                ".*", " .*\t", "\n.* ", ".*\\..*", " .*\\..* ", "(?i).*", "(?i).*\\..*", "^.*$",
+                "^.*\\..*$", "(?i)^.*$", "(?i)^.*\\..*$",
+                // Dot-matches-everything and case folding are both no-ops for these bodies.
+                "(?s).*", "(?s).*\\..*", "(?s)(?i).*", "(?i)(?s)^.*$",
+        };
+        for (String include : universal) {
+            Properties props = filters(include, "app\\.blocked");
+            assertTrue(TableFilterConfig.removeRedundantInclude(props, INCLUDE, EXCLUDE),
+                    "universal include must be removed: '" + include + "'");
+            assertNull(props.getProperty(INCLUDE), "include removed: '" + include + "'");
+            assertEquals("app\\.blocked", props.getProperty(EXCLUDE),
+                    "the exclusion is never touched: '" + include + "'");
+            assertTrue(exclusionErrors(props).isEmpty(),
+                    "Debezium must accept the normalized pair: '" + include + "'");
+        }
+    }
+
+    /**
+     * The no-broadening rule still holds for anything that is not universal: a
+     * recognized pattern set is never a licence to drop a restrictive include.
+     */
+    @Test
+    void nonUniversalIncludesAreStillPreserved() {
+        String[] restrictive = {
+                "app\\..*", ".*\\..*x", "(?i)app\\..*", "^app\\.orders$", "db\\..*,app\\..*",
+                "app\\.orders", ".*\\.orders", "app.*", ".*app.*", "(?i)(?!app)\\..*",
+                "^.*x$", "a.*\\..*",
+                // A flag in the middle of a pattern is never stripped.
+                "^.*$(?i)", "(?s)^.*(?-s)$",
+        };
+        for (String include : restrictive) {
+            Properties props = filters(include, "app\\.blocked");
+            Properties before = (Properties) props.clone();
+            assertFalse(TableFilterConfig.removeRedundantInclude(props, INCLUDE, EXCLUDE),
+                    "a restrictive include must never be removed: '" + include + "'");
+            assertEquals(before, props, "nothing changed: '" + include + "'");
+        }
+    }
+
+    /** The bare check, without a Properties round trip. */
+    @Test
+    void isUniversalIncludeAnswersOnlyForUniversalPatterns() {
+        assertTrue(TableFilterConfig.isUniversalInclude(".*"));
+        assertTrue(TableFilterConfig.isUniversalInclude(".*\\..*"));
+        assertTrue(TableFilterConfig.isUniversalInclude(" (?i).* "));
+        assertFalse(TableFilterConfig.isUniversalInclude(null));
+        assertFalse(TableFilterConfig.isUniversalInclude(""));
+        assertFalse(TableFilterConfig.isUniversalInclude(".*,app\\.kept"));
+        assertFalse(TableFilterConfig.isUniversalInclude("app\\..*"));
+        assertFalse(TableFilterConfig.isUniversalInclude("["));
     }
 }

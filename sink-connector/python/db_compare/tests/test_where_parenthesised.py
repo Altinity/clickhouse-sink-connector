@@ -177,7 +177,7 @@ class CountToolTests(unittest.TestCase):
 
         with mock.patch.object(ch_count, "get_connection", return_value=mock.Mock()), \
                 mock.patch.object(ch_count, "execute_sql", side_effect=fake_execute):
-            ch_count.calculate_table_count("t1", None, "user", "pw")
+            ch_count.calculate_table_count("t1", "user", "pw")
         counts = [sql for sql in captured if sql.startswith("select count(*)")]
         self.assertEqual(len(counts), 1)
         self.assertIn("where 1=1 and " + OPERAND, counts[0])

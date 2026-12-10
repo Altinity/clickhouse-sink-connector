@@ -11,7 +11,7 @@ Specifies the final phase of DDL replication: executing the translated DDL on Cl
 - **Capture filter**: `sink-connector-lightweight/src/main/java/com/altinity/clickhouse/debezium/embedded/ddl/DdlCaptureFilter.java` (`isCaptured(database, table, props)`; the list property names are its `DATABASE_INCLUDE_LIST` / `DATABASE_EXCLUDE_LIST` / `TABLE_INCLUDE_LIST` / `TABLE_EXCLUDE_LIST` constants, read from Debezium's `RelationalDatabaseConnectorConfig`)
 - **Statement kind**: `MySqlDDLParserListenerImpl.isDropOrTruncateStatement()` (set by `enterDropTable`, `enterTruncateTable`, `enterDropDatabase`), `MySQLDDLParserService.isDropOrTruncateStatement(CommonTokenStream)`, `PostgreSQLDDLParserService.isDropOrTruncateStatement(CommonTokenStream)`
 - **Failure type**: `DDLReplicationException` (same package)
-- **Helpers**: `DebeziumChangeEventCapture.isSnapshotOffsetValue()`, `splitStatements()`, `recordDdlMetrics()`, `resolveErrorTableName()`, `retainCapturedRenamePairs()`, `compiledIgnoreRule()`; `sink-connector-lightweight/src/main/java/com/altinity/clickhouse/debezium/embedded/cdc/DdlTableNames.java` (`qualifiedName()`, `renamePairs()`, `affectedQualified()`)
+- **Helpers**: `DebeziumChangeEventCapture.isSnapshotOffsetValue()`, `splitStatements()`, `recordDdlMetrics()`, `resolveErrorTableName()`, `retainCapturedRenamePairs()`, `compiledIgnoreRule()`, `ensureCreatedTableDatabase()`; `sink-connector-lightweight/src/main/java/com/altinity/clickhouse/debezium/embedded/cdc/DdlTableNames.java` (`qualifiedName()`, `renamePairs()`, `affectedQualified()`, `createdTableDatabase()`); `sink-connector/src/main/java/com/altinity/clickhouse/sink/connector/db/operations/ClickHouseCreateDatabase.java` (`createNewDatabase()`, `createNewDatabaseStrict()`)
 
 ---
 
@@ -118,7 +118,44 @@ loop to be left normally after a failure.
    splits on newlines outside single quotes, double quotes and backticks
    (honouring backslash escapes) and skips blank statements; each statement is
    executed and its schema visibility awaited (spec 06.01 FM-06.01-5).
-8. **Error table and metric.** The failure record goes to
+8. **A translated `CREATE TABLE` ensures its destination database first.** The
+   translator qualifies the table with its destination database (it emits
+   `CREATE TABLE IF NOT EXISTS` followed by the backticked destination
+   `db`.`table`), and ClickHouse answers a database it does not have with
+   `Code: 81 UNKNOWN_DATABASE` — in the classifier's NON-retryable set, so it is
+   thrown at once and `ddl.retry` cannot help. The DDL path executes on the
+   process-wide `BaseDbWriter`, built on the `system` database, and the worker's
+   ensure-once guard fires only when a worker opens a connection for a database
+   that already has rows to write, so a source `CREATE TABLE` for a newly
+   created database had nothing to create it and halted replication for every
+   table on the host.
+   - **Which statement.** Only `CREATE [OR REPLACE] TABLE [IF NOT EXISTS]` with a
+     table reference. The database is the table's own qualifier; an unqualified
+     reference resolves to the DDL's destination database, which already carries
+     `clickhouse.common.database.prefix`, the `clickhouse.database.schema.suffix`
+     template, `clickhouse.database.override.map` and, with
+     `replication.history.enable=true`, the history database — the same value the
+     translator qualified the statement with (`DdlTableNames.createdTableDatabase`).
+   - **What is issued.** `CREATE DATABASE IF NOT EXISTS` for that database,
+     through `ClickHouseCreateDatabase`, with an `ON CLUSTER` clause when
+     `auto.create.tables.replicated` is set — the switch the translator and the
+     worker already use — so an existing database is a no-op. It runs before the
+     `CREATE TABLE` that names it, on the DDL writer's connection.
+   - **Strictly.** Through `ClickHouseCreateDatabase.createNewDatabaseStrict`
+     (`DBMetadata.executeSystemQueryOrThrow`), so a refused `CREATE DATABASE`
+     fails the DDL rather than returning normally and being recorded as executed
+     and skipped by the retry loop (spec 08.01 FM-08.01-6).
+   - **Nothing else.** `ALTER`, `DROP` and `RENAME` never ensure a database. An
+     `ALTER` against a missing target stays loud, because auto-creating the
+     database would let a mis-scoped filter provision it and then fail on the
+     table, masking the configuration error that filter exists to surface (§3.3
+     item 3: the `ALTER` on an uncaptured table fails `Code: 60` and is
+     terminal); recreating a database as a side effect of a suppressed
+     destructive statement would resurrect a removed object.
+   - **Not conditional on `auto.create.tables`.** A database is a container, not
+     a table: creating it does not create the table, and a missing database is
+     what turns a terminal DDL into a crash.
+9. **Error table and metric.** The failure record goes to
    `default.error.table`, read through the connector config so its default
    (`replica_source_error`, the table `ErrorLogger` writes to) applies; the
    property is never read raw (it is null when unset). The DDL is counted in
@@ -226,6 +263,30 @@ Then, **after** `parseSql` (which is what computes the statement kind):
    excluded table is never renamed on ClickHouse. The ignore-rule regexes
    (`ignore.ddl.regex` and the bundled patterns) are compiled once and cached.
 
+   **A rename target is pulled in only by an INCLUDE rule that names it, not by
+   an include list merely being non-empty.**
+   `DdlCaptureFilter.isRenameTargetPulledIntoInclude(targetDatabase, targetTable, props)`
+   matches the target against `table.include.list`, and against
+   `database.include.list` for the target's database; only an include rule
+   counts, because being outside an exclude list is not the same as being asked
+   for. So with `table.include.list=db\.a`, the pair `RENAME TABLE db.b TO db.c`
+   is dropped — no include rule names `db.c`, and keeping it created a
+   ClickHouse table Debezium's row filter never fills — while
+   `RENAME TABLE db.b TO db.a` is kept, because the rename is how the captured
+   table is created. The target is judged in ITS database (its own qualifier on a
+   MySQL source), never in the pair source's. An uncompilable include pattern
+   matches nothing, so it pulls nothing in. `retainCapturedRenamePairs` — the
+   production call site — calls the three-argument form with the pair's rename
+   TARGET; the deprecated two-argument
+   `isRenameTargetPulledIntoInclude(sourceDatabase, props)` answers only the
+   "is an include rule in force" half, is retained for source compatibility, and
+   is not called by the connector. Tests:
+   `DdlCaptureFilterTest.renameTargetMustMatchTheTableIncludeList`,
+   `.renameTargetOutsideEveryIncludeIsDropped`, `.uncompilableIncludePullsNothingIn`,
+   and the production path in
+   `DdlRenameAndQualifierFilteringTest.renameTargetOutsideTheIncludeListIsDropped`,
+   `.renameTargetIsJudgedInItsOwnDatabase`.
+
    **Deliberate, operator-chosen divergence.** With `disable.drop.truncate=true`
    ClickHouse keeps rows and tables the source removed, so the replica is no
    longer equal to MySQL; the option exists for targets that must retain
@@ -266,7 +327,7 @@ Then, **after** `parseSql` (which is what computes the statement kind):
 
 ## 5. Verification Criteria
 - `DdlFailureModesTest.interruptBetweenDdlRetriesHaltsAndKeepsTheFlag` — §3.2 item 5: with `ddl.retry=true` and the thread interrupted, the refused DDL throws `DDLReplicationException` naming the interrupt in under 9 s, the interrupt flag is still set and the offset is not acknowledged (pre-fix: the loop slept out the remaining attempts and cleared the flag).
-- `DdlCaptureFilterTest` — §3.3 rule 3: include/exclude table lists, database lists, include-over-exclude, full case-insensitive match, unknown database kept, uncompilable patterns.
+- `DdlCaptureFilterTest` — §3.3 rule 3: include/exclude table lists, database lists, include-over-exclude, full case-insensitive match, unknown database kept, uncompilable patterns; §3.3 rename targets `renameTargetMustMatchTheTableIncludeList`, `renameTargetOutsideEveryIncludeIsDropped`, `uncompilableIncludePullsNothingIn`.
 - `DdlIgnoreRulesTest.ddlOutsideIncludeListIsIgnored`, `DdlIgnoreRulesTest.excludeAndDatabaseListsApply`, `DdlIgnoreRulesTest.multiTableAndNoLists` — §3.3 rule 3 through `checkIfDDLNeedsToBeIgnored` with schema-change records carrying `databaseName` and `tableChanges`.
 - `DdlIgnoreRulesTest.mysqlFlagIsStatementKind`, `DdlIgnoreRulesTest.postgresFlagIsStatementKind` — §3.3 rule 5: `DROP TABLE`/`TRUNCATE`/`DROP DATABASE|SCHEMA` set the flag; `DROP COLUMN`, `DROP INDEX`, `DROP DEFAULT` do not (pre-fix: any `DROP` token).
 - `DdlIgnoreRulesTest.disableDropTruncateIsScopedAndLive` — §3.5 through `processEveryChangeRecord`: with `disable.drop.truncate=true` a STREAMING `DROP TABLE`/`TRUNCATE` returns without executing and is recorded as `lastIgnoredDDL`; a `DROP COLUMN` still reaches execution; without the property the `DROP TABLE` reaches execution (pre-fix: the property was dead).
@@ -292,6 +353,7 @@ Then, **after** `parseSql` (which is what computes the statement kind):
   carrying the last failure as its cause.
 - `DdlSnapshotOffsetTest` — §3.3 snapshot classification: `snapshotOffsetValuesAreClassified`, `snapshotDdlIsIgnoredUnlessEnabled`, `streamingDdlIsNotSnapshotDdl`, `streamingDropIsStillSuppressedByDisableDropTruncate` (Boolean and String offsets, no `ClassCastException`; a streaming `DROP TABLE` with a Boolean `snapshot=false` is still suppressed).
 - `DdlRetryAndMetricsTest` — §3.2 items 6-8: `postDdlFailureDoesNotReExecuteTheDdl`, `zeroMaxRetriesStillAttemptsOnce`, `splitStatementsKeepsMultiLineLiteralsWhole`, `splitStatementsSeparatesOnTopLevelNewlines`, `splitStatementsHonoursEveryQuoteKind`, `multiLineCommentIsExecutedOnce`, `alterWithRenameRunsTwoStatements`, `errorTableDefaultsToReplicaSourceError`, `configuredErrorTableIsUsed`, `successfulDdlIsCountedAsNotFailed`, `failedDdlIsCountedAsFailed`.
+- `DdlCreatesDestinationDatabaseTest` — §3.2 item 8: `qualifiedCreateTableCreatesTheDatabaseOnce` (a `CREATE TABLE IF NOT EXISTS` on a backticked `ra2.cross_t` issues exactly one `CREATE DATABASE IF NOT EXISTS` for `ra2` immediately before it, on the DDL writer's connection), `unquotedQualifiedCreateTableCreatesTheDatabase` (the unquoted `ra2.cross_t` qualifier), `createTableWithIfNotExistsAfterTheNameCreatesTheDatabase` (the `CREATE TABLE if not exists` spelling the translator emits), `createOrReplaceTableCreatesTheDatabase`, `unqualifiedCreateTableFallsBackToTheDefaultDatabase` (the DDL's destination database carries the prefix, schema suffix, override map and history database), `onClusterIsEmittedWhenAutoCreateTablesReplicated` (`auto.create.tables.replicated=true` adds the `ON CLUSTER` clause), `noDatabaseIsEnsuredWithoutOne` (no qualifier and no destination database, or the `system` database, ensures nothing), `alterDropAndRenameDoNotCreateADatabase` (§3.2 item 8 scope: zero `CREATE DATABASE` statements for `ALTER TABLE` / `DROP TABLE` / `RENAME TABLE`), `truncatedCreateTableNamesNoDatabase` (`DdlTableNames.createdTableDatabase` refuses a missing name, `CREATE OR ALTER TABLE`, and the `LIKE` source), `databaseCreationRefusalFailsTheDdl` (a `Code: 497` refusal of the `CREATE DATABASE` propagates as `SQLException` and the `CREATE TABLE` is never issued).
 - `ErrorTableDefaultConfigTest` — `unsetErrorTableDefaultsToReplicaSourceError`, `configuredErrorTableIsHonoured`, `configDefaultMatchesDeclaredConstant`: the config default of `default.error.table` is `replica_source_error`, not the option's own key.
 - `DdlRenameAndQualifierFilteringTest` — §3.3 qualifiers and RENAME pairs: `onlyTheCapturedRenamePairIsKept`, `pairRenamedIntoTheCapturedSetIsKept`, `noneOrAllCapturedPairs`, `singlePairAndOtherStatementsAreUnchanged`, `renamePairsAreMatchedInTheirOwnDatabase`, `nonMySqlSourceIgnoresTheQualifier`, `tableChangesIdQualifierIsRespected`, `renameOutsideTheListsIsIgnored`, `qualifiedNameRespectsQuotes`, `renamePairsParsesQuotedPairs`, `affectedQualifiedHonoursKeepQualifiers`, `mySqlSourceDetection`, `ignoreRulesAreCompiledOnce`, `cachedIgnoreRuleStaysCorrect`.
 - `DdlDrainDeadlockTest` — the drain still aborts a genuinely undrainable queue and stays quiescent+paused when it returns (spec 06.01).

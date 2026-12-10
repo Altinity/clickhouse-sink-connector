@@ -11,7 +11,7 @@ To facilitate fine-grained feature development and rigorous agentic engineering,
 ## Master Specification Index
 
 ### Core Governance & Protocols
-- **[`specs/CONSTITUTION.md`](CONSTITUTION.md)**: System mission, the Prime Directive, and 13 immutable architectural invariants (`I1`–`I13`).
+- **[`specs/CONSTITUTION.md`](CONSTITUTION.md)**: System mission, the Prime Directive, and 15 immutable architectural invariants (`I1`–`I15`).
 - **[`specs/SMART_RALPH_PROTOCOL.md`](SMART_RALPH_PROTOCOL.md)**: Spec-Driven Agentic Engineering protocol (Smart Ralph).
 
 ---

@@ -103,7 +103,8 @@ class TestCheckDependencies:
 
     def test_mysqlshell_mode_needs_zstd(self, loader):
         with mock.patch.object(loader, "check_program_exists", self.present("clickhouse-client")):
-            with pytest.raises(AssertionError, match="zstd"):
+            # sys.exit, not assert: assertions are stripped under python -O.
+            with pytest.raises(SystemExit):
                 loader.check_dependencies(Namespace(mysqlshell=True))
 
     def test_mysqlshell_mode_with_zstd_passes(self, loader):
@@ -113,7 +114,7 @@ class TestCheckDependencies:
     @pytest.mark.parametrize("mysqlshell", [True, False])
     def test_clickhouse_client_is_always_needed(self, loader, mysqlshell):
         with mock.patch.object(loader, "check_program_exists", self.present("zstd")):
-            with pytest.raises(AssertionError, match="clickhouse-client"):
+            with pytest.raises(SystemExit):
                 loader.check_dependencies(Namespace(mysqlshell=mysqlshell))
 
 

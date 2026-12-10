@@ -7,6 +7,7 @@ import com.altinity.clickhouse.sink.connector.common.TimeZoneResolver;
 import com.altinity.clickhouse.sink.connector.converters.DebeziumConverter;
 import com.altinity.clickhouse.sink.connector.model.ClickHouseStruct;
 import com.altinity.clickhouse.sink.connector.db.QueryFormatter;
+import com.altinity.clickhouse.sink.connector.db.batch.PreparedStatementExecutor;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
@@ -228,7 +229,14 @@ public class BinLogHistory {
                 ps.addBatch();
             }
             
-            ps.executeBatch();
+            // The JDBC contract lets the driver report a failed statement in the
+            // returned array instead of throwing. An unchecked answer would
+            // acknowledge the DDL offset past an audit row that was never
+            // written -- and in replication_log_only mode the audit table is the
+            // ONLY output, so that is total silent loss of the DDL record
+            // (spec 12.04). Same call shape as
+            // ReplicationHistoryHandler.executeHistoryUpdate().
+            PreparedStatementExecutor.failOnExecuteFailed(ps.executeBatch(), null, insertSql);
         }
     }
 

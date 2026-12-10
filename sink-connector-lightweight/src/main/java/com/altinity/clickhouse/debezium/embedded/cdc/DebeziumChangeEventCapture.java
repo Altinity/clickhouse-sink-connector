@@ -26,6 +26,7 @@ import com.altinity.clickhouse.sink.connector.db.ErrorLogger;
 import com.altinity.clickhouse.sink.connector.db.batch.ReplicationHistoryHandler;
 import com.altinity.clickhouse.sink.connector.db.operations.ClickHouseAlterTable;
 import com.altinity.clickhouse.sink.connector.db.operations.ClickHouseAutoCreateTable;
+import com.altinity.clickhouse.sink.connector.db.operations.ClickHouseCreateDatabase;
 import com.altinity.clickhouse.sink.connector.executor.ClickHouseBatchExecutor;
 import com.altinity.clickhouse.sink.connector.executor.ClickHouseBatchRunnable;
 import com.altinity.clickhouse.sink.connector.executor.ClickHouseBatchWriter;
@@ -429,6 +430,9 @@ public class DebeziumChangeEventCapture {
             // One binary text across the connector, the loader and the checksum tools:
             // base64 unless the user chose a mode (spec 07.05 section 3.2).
             ensureBinaryHandlingMode(props);
+            // persist.raw.bytes is inert unless the mode is bytes; say so before the
+            // engine starts, while the operator can still change the configuration.
+            warnIfPersistRawBytesHasNoEffect(props);
             // latin1 text: Debezium decodes the five bytes MySQL keeps as C1 controls into U+FFFD.
             // Spec 07.08 section 3.3.
             com.altinity.clickhouse.debezium.embedded.converters.Latin1TextConverter.ensureRegistered(props);
@@ -1431,6 +1435,49 @@ public class DebeziumChangeEventCapture {
         log.info("No {} configured; defaulting to {} so binary values are stored in the same text the "
                         + "loader and the checksum tools use (spec 07.05 section 3.2).",
                 BINARY_HANDLING_MODE, DEFAULT_BINARY_HANDLING_MODE);
+    }
+
+    /**
+     * Warns when {@code persist.raw.bytes=true} cannot take effect because the
+     * effective {@code binary.handling.mode} is not {@code bytes}.
+     *
+     * <p>The raw-bytes branch in the value mapper is selected by the CONFIG FLAG
+     * ({@code ClickHouseDataTypeMapper}), not by the carrier type
+     * (spec 07.05 section 3.2). Under {@code base64} — which this connector makes
+     * the default, so a deployment that never set the key now runs it — Debezium
+     * has already rendered a binary value to base64 TEXT, so there are no bytes
+     * left to persist raw and the flag silently does nothing. Under {@code hex}
+     * the same. The upgrade therefore changes how binary columns are stored for a
+     * deployment that relied on Debezium's own {@code bytes} default while still
+     * setting {@code persist.raw.bytes=true}, and nothing else pairs the two
+     * settings, so this is the only place the operator is told.</p>
+     *
+     * <p>Must run AFTER {@link #ensureBinaryHandlingMode}, so the mode read here
+     * is the effective one rather than the operator's absent key.</p>
+     *
+     * @param props the Debezium properties, after the mode has been defaulted.
+     */
+    static void warnIfPersistRawBytesHasNoEffect(Properties props) {
+        if (props == null) {
+            return;
+        }
+        String rawBytes = props.getProperty(
+                ClickHouseSinkConnectorConfigVariables.PERSIST_RAW_BYTES.toString());
+        if (rawBytes == null || !Boolean.parseBoolean(rawBytes.trim())) {
+            return;
+        }
+        String mode = props.getProperty(BINARY_HANDLING_MODE);
+        if ("bytes".equalsIgnoreCase(mode == null ? "" : mode.trim())) {
+            return;
+        }
+        log.warn("{}=true has NO EFFECT while {}=\"{}\": Debezium has already rendered binary values to "
+                        + "text, so there are no raw bytes left to persist and the column holds that text "
+                        + "instead. Set {}=\"bytes\" to keep raw bytes (and pass the matching binary mode to "
+                        + "the loader and the checksum tools: spec 07.05 section 3.2), or remove "
+                        + "{}=true to make the intended text encoding explicit.",
+                ClickHouseSinkConnectorConfigVariables.PERSIST_RAW_BYTES, BINARY_HANDLING_MODE,
+                mode == null ? "" : mode.trim(), BINARY_HANDLING_MODE,
+                ClickHouseSinkConnectorConfigVariables.PERSIST_RAW_BYTES);
     }
 
     /**
@@ -2561,7 +2608,16 @@ public class DebeziumChangeEventCapture {
             String query = statements.get(i);
             if (i >= progress.executedStatements) {
                 log.info("ClickHouse DDL: " + query);
-                dbMetadata.executeSystemQuery(writer.getConnection(), query);
+                // STRICT form on purpose: `progress.executedStatements` below records that the
+                // statement RAN, and a statement recorded as run is never re-executed. The lenient
+                // `executeSystemQuery` spends its retry budget on a retryable error (busy server, read
+                // timeout, lost connection, 159 on an ON CLUSTER statement) and then RETURNS NORMALLY
+                // (spec 08.01 FM-08.01-6), which would advance the cursor past a statement ClickHouse
+                // never applied: the `ddl.retry` loop skips it (`if (!ddlExecuted)`) and ack's the
+                // offset. `executeSystemQueryOrThrow` reports the failure so the loop retries the SAME
+                // statement, and a non-retryable code is thrown at once (the loop already handles it).
+                ensureCreatedTableDatabase(dbMetadata, writer.getConnection(), query, defaultDatabase, config);
+                dbMetadata.executeSystemQueryOrThrow(writer.getConnection(), query);
                 progress.executedStatements = i + 1;
             } else {
                 log.info("ClickHouse DDL already executed; re-checking schema visibility: " + query);
@@ -2576,6 +2632,65 @@ public class DebeziumChangeEventCapture {
             schemaWaiter.awaitSchemaVisibility(writer.getConnection(), query, defaultDatabase);
             progress.visibleStatements = i + 1;
         }
+    }
+
+    /**
+     * Ensures the destination database of a translated {@code CREATE TABLE}
+     * exists before the statement runs.
+     *
+     * <p><b>Why.</b> The translator qualifies the table with its destination
+     * database ({@code CREATE TABLE IF NOT EXISTS `ra2`.cross_t ...}), and
+     * ClickHouse answers a database it does not have with {@code Code: 81
+     * UNKNOWN_DATABASE} -- which the error classifier treats as
+     * NON-retryable. A source {@code CREATE TABLE} naming a database that has
+     * not been created in ClickHouse yet therefore halted replication for
+     * every table on the host. Nothing else on the DDL path creates it: the
+     * ensure-once guard is in {@code ClickHouseBatchRunnable}, populated only
+     * when a worker opens a connection for a database that has rows to write,
+     * and a table with no records yet never gets one.</p>
+     *
+     * <p>The statement is {@code CREATE DATABASE IF NOT EXISTS} (through
+     * {@code ClickHouseCreateDatabase}, {@code ON CLUSTER} when
+     * {@code auto.create.tables.replicated} is set -- the same switch the
+     * translator and the worker use), so a database that already exists is a
+     * no-op. It is issued STRICTLY: a refused {@code CREATE DATABASE} must
+     * fail the DDL, never be recorded as done and skipped by the
+     * {@code ddl.retry} loop (spec 08.01 FM-08.01-6).</p>
+     *
+     * <p>Only a {@code CREATE TABLE} does this. An {@code ALTER} or
+     * {@code DROP} against a missing target stays loud: auto-creating the
+     * database would let a mis-scoped capture filter provision it and then fail
+     * on the table, masking the configuration error that filter exists to
+     * surface (spec 06.08 section 3.3 item 3), and a re-created database as a
+     * side effect of a suppressed destructive statement would resurrect a
+     * removed object.</p>
+     *
+     * @param dbMetadata      the metadata helper the statement is executed through
+     * @param conn            the DDL connection (the process-wide writer's, on the
+     *                        {@code system} database)
+     * @param query           one translated statement of the DDL group
+     * @param defaultDatabase the destination database an unqualified reference
+     *                        resolves to; already carries the prefix, the schema
+     *                        suffix, the override map and, in history mode, the
+     *                        history database
+     * @param config          the connector configuration
+     * @throws SQLException when the database creation is refused; the DDL is
+     *                      then not executed and the failure reaches the
+     *                      {@code ddl.retry} loop
+     */
+    private void ensureCreatedTableDatabase(DBMetadata dbMetadata, Connection conn, String query,
+                                            String defaultDatabase, ClickHouseSinkConnectorConfig config)
+            throws SQLException {
+        String database = DdlTableNames.createdTableDatabase(query, defaultDatabase);
+        if (database == null || BaseDbWriter.SYSTEM_DB.equals(database)) {
+            // Unqualified with no known session database, or the system
+            // database: nothing to ensure and nothing ClickHouse will refuse.
+            return;
+        }
+        boolean useOnCluster = config.getBoolean(
+                ClickHouseSinkConnectorConfigVariables.AUTO_CREATE_TABLES_REPLICATED.toString());
+        log.info("Ensuring destination database of the DDL exists: " + database);
+        new ClickHouseCreateDatabase().createNewDatabaseStrict(conn, database, useOnCluster, config);
     }
 
     /**
@@ -3700,10 +3815,14 @@ public class DebeziumChangeEventCapture {
         List<String> kept = new ArrayList<>();
         for (DdlTableNames.RenamePair pair : pairs) {
             String pairSourceDb = keepQualifiers ? pair.source.databaseOr(sourceDb) : sourceDb;
+            String pairTargetDb = renameSideDatabase(pair.target, sourceDb, keepQualifiers);
             boolean sourceCaptured = DdlCaptureFilter.isCaptured(pairSourceDb, pair.source.table, props);
+            // The include test is on the rename TARGET, never the source: a pair is pulled in
+            // only when an include rule names the table the rename CREATES, so a target no
+            // include rule names is not created in ClickHouse (spec 06.08 section 3.3).
             boolean captured = sourceCaptured
                     || (isRenameSideCaptured(pair.target, sourceDb, keepQualifiers, props)
-                    && DdlCaptureFilter.isRenameTargetPulledIntoInclude(pairSourceDb, props));
+                    && DdlCaptureFilter.isRenameTargetPulledIntoInclude(pairTargetDb, pair.target.table, props));
             if (captured) {
                 kept.add(pair.text);
             } else {
@@ -3719,8 +3838,22 @@ public class DebeziumChangeEventCapture {
 
     private static boolean isRenameSideCaptured(DdlTableNames.QualifiedName side, String sourceDb,
                                                 boolean keepQualifiers, Properties props) {
-        String database = keepQualifiers ? side.databaseOr(sourceDb) : sourceDb;
-        return DdlCaptureFilter.isCaptured(database, side.table, props);
+        return DdlCaptureFilter.isCaptured(renameSideDatabase(side, sourceDb, keepQualifiers),
+                side.table, props);
+    }
+
+    /**
+     * The database a rename side belongs to: its own qualifier for a source whose two-part names are
+     * {@code database.table} (MySQL), else the record's database.
+     *
+     * @param side           the rename source or target.
+     * @param sourceDb       the database of the DDL's record.
+     * @param keepQualifiers whether the source's two-part names are {@code database.table}.
+     * @return the database the side is matched in.
+     */
+    private static String renameSideDatabase(DdlTableNames.QualifiedName side, String sourceDb,
+                                             boolean keepQualifiers) {
+        return keepQualifiers ? side.databaseOr(sourceDb) : sourceDb;
     }
 
     public boolean checkDDLAgainstRegexPatterns(String DDL) {

@@ -35,8 +35,9 @@ def ch_piece(expression):
 
 
 def my_piece(expression):
-    """A MySQL value piece as the row builder emits it (spec 11.02 section 3.3)."""
-    return mysql_escape_piece_sql(expression)
+    """A MySQL value piece as the row builder emits it: NULL-wrapped, then escaped
+    (spec 11.02 section 3.3)."""
+    return mysql_escape_piece_sql("ifnull(" + expression + ",'')")
 
 MYSQL_HOST = "db1"
 CH_HOST = "ch-host"
@@ -355,6 +356,7 @@ class TestPackagedClickHouseSideIsReadOnly(unittest.TestCase):
         pc.args = argparse.Namespace(ignore_tables_regex=None, clickhouse_database="d", sign_column="_sign")
         execute = MagicMock(return_value=([(0,)], 1))
         with patch.object(pc, "get_connection", return_value=MagicMock()), patch.object(pc, "execute_sql", execute), \
+                patch.object(pc, "get_engine_full", return_value="ReplacingMergeTree(_version)"), \
                 patch.object(pc, "get_table_checksum_query", return_value=("q", "s", "o", "", "0", False)), \
                 patch.object(pc, "select_table_statements", return_value=["agg"]), \
                 patch.object(pc, "compute_checksum") as compute:
@@ -447,8 +449,8 @@ class TestPackagedNullFlagsOverEveryComparedColumn(unittest.TestCase):
                                            ("is_valid", "Int8", 0, None)])
         self.assertEqual(packaged_mysql_flag_columns(mysql_select), ["id", "name", "is_valid"])
         self.assertEqual(packaged_clickhouse_flag_columns(ch_select), ["id", "name", "is_valid"])
-        self.assertEqual(mysql_select, my_piece("`id`") + "," + my_piece("ifnull(`name`,'')") + ","
-                                       + my_piece("ifnull(`is_valid`,'')")
+        self.assertEqual(mysql_select, my_piece("`id`") + "," + my_piece("`name`") + ","
+                                       + my_piece("`is_valid`")
                                        + ",concat(ISNULL(`id`),ISNULL(`name`),ISNULL(`is_valid`))")
         self.assertEqual(ch_select,
                          ch_piece('toString("id")') + "||'#'||"

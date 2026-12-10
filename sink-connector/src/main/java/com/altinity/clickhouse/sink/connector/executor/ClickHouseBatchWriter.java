@@ -708,26 +708,33 @@ public class ClickHouseBatchWriter {
                 writer.updateColumnNameToDataTypeMap();
             if (writer == null ||
                     writer.wasTableMetaDataRetrieved() == false) {
-                // A table the catalog positively reports missing can never
-                // settle by retrying. Left as a retry it fills the handoff FIFO
-                // and trips the hard cap, which reads as a performance problem
-                // and names neither the table nor the cause (spec 08.07
-                // section 3.1). Fail the batch so its offset is not committed
-                // and the records replay once the table exists.
-                if (writer != null && writer.isTargetTableAbsent()) {
-                    throw new MissingTargetTableException(String.format(
-                            "Target table %s.%s does not exist in ClickHouse. Create the table, "
-                                    + "or enable auto.create.tables, to resume replication. Failed the "
-                                    + "batch so its offset is not committed; the records replay from "
-                                    + "the last committed offset.",
-                            writer.getDatabaseName(), writer.getTableName()));
+                // Three states produce an unresolved writer and they need
+                // opposite responses (spec 08.07 sections 3.1 and 3.3). A table
+                // the catalog positively reports missing can never settle by
+                // retrying; left as a retry it fills the handoff FIFO and trips
+                // the hard cap, which reads as a performance problem and names
+                // neither the table nor the cause. A table the catalog reports
+                // PRESENT whose engine or column list came back empty is a
+                // retriable metadata read -- but the batch must not fall
+                // through to the executor either: with engine == null the
+                // version / sign / delete columns are unresolved and a DELETE
+                // would land as a live row. Only an
+                // inconclusive probe stays a plain retry.
+                if (writer == null) {
+                    log.error(String.format(
+                            "*** TABLE METADATA not retrieved for " +
+                                    "Database(%s), table(%s), retrying on next " +
+                                    "attempt",
+                            databaseName, tableName));
+                    return false;
                 }
+                DbWriter.classifyUnresolvedWriter(writer,
+                        writer.getDatabaseName() + "." + writer.getTableName());
                 log.error(String.format(
                         "*** TABLE METADATA not retrieved for " +
                                 "Database(%s), table(%s), retrying on next " +
                                 "attempt",
-                        writer != null ? writer.getDatabaseName() : databaseName,
-                        writer != null ? writer.getTableName() : tableName));
+                        writer.getDatabaseName(), writer.getTableName()));
                 return false;
             }
         }

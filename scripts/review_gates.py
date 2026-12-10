@@ -418,23 +418,52 @@ def _collect_followup_trailers(
     return resolved, findings
 
 
+# The commit that stopped counting a Kubernetes ConfigMap's embedded configuration
+# file as one destructive site (``code_text``). A commit at or before it counted
+# under the older rule, so it may attest either count; a commit after it counted
+# only under the current rule, so there the legacy count is stale, not correct.
+LEGACY_COUNTER_REFINED_SHA = "642b4480581c650fd4690da42dc6d65dff921d85"
+
+
+def is_legacy_counter_commit(repo: str, sha: str,
+                             refined: str = LEGACY_COUNTER_REFINED_SHA) -> bool:
+    """Whether ``sha`` was scored only by the pre-refinement counter.
+
+    True at or before the refinement commit. Asking git keeps the answer right
+    on a rewritten history, and a repository without that commit (a shallow
+    clone, or a test fixture) grants no allowance: failing closed here means a
+    stale count is reported rather than silently accepted."""
+    if sha == refined:
+        return True
+    try:
+        return is_ancestor(repo, sha, refined)
+    except GitError:
+        return False
+
+
 def check_commit_attestation(sha: str, message: str,
                              added: Dict[str, List[Tuple[int, str]]],
-                             followup_trailers: Sequence[Dict[str, str]] = ()) -> List[Finding]:
+                             followup_trailers: Sequence[Dict[str, str]] = (),
+                             is_legacy: bool = False) -> List[Finding]:
     """One commit's own sites must be attested by that commit's own message
     (or, for an already-published commit on a shared branch, by a targeted
-    follow-up trailer in a strict descendant commit)."""
+    follow-up trailer in a strict descendant commit).
+
+    ``is_legacy`` says the attested commit was made before the counter was
+    refined (see ``LEGACY_COUNTER_REFINED_SHA``), which is the only case in which
+    the count that older counter produced is an acceptable answer. Without that
+    ordering the allowance would attest every future commit, and a counter
+    regression would pass silently instead of being reported."""
     sites = destructive_sites(added)
     if not sites:
         return []
-    # The count a commit can honestly attest is the one the counter of its own
-    # time produced. ``legacy_sites`` is that count for a commit made before the
-    # counter was refined (642b448058 stopped counting a ConfigMap's embedded
-    # configuration file as one site), so attesting it is correct, not stale.
-    # Only a positive count is an answer: a commit here adds at least one site.
-    legacy_sites = destructive_sites(added, legacy=True)
     allowed = {len(sites)}
-    if legacy_sites and len(legacy_sites) != len(sites):
+    # The count a commit can honestly attest is the one the counter of its own
+    # time produced. A commit made before the refinement attested the legacy
+    # count, so accepting it is correct, not stale. Only a positive count is an
+    # answer: a commit here adds at least one site.
+    legacy_sites = destructive_sites(added, legacy=True)
+    if is_legacy and legacy_sites and len(legacy_sites) != len(sites):
         allowed.add(len(legacy_sites))
     path, line = sites[0]
     short = sha[:10]
@@ -468,7 +497,7 @@ def check_commit_attestation(sha: str, message: str,
 
 def check_destructive(added: Dict[str, List[Tuple[int, str]]], head_text,
                       commits: Sequence[Tuple[str, str, Dict[str, List[Tuple[int, str]]]]],
-                      is_descendant=None) -> List[Finding]:
+                      is_descendant=None, is_legacy=None) -> List[Finding]:
     """Warning comments are checked on the head version of every line the
     change adds; attestation is checked per commit (``commits`` holds
     ``(sha, message, lines that commit adds)`` for each non-merge commit)."""
@@ -496,8 +525,13 @@ def check_destructive(added: Dict[str, List[Tuple[int, str]]], head_text,
         is_descendant = lambda anc, desc: anc != desc and idx[desc] < idx[anc]
     followups, followup_findings = _collect_followup_trailers(commits, is_descendant)
     findings += followup_findings
+    # ``sha`` is the commit whose sites are being attested, whether the trailer
+    # sits in its own message or in a follow-up descendant, so this one call is
+    # the target-commit scoping for both paths.
     for sha, message, commit_added in commits:
-        findings += check_commit_attestation(sha, message, commit_added, followups.get(sha, ()))
+        legacy = is_legacy(sha) if is_legacy is not None else False
+        findings += check_commit_attestation(sha, message, commit_added, followups.get(sha, ()),
+                                             is_legacy=legacy)
     return findings
 
 
@@ -792,7 +826,8 @@ def check_hygiene(added: Dict[str, List[Tuple[int, str]]], head_text) -> Tuple[L
 # driver
 # --------------------------------------------------------------------------
 
-def run_gates(repo: str, base: str, head: str, gates: Iterable[str]) -> Tuple[List[Finding], List[str]]:
+def run_gates(repo: str, base: str, head: str, gates: Iterable[str],
+              legacy_refined: str = LEGACY_COUNTER_REFINED_SHA) -> Tuple[List[Finding], List[str]]:
     gates = list(gates)
     mb = effective_base(repo, merge_base(repo, base, head), head)
     added = parse_added_lines(changed_diff(repo, mb, head))
@@ -812,8 +847,12 @@ def run_gates(repo: str, base: str, head: str, gates: Iterable[str]) -> Tuple[Li
     if "destructive" in gates:
         def _is_descendant(ancestor: str, descendant: str) -> bool:
             return ancestor != descendant and is_ancestor(repo, ancestor, descendant)
+
+        def _is_legacy(sha: str) -> bool:
+            return is_legacy_counter_commit(repo, sha, legacy_refined)
+
         findings += check_destructive(added, head_text, range_commits(repo, mb, head),
-                                      is_descendant=_is_descendant)
+                                      is_descendant=_is_descendant, is_legacy=_is_legacy)
     if "merge-stop" in gates:
         findings += check_merge_stop(added)
     if "license" in gates:

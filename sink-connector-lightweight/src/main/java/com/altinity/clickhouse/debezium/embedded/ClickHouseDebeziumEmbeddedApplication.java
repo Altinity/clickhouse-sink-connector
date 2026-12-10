@@ -23,6 +23,7 @@ import org.apache.logging.log4j.jul.Log4jBridgeHandler;
 
 import java.io.IOException;
 import java.sql.Connection;
+import java.util.Map;
 import java.util.Properties;
 import java.util.Timer;
 import java.util.TimerTask;
@@ -181,6 +182,12 @@ public class ClickHouseDebeziumEmbeddedApplication {
         } else {
             props = injector.getInstance(
                     ConfigurationService.class).parse();
+            // The file path checks the file it parsed (loadPropertiesFile). This path has
+            // no file: the configuration is the shipped defaults plus the environment, and
+            // without this call config.keys.strict=true silently did nothing for a
+            // file-less deployment. The check runs exactly once, here -- loadPropertiesFile
+            // is only reached from this same else's sibling branch.
+            checkEnvironmentConfiguration(props);
         }
 
         setupMonitoringThread(
@@ -218,6 +225,51 @@ public class ClickHouseDebeziumEmbeddedApplication {
         } catch (Exception e) {
             log.error("Error printing docker info", e);
         }
+    }
+
+    /**
+     * Runs the configuration key check over the properties a file-less start built
+     * ({@code ConfigurationService.parse()}), so {@code config.keys.strict=true} is
+     * enforced on that path exactly as it is on the file path
+     * ({@link #loadPropertiesFile}, which checks the file it parsed).
+     *
+     * @param parsed the properties {@code ConfigurationService.parse()} returned.
+     * @throws IllegalArgumentException when the strict value is invalid, or a finding
+     *                                  is fatal under strict.
+     */
+    static void checkEnvironmentConfiguration(Properties parsed) throws Exception {
+        ConfigKeyCheck.check(operatorKeys(parsed));
+    }
+
+    /**
+     * The keys of a file-less configuration that the operator actually supplied.
+     *
+     * <p>{@code EnvironmentConfigurationService.parse()} merges the shipped
+     * {@code config.properties} with <b>every</b> process environment variable, so
+     * the parsed set also holds {@code PATH}, {@code JAVA_HOME} and the rest. Judging
+     * those as configuration keys would report every one of them as UNKNOWN and, under
+     * {@code config.keys.strict=true}, refuse the start for keys the connector never
+     * reads. A connector key always contains a dot (a Debezium field, a JDBC store key,
+     * a converter or transform option, a sink key), while a shell environment variable
+     * cannot; the few dotless connector keys ({@code name}) are recognized through the
+     * shipped defaults.</p>
+     *
+     * @param parsed the properties {@code ConfigurationService.parse()} returned.
+     * @return a copy holding only the keys that can be configuration.
+     * @throws Exception when the shipped defaults cannot be loaded.
+     */
+    static Properties operatorKeys(Properties parsed) throws Exception {
+        Properties shipped = PropertiesHelper.getProperties("config.properties");
+        Properties keys = new Properties();
+        // Copied entry by entry rather than key by key, so no value is ever looked up
+        // by a variable name (the module's read scan cannot resolve one).
+        for (Map.Entry<Object, Object> entry : parsed.entrySet()) {
+            String propertyName = String.valueOf(entry.getKey());
+            if (propertyName.indexOf('.') >= 0 || shipped.containsKey(propertyName)) {
+                keys.put(propertyName, entry.getValue());
+            }
+        }
+        return keys;
     }
 
     /**

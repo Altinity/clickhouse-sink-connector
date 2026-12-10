@@ -33,6 +33,13 @@ templates. The connector does not edit those templates.
   `APP_READ_KEYS`, `knownKeys()`, `driverKeys()`, `debeziumFieldNames()`, `debeziumDeprecatedAliases()`.
 - `sink-connector-lightweight/src/main/java/com/altinity/clickhouse/debezium/embedded/ClickHouseDebeziumEmbeddedApplication.java`:
   `loadPropertiesFile` calls `ConfigKeyCheck.check` on the user file before `props.putAll`; a refusal exits with status -1.
+  The file-less branch of `main` (no argument: `ConfigurationService.parse()`, i.e. the shipped `config.properties`
+  plus the process environment) calls `checkEnvironmentConfiguration`, which runs the same `ConfigKeyCheck.check` over
+  `operatorKeys` of the parsed configuration — `config.keys.strict` is enforced on both paths, and each path checks its
+  own configuration exactly once.
+- `sink-connector-lightweight/src/test/java/com/altinity/clickhouse/debezium/embedded/EnvironmentConfigKeyCheckTest.java`:
+  the file-less path: a strict start refuses a misspelt key, the default warns and proceeds, and environment noise
+  (`PATH`, `JAVA_HOME`, `HOSTNAME`) is neither judged nor fatal.
 - `sink-connector/src/main/java/com/altinity/clickhouse/sink/connector/ClickHouseSinkConnectorConfig.java`:
   `definedKeys()`, a public accessor over the sink `ConfigDef` (`newConfigDef().names()`).
 - `sink-connector/src/main/java/com/altinity/clickhouse/sink/connector/config/ColumnTypeOverrideConfig.java`: reads the
@@ -74,7 +81,16 @@ A key is known when it is one of:
 6. the pass-through prefixes `column_type_override.direct.` and `column_type_override.alias.`: every key that starts
    with either prefix is known, whatever its suffix. The sink connector reads these keys through
    `ColumnTypeOverrideConfig`, and the suffix is a table and column name that the check cannot enumerate;
-7. the key `config.keys.strict`, which the start-time check reads itself (section 3.2).
+7. the Kafka Connect / Debezium **dynamic namespaces**, which are prefixes with a free-form suffix the check cannot
+   enumerate because the suffix belongs to a converter or plugin class rather than to a `Field`:
+   `key.converter.`, `value.converter.`, `headers.converter.`, `transforms.`, `predicates.` and `converters.`. So
+   `value.converter.schemas.enable`, `value.converter.schema.registry.url`, `transforms.unwrap.type`,
+   `transforms.unwrap.drop.tombstones`, `predicates.isNull.type` and `converters.latin1text.type` are known. Without
+   these, `value.converter.schemas.enable` was UNKNOWN and refused a `config.keys.strict=true` start — the very key the
+   `IGNORED_KEYS` reason for `converter.schemas.enable` names as the one to use instead. The bare spellings
+   (`converter.schemas.enable`, `schemas.enable`) remain in `IGNORED_KEYS`: matching is exact, so a pass-through prefix
+   does not admit them, and they stay reported;
+8. the key `config.keys.strict`, which the start-time check reads itself (section 3.2).
 
 Key matching is exact and case-sensitive. A key that differs only in case from a known key is UNKNOWN, and the known key
 is named as the suggestion. The value of `config.keys.strict` is matched case-insensitively (section 3.2).
@@ -116,6 +132,16 @@ Decision rule, the same in every mode:
 A strict refusal message lists every refusing finding, joined by `; `, and begins `config.keys.strict=true refuses the
 start:`. An invalid value throws with the message `config.keys.strict has the invalid value '<value>'; use true or
 false`, which names the value.
+
+**Both start paths check.** The check runs on the file path (`loadPropertiesFile`, over the file it parsed) and on the
+file-less path (`main`'s `ConfigurationService.parse()` branch, over `operatorKeys` of the parsed configuration), so
+`config.keys.strict=true` is not a no-op for a deployment that starts without a configuration file. The file-less path
+merges EVERY process environment variable into its result, so `operatorKeys` keeps only the keys that can be
+configuration: a key containing a dot (a Debezium field, a JDBC store key, a converter/transform option, a sink key), or
+a dotless key the shipped `config.properties` sets (`name`). A shell variable such as `PATH`, `JAVA_HOME` or `HOSTNAME`
+has no dot and is not shipped, so it is never classified — otherwise every one of them would be `UNKNOWN` and a strict
+file-less start would refuse for variables the connector never reads
+(`EnvironmentConfigKeyCheckTest.strictIsNotTrippedByEnvironmentNoise`).
 
 ### 3.3 Logging
 
@@ -191,6 +217,12 @@ finding count.
   (the reviewed `DYNAMIC_READS` table: `offset.storage.jdbc.url`, `schema.history.internal.jdbc.url`,
   `offset.storage.jdbc.table.ddl`, `offset.storage.jdbc.offset.table.ddl`), `ConfigKeyCheckTest.scannerFailsOnUnregisteredRead`,
   `ConfigKeyCheckTest.scannerResolvesConstantsAndReportsDynamicReads`.
+- Dynamic namespaces: `ConfigKeyCheckTest.strictModeAcceptsConverterTransformAndPredicateOptions` (every converter,
+  transform and predicate option above is known with no finding and does not refuse a strict start),
+  `ConfigKeyCheckTest.bareConverterKeyStaysIgnored` (`converter.schemas.enable` and `schemas.enable` are still IGNORED,
+  and the reason names `value.converter.schemas.enable`), `ConfigKeyCheckTest.converterOptionNamesAreNotValidated`
+  (the documented cost of the pass-through, and a prefix with an empty suffix is not a key),
+  `ConfigKeyCheckTest.truststoreKeysAreKnown` (`database.ssl.truststore`, `database.ssl.truststore.password`).
 - Pin test: `ConfigKeyPinTest` is data-driven. `config-key-check/production-keys.tsv` pins every key of the external role
   template and of the in-repo deploy template, each with its expected kind. `config-key-check/shipped-keys.tsv`
   pins the findings of each shipped sample. `ConfigKeyPinTest.productionKeySetsAreClassifiedAsPinned` checks the default

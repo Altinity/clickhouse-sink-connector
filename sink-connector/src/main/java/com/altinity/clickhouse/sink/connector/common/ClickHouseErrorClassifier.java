@@ -106,6 +106,10 @@ public class ClickHouseErrorClassifier {
     // Spec 08.07 section 3.6: so is a proven-missing target table. Its error code is absent
     // (the throw carries none), so without this entry it classified UNKNOWN and the engine
     // restarted into the same wall until the handoff hard cap stopped it.
+    // Spec 08.01 section 3.2: a ReplacingMergeTree with no usable version column can never be
+    // versioned correctly, and the engine clause decides that, so the refusal is terminal like the
+    // bare-engine DELETE refusal. Before this entry it was a plain IllegalStateException: no error
+    // code, so it classified UNKNOWN and its worker retried forever.
     // Spec 08.04 section 3.3: so is a source column the ClickHouse table cannot store (absent
     // with schema evolution off, or refused by every automatic remediation). Only a positive
     // catalog answer raises it; a probe that could not answer raises the retriable
@@ -113,6 +117,7 @@ public class ClickHouseErrorClassifier {
     static final Set<Class<? extends Throwable>> TERMINAL_EXCEPTION_TYPES = Set.of(
             DebeziumConverter.ValueOutOfRangeException.class,
             BareReplacingMergeTreeDeleteRefusedException.class,
+            UnversionedReplacingMergeTreeException.class,
             MissingTargetTableException.class,
             MissingTargetColumnException.class);
 
