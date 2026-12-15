@@ -117,6 +117,15 @@ jobs:
           path: sink-connector-lightweight/target/clickhouse-debezium-embedded-*.jar
           if-no-files-found: error
 
+      # Pin the Go toolchain to the module's own version: without it the build
+      # uses whatever the runner image happens to carry, so the shipped binary
+      # is not reproducible and an image bump breaks it silently.
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: sink-connector-client/go.mod
+          cache-dependency-path: sink-connector-client/go.sum
+
       - name: Build with Go (AMD64)
         working-directory: sink-connector-client
         run: CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o sink-connector-client-amd64

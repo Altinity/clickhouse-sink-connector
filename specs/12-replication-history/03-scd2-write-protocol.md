@@ -36,7 +36,7 @@ of the new property, so the change can be audited.
 Notation: `k` = the source primary key (all its columns); `kb` / `ka` = the
 key of the before / after image of an UPDATE; `ts` = the event's `ts_sec`
 rendered as `DateTime` "without timezone adjustment" from the source
-timezone to the server timezone; `S` = the sentinel `2100-01-01 00:00:00`
+timezone to the server timezone; `S` = the sentinel, epoch `4102444800` (`2100-01-01T00:00:00Z`; Spec 12.04 section 3.5)
 (12.02 §3.1); `V = historyVersion(record)` — the snowflake encoding of the event's **standard** version (§3.5, §3.5.1); `tz` = the resolved server timezone id. All FINAL reads below are
 `SELECT ... FROM <table> FINAL WHERE <key predicate> AND `_valid_to` =
 toDateTime('S', 'tz') [AND `is_deleted` = 0]` — the **open-row predicate**;
@@ -52,7 +52,8 @@ Standard path (`CDC_RECORD_STATE_AFTER`): the after image is bound into the
 per-table INSERT template. `handleReplicationHistoryColumns` binds:
 - `_valid_from` = `ts`;
 - `_valid_to` = `S`;
-- `_operation` = the single-letter code `'C'` (or `'r'` for a snapshot row);
+- `_operation` = the single-letter code `'C'` (or `'r'` for a snapshot row,
+  chosen from the raw envelope `op` — §3.7);
 - `is_deleted` = 0 and `_version` = `V` (`handleVersionColumn` binds
   `historyVersion(record)` in history mode — the snowflake encoding of the
   standard version `ClickHouseStruct.calculateVersion` derives, §3.5.1).
@@ -346,11 +347,34 @@ Formal: `Replication.History.snowflake_encode_strict_mono`,
 `Replication.History.old_raw_sequence_version_loses_to_legacy_open_row`.
 
 ### 3.6 Timezones
-`ts` and `S` are converted with `convertWithoutTimeZoneAdjustment` from the
-source timezone (`source.datetime.timezone`, default UTC) to the server
-timezone; the statement literals wrap them in `toDateTime(..., 'tz')`. See
-12.02 §3.1 / Gap G-12.02-1 for the equality requirement between the
-statement timezone and the column timezone.
+`ts` and `S` are rendered by `ReplicationHistoryHandler.serverDateTime` as the
+**unix timestamp itself** (`Long.toString(epochSeconds)`, floored at 0 because a
+`DateTime` is an unsigned 32-bit count) and embedded as `toDateTime(<epoch>)`
+with no time-zone text at all.
+
+**Which timestamp.** The epoch comes from
+`ClickHouseStruct.effectiveEventTimestampSeconds()`, one helper for every history
+statement and for the truncate bulk-close: the record's `tsSec` when it is
+positive; else `ts_ms / 1000`; else `debezium_ts_ms / 1000`; else 0. On the
+Kafka Connect engine no value is assigned to `tsSec` (it keeps its `-1`
+sentinel; only the lightweight engine sets it), so reading `getTsSec()`
+directly wrote **epoch 0 — 1970-01-01** — into `_valid_from` and `_valid_to` of
+every Kafka Connect history row and closed rows at 1970 instead of the event
+time. `setAdditionalMetaData` also now reads `source.ts_sec`
+when the source carries it, ahead of the `ts_ms` fallback. No zone is involved, so no zone can shift the
+value: a wall-clock rendering lost the second occurrence of a DST fall-back hour
+and moved pre-1970 stamps. `source.ts_ms` is a true instant (12.04 §3.5 /
+Property T1), not a wall time in any zone, which is what makes this the correct
+form for it.
+
+This replaces the earlier `convertWithoutTimeZoneAdjustment` rendering, which
+converted source-zone wall time to the ClickHouse zone and wrapped it as
+`toDateTime(..., '<tz>')`. `database.connectionTimeZone` (Spec 07.03 §3.1.2) and
+`clickhouse.datetime.timezone` stay mandatory and still govern the zone-less
+DATETIME columns of the DATA path; they no longer take part in the history
+statements. See 12.02 §3.1 / Gap G-12.02-1 for the equality requirement between
+the statement timezone and the column timezone, which holds trivially here
+because the statement carries no timezone.
 
 ### 3.7 Operation codes
 SCD2 tables store the **single-letter** codes: `'C'`, `'r'`, `'U'`, `'D'`
@@ -359,6 +383,27 @@ a `TRUNCATE TABLE` (a `DROP TABLE` marker is `'D'`). The audit table of
 12.04 stores the enum **name** (`CREATE`, `UPDATE`, `DELETE`, `READ`,
 `TRUNCATE`); a consumer joining the two tables must translate (02.01 §3.5 c,
 G-12.04-2).
+
+**Which code a row carries is decided by the raw Debezium envelope `op`
+(`c`, `u`, `d`, `r`, `t`), not by `ClickHouseStruct.cdcOperation`.** The CDC
+operation cannot answer it: `ClickHouseConverter` deliberately maps both
+`op = c` and `op = r` to `CDC_OPERATION.CREATE`, because after-image section
+selection, batch grouping (`GroupInsertQueryWithBatchRecords`) and
+`PreparedStatementExecutor`'s dispatch all key on `READ → CREATE`. A binder
+that read the CDC operation therefore wrote `'C'` on every snapshot row and
+the `'r'` above was unreachable. `ClickHouseStruct.sourceOperation` keeps the
+raw envelope value beside the derived one, and
+`PreparedStatementFieldMapper.historyOperationCode(record)` binds `'r'` when
+that raw value is `r` (case-insensitively, as every other operation comparison
+in the binder is) and the CDC operation's code for every other value — `'C'`,
+`'U'`, `'D'`, `'T'`, an unrecognised operation, and a record carrying no raw
+operation at all. Streamed rows are unchanged.
+
+Snapshot *phase* is not a substitute for `op`: `source.snapshot` carries
+`true`, `first`, `first_in_data_collection`, `last`,
+`last_in_data_collection` and `incremental`, and the last of those covers
+incremental-snapshot rows whose `op` is a genuine `c`/`u`/`d` — those are
+streamed codes, not `'r'`.
 
 ### 3.8 What a reader must do
 - **Current state**: `SELECT ... FROM t FINAL WHERE _valid_to =
@@ -459,6 +504,9 @@ G-12.04-2).
 - `PreparedStatementFieldMapperUnboundColumnTest.testTemporalColumnsAreBoundParameters()` — §3.2 binding of `_valid_from` / `_valid_to`.
 - `PreparedStatementFieldMapperEngineColumnTest.testHistoryModeStatementWithLiteralEngineColumnsIsAccepted()` — §3.2 literal engine columns.
 - `QueryFormatterOperationColumnTest.testOperationColumnSurvives()` — `_operation` stays in the INSERT column list.
+- `PreparedStatementFieldMapperOperationColumnTest` — §3.1 / §3.7: a snapshot record (`op = r`, `cdcOperation = CREATE`) binds `'r'`; the streamed `c` / `u` / `d` / `t` rows still bind `'C'` / `'U'` / `'D'` / `'T'`; a record with no envelope `op`, a null metadata map, an unrecognised op or a non-String/empty op falls back to the CDC operation; the raw op never overwrites `cdcOperation` (dispatch keeps `READ -> CREATE`); history mode off binds nothing.
+- `ClickHouseStructSourceOperationTest` — §3.7: both constructors (Kafka Connect `metadata, operation` and lightweight `…, sourceRecord, committer, lastRecordInBatch`) populate `sourceOperation` from the envelope `op`, verbatim and only when it is a non-empty `String`.
+- `SourceRecordParserServiceSnapshotOperationTest` — §3.1 / §3.7 on the real lightweight record shape: `op = r` parses to `cdcOperation = CREATE` **and** `sourceOperation = "r"` while a streamed `c` parses to the same `CREATE` with `sourceOperation = "c"`, so the two are distinguishable only as intended; an envelope without `op` yields no struct at all.
 - `GroupInsertQueryHistoryMultiRowTest.historyModeStillEmitsOneRowPerUpdate()`, `GroupInsertQueryHistoryMultiRowTest.recordsAfterTheFirstUpdateSurviveInHistoryMode()`, `GroupInsertQueryHistoryMultiRowTest.allRowsOfAMultiRowUpdateAreGroupedInHistoryMode()` — one grouped entry per UPDATE, all rows of a multi-row statement.
 - `VersionHistoryIT.testValidToValidFromColumnsOnUpdateDelete()` — §3.1–§3.3 end to end without `FINAL`: after INSERT one open row; after UPDATE the close row (`is_deleted=0`, old image) and the new open row, and **no** deleted before copy; after DELETE a closed row and a `'D'` marker; after `OPTIMIZE ... FINAL` no active row.
 - `VersionHistoryInitialIT.testValidToValidFromColumnsOnUpdateDeleteWithInitialSnapshot()` — the same protocol read **with** `FINAL`: exactly two rows after the UPDATE (closed original + open new), deterministically, and the delete marker hidden after the DELETE.

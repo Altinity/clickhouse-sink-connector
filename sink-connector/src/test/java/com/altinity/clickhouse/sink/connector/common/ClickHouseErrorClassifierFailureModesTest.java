@@ -1,7 +1,9 @@
 package com.altinity.clickhouse.sink.connector.common;
 
 import com.altinity.clickhouse.sink.connector.db.batch.MissingTargetColumnException;
+import com.altinity.clickhouse.sink.connector.db.batch.StaleSchemaCacheException;
 import com.altinity.clickhouse.sink.connector.db.operations.ColumnTypeOverrideMismatchException;
+import com.altinity.clickhouse.sink.connector.executor.ClickHouseBatchWriter;
 import org.junit.jupiter.api.Disabled;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -65,18 +67,63 @@ public class ClickHouseErrorClassifierFailureModesTest {
     }
 
     @Test
-    @DisplayName("the connector's own deterministic refusals carry no code and are retried forever (pinned)")
-    public void connectorRefusalsAreUnknownAndRetried() {
-        // MissingTargetColumnException (spec 08.04), the IllegalStateException of a
-        // refused ReplacingMergeTree target or a refused delete marker (spec 08.01
-        // section 3.2): deterministic until the ClickHouse table is fixed, and
-        // retried with backoff so the fix is picked up without a restart.
-        assertEquals(ClickHouseErrorClassifier.ErrorCategory.UNKNOWN,
-                ClickHouseErrorClassifier.classify(new MissingTargetColumnException(
-                        "Column 'note' is carried by the source record but does not exist")));
+    @DisplayName("a refused ReplacingMergeTree version column is terminal; an inconclusive re-read is not")
+    public void connectorRefusalsSeparateRefusalFromInconclusiveRead() {
+        // Spec 08.01 section 3.2 / 08.07 section 3.1. This refusal used to be a
+        // plain IllegalStateException: it carries no ClickHouse code, so it
+        // classified UNKNOWN and its worker retried a condition only a table
+        // recreate could settle, filling the handoff FIFO until the hard cap
+        // stopped the engine. It is now the typed, registered terminal
+        // UnversionedReplacingMergeTreeException.
+        assertEquals(ClickHouseErrorClassifier.ErrorCategory.FATAL,
+                ClickHouseErrorClassifier.classify(new UnversionedReplacingMergeTreeException(
+                        "ReplacingMergeTree table db.t has no usable version column")),
+                "the engine clause decides this and ALTER cannot change it: no retry can succeed");
+        // A plain IllegalStateException -- any OTHER invariant -- is still not
+        // terminal. Only the typed refusal was registered, so the terminal set
+        // did not silently widen (spec 10.01 section 3.1).
         assertEquals(ClickHouseErrorClassifier.ErrorCategory.UNKNOWN,
                 ClickHouseErrorClassifier.classify(new IllegalStateException(
-                        "ReplacingMergeTree table db.t has no usable version column")));
+                        "some other invariant")),
+                "registering a type must not make every IllegalStateException terminal");
+        // StaleSchemaCacheException is retriable BY DESIGN: it means the metadata
+        // was inconclusive, not that the target is wrong (spec 08.04 section 3.1).
+        assertEquals(ClickHouseErrorClassifier.ErrorCategory.UNKNOWN,
+                ClickHouseErrorClassifier.classify(new StaleSchemaCacheException(
+                        "Re-read of db.t returned no columns while the record carries column 'note'")));
+    }
+
+    @Test
+    @DisplayName("a source column the target cannot store is terminal, so the batch stops instead of retrying")
+    public void missingTargetColumnIsFatal() {
+        // Spec 08.04 section 3.3. The throw carries no ClickHouse error code, so
+        // without the terminal-type registration it classifies UNKNOWN and its
+        // worker retries a condition only a schema change can settle -- the same
+        // shape as the missing-table loop of spec 08.07. Raising it requires a
+        // POSITIVE catalog answer; an inconclusive probe raises
+        // StaleSchemaCacheException, which stays retriable.
+        assertEquals(ClickHouseErrorClassifier.ErrorCategory.FATAL,
+                ClickHouseErrorClassifier.classify(new MissingTargetColumnException(
+                        "Column 'note' is carried by the source record but does not exist in "
+                                + "ClickHouse table db.t. Set schema.evolution=true to let the "
+                                + "connector add it, or add the column to the ClickHouse table.")),
+                "a column the target table cannot store cannot appear by retrying: stopping "
+                        + "names the column and the remedy, retrying hides both");
+    }
+
+    @Test
+    @DisplayName("the missing column is found through the batch-persistence wrapper the writer adds")
+    public void missingTargetColumnWrappedInBatchFailureIsFatal() {
+        // ClickHouseBatchWriter.persistRecords wraps anything that is not already
+        // a BatchPersistenceException, so the reason reaches the classifier as the
+        // cause of a wrapper with no code of its own.
+        assertEquals(ClickHouseErrorClassifier.ErrorCategory.FATAL,
+                ClickHouseErrorClassifier.classify(new ClickHouseBatchWriter.BatchPersistenceException(
+                        "Failed to persist a batch of records to ClickHouse (topics: s.db.t)",
+                        new MissingTargetColumnException(
+                                "Column 'note' is carried by the source record but does not exist "
+                                        + "in ClickHouse table db.t."))),
+                "hasTerminalCause walks the cause chain, so the wrapper must not hide the reason");
     }
 
     @Test
@@ -86,6 +133,49 @@ public class ClickHouseErrorClassifierFailureModesTest {
                 ClickHouseErrorClassifier.classify(new RuntimeException("Fatal ClickHouse error, stopping task",
                         new RuntimeException("wrapped", clickHouse(16, "No such column note in table db.t")))),
                 "a column removed out of band makes the cached INSERT name a missing column: code 16, FATAL");
+    }
+
+    @Test
+    @DisplayName("a target table the catalog reports missing is terminal, so the batch stops instead of retrying")
+    public void missingTargetTableIsFatal() {
+        // Spec 08.07 section 3.6. The throw carries no ClickHouse error code,
+        // so without the terminal-type registration it classifies UNKNOWN and
+        // the engine retries a condition that can never settle. On 2026-11-09
+        // that retry loop filled the handoff FIFO and stopped the connector
+        // every thirteen minutes, with a message about row counts and none
+        // about the table.
+        assertEquals(ClickHouseErrorClassifier.ErrorCategory.FATAL,
+                ClickHouseErrorClassifier.classify(new MissingTargetTableException(
+                        "Target table db.t does not exist in ClickHouse. Create the table, or enable "
+                                + "auto.create.tables, to resume replication.")),
+                "a dropped table cannot appear by retrying: stopping names the cause, retrying hides it");
+    }
+
+    @Test
+    @DisplayName("the missing table is found through the batch-persistence wrapper the writer adds")
+    public void missingTargetTableWrappedInBatchFailureIsFatal() {
+        // ClickHouseBatchWriter.persistRecords wraps anything that is not
+        // already a BatchPersistenceException, so the reason reaches the
+        // classifier as the cause of a wrapper with no code of its own.
+        assertEquals(ClickHouseErrorClassifier.ErrorCategory.FATAL,
+                ClickHouseErrorClassifier.classify(new ClickHouseBatchWriter.BatchPersistenceException(
+                        "Failed to persist a batch of records to ClickHouse (topics: s.db.t)",
+                        new MissingTargetTableException(
+                                "Target table db.t does not exist in ClickHouse."))),
+                "hasTerminalCause walks the cause chain, so the wrapper must not hide the reason");
+    }
+
+    @Test
+    @DisplayName("a batch failure with no terminal cause behind it is still retried (pinned)")
+    public void plainBatchFailureIsNotFatal() {
+        // Pinned so the terminal registration above cannot widen into "every
+        // batch failure stops the connector". A wrapper carrying no
+        // recognisable cause keeps the retry, which is what a transient
+        // network failure needs.
+        assertEquals(ClickHouseErrorClassifier.ErrorCategory.UNKNOWN,
+                ClickHouseErrorClassifier.classify(new ClickHouseBatchWriter.BatchPersistenceException(
+                        "Failed to persist a batch of records to ClickHouse (topics: s.db.t)")),
+                "without a code and without a terminal cause the outcome is unknown, and unknown is retried");
     }
 
     @Test

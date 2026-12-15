@@ -4,6 +4,8 @@ import com.altinity.clickhouse.sink.connector.ClickHouseSinkConnectorConfig;
 import com.altinity.clickhouse.sink.connector.ClickHouseSinkConnectorConfigVariables;
 import com.altinity.clickhouse.sink.connector.common.ClickHouseErrorClassifier;
 import com.altinity.clickhouse.sink.connector.common.Metrics;
+import com.altinity.clickhouse.sink.connector.common.MissingTargetTableException;
+import com.altinity.clickhouse.sink.connector.common.TimeZoneResolver;
 import com.altinity.clickhouse.sink.connector.common.Utils;
 import com.altinity.clickhouse.sink.connector.db.*;
 import com.altinity.clickhouse.sink.connector.db.batch.GroupInsertQueryWithBatchRecords;
@@ -141,6 +143,13 @@ public class ClickHouseBatchRunnable implements Runnable {
 
     /**
      * Map of topic name to DbWriter instance.
+     *
+     * <p>A {@link ConcurrentHashMap}, like the same map in
+     * {@link ClickHouseBatchWriter}: this task runs on every thread of the batch
+     * pool, and {@link #getDbWriterForTable} looks up, invalidates and inserts
+     * on it. A plain {@code HashMap} corrupts under a concurrent resize, and the
+     * check-then-act in the invalidation path would lose a writer another worker
+     * had just built.</p>
      */
     private Map<String, DbWriter> topicToDbWriterMap;
 
@@ -281,7 +290,9 @@ public class ClickHouseBatchRunnable implements Runnable {
             this.topic2TableMap = topic2TableMap;
         }
         //this.queryToRecordsMap = new HashMap<>();
-        this.topicToDbWriterMap = new HashMap<>();
+        // A ConcurrentHashMap: this task runs on every thread of the batch pool
+        // (clickhouse.thread.pool.size, default 10), and getDbWriterForTable mutates it.
+        this.topicToDbWriterMap = new ConcurrentHashMap<>();
         //this.topicToRecordsMap = new HashMap<>();
         this.retryBackoff = new RetryBackoff(
                 this.config.getLong(ClickHouseSinkConnectorConfigVariables
@@ -881,6 +892,22 @@ public class ClickHouseBatchRunnable implements Runnable {
         if(replicationLogOnly && replicationHistoryEnabled)  { 
             // skip the following for loop and continue to the next step
             log.debug("Replication log only mode is enabled, skipping the processing of records");
+            // The records were handed to the history table above, so they are
+            // processed as far as this mode goes: report their offsets, lag
+            // and binlog position, which are otherwise only updated by the
+            // regular write path that this mode skips.
+            updateMetricsForBatchWithoutTableWrite(currentBatch);
+            // The audit rows ARE the replica in this mode (spec 12.05 sections
+            // 3.1 and 3.2), so once addRecordsToHistoryTable returned without
+            // throwing they are durable and this batch's offsets may be
+            // committed. Without this merge durablyInsertedOffsets stayed empty
+            // for every partition, ClickHouseSinkTask.preCommit fell through to
+            // "trust Connect's offset", and Connect could commit past queued
+            // batches whose binlog_history rows were never written -- silent
+            // loss of audit rows on a restart. A throw from
+            // addRecordsToHistoryTable skips this block, so a failed audit
+            // write never advances the watermark.
+            mergeDurablyInsertedOffsets(currentBatch);
         } else {
             for (Map.Entry<String, List<ClickHouseStruct>> entry :
                     topicToRecordsMap.entrySet()) {
@@ -952,13 +979,66 @@ public class ClickHouseBatchRunnable implements Runnable {
     }
 
     /**
+     * Runs {@link #processBatch} for one batch, so the branches that need a
+     * ClickHouse connection to reach can be driven with that call overridden.
+     *
+     * @param batch          the batch to process as the worker's current one.
+     * @param sourceTimeZone the configured source zone (unused by the log-only branch).
+     * @param serverTimeZone the configured server zone (unused by the log-only branch).
+     * @throws Exception whatever the batch processing throws.
+     */
+    @VisibleForTesting
+    void processBatchForTest(List<ClickHouseStruct> batch, String sourceTimeZone,
+                             String serverTimeZone) throws Exception {
+        List<ClickHouseStruct> savedBatch = this.currentBatch;
+        List<List<ClickHouseStruct>> savedGroups = this.currentGroups;
+        try {
+            this.currentBatch = batch;
+            this.currentGroups = null;
+            processBatch(sourceTimeZone, serverTimeZone);
+        } finally {
+            // The production instance's coalesced-group bookkeeping is restored even
+            // when the batch throws, so this test hook can never leave the worker's
+            // current batch / groups nulled behind it.
+            this.currentBatch = savedBatch;
+            this.currentGroups = savedGroups;
+        }
+    }
+
+    /**
+     * Publishes the batch's metrics (partition offsets, source and Debezium lag,
+     * binlog position, GTID) for a batch that never goes through the table write
+     * path, as {@code replication_log_only} batches do. Failing to publish never
+     * fails the batch, as on the regular write path.
+     *
+     * @param batch the records of the batch.
+     */
+    @VisibleForTesting
+    void updateMetricsForBatchWithoutTableWrite(List<ClickHouseStruct> batch) {
+        BlockMetaData bmd = new BlockMetaData();
+        for (ClickHouseStruct record : batch) {
+            try {
+                bmd.update(record);
+            } catch (Exception e) {
+                log.error("**** ERROR: updating Prometheus", e);
+            }
+        }
+        try {
+            Metrics.updateMetrics(bmd);
+        } catch (Exception e) {
+            log.error("****** Error updating Metrics ******", e);
+        }
+    }
+
+    /**
      * Function to persist records to binlog history table when replication history mode is enabled.
      * @param records
      * @param sourceTimeZone
      * @param serverTimeZone
      * @throws SQLException
      */
-    private void addRecordsToHistoryTable(List<ClickHouseStruct> records, String sourceTimeZone, String serverTimeZone) throws SQLException {
+    @VisibleForTesting
+    void addRecordsToHistoryTable(List<ClickHouseStruct> records, String sourceTimeZone, String serverTimeZone) throws SQLException {
         if(config.getBoolean(ClickHouseSinkConnectorConfigVariables.REPLICATION_HISTORY_ENABLE.toString())) {
             String databaseName = config.getString(ClickHouseSinkConnectorConfigVariables.REPLICATION_HISTORY_DATABASE_NAME.toString());
             String tableName = config.getString(ClickHouseSinkConnectorConfigVariables.REPLICATION_HISTORY_TABLE_NAME.toString());
@@ -1025,7 +1105,10 @@ public class ClickHouseBatchRunnable implements Runnable {
             }
             log.info("Invalidating cached DbWriter for {} after DDL (version {} -> {})",
                     topicName, writer.getCacheInvalidationVersion(), currentVersion);
-            this.topicToDbWriterMap.remove(topicName);
+            // Conditional remove: only the stale writer is evicted. A worker that
+            // rebuilt this topic concurrently has already put a current writer
+            // here, and an unconditional remove would evict THAT one.
+            this.topicToDbWriterMap.remove(topicName, writer);
             invalidated = true;
         }
         writer = new DbWriter(this.dbCredentials.getHostName(),
@@ -1034,6 +1117,11 @@ public class ClickHouseBatchRunnable implements Runnable {
                 this.dbCredentials.getPassword(), this.config, record,
                 connection);
         writer.setCacheInvalidationVersion(currentVersion);
+        // The last builder of a given cache version wins. A rebuild triggered by a
+        // competing invalidation is idempotent -- both writers read the same
+        // ClickHouse schema at the same table version -- so no lock is needed
+        // around the check-then-act above (and holding one across the DbWriter
+        // constructor would serialise every pool worker on a metadata read).
         this.topicToDbWriterMap.put(topicName, writer);
         // Log the resolved schema whenever this table has seen a DDL (version > 0).
         // This covers both rebuilding a stale writer and building a fresh writer at
@@ -1062,29 +1150,18 @@ public class ClickHouseBatchRunnable implements Runnable {
     }
 
     /**
-     * Returns the ClickHouse server timezone.
+     * Returns the ClickHouse-side zone the sink writes DateTime values in: the configured
+     * {@code clickhouse.datetime.timezone}, which is mandatory (Spec 07.03 section 3.1.2). The config
+     * constructor refuses an unset value, and an unresolvable one throws here. The server's zone is never read.
      *
      * @param config the connector configuration
-     * @return a ZoneId representing the server timezone
+     * @return the configured ClickHouse zone
      */
     public ZoneId getServerTimeZone(ClickHouseSinkConnectorConfig config) {
         String userProvidedTimeZone = config.getString(
                 ClickHouseSinkConnectorConfigVariables.
                         CLICKHOUSE_DATETIME_TIMEZONE.toString());
-        // Validate if timezone string is valid.
-        ZoneId userProvidedTimeZoneId = null;
-        try {
-            if (!userProvidedTimeZone.isEmpty()) {
-                userProvidedTimeZoneId = ZoneId.of(userProvidedTimeZone);
-            }
-        } catch (Exception e) {
-            log.error("**** Error parsing user provided timezone:" +
-                    userProvidedTimeZone + e.toString());
-        }
-        if (userProvidedTimeZoneId != null) {
-            return userProvidedTimeZoneId;
-        }
-        return new DBMetadata(config).getServerTimeZone(systemConnection());
+        return TimeZoneResolver.clickHouseZone(userProvidedTimeZone);
     }
 
     /**
@@ -1171,6 +1248,31 @@ public class ClickHouseBatchRunnable implements Runnable {
      * @return true if processing succeeds; false otherwise
      * @throws Exception if an error occurs during processing
      */
+    /**
+     * Advances the shared durable-offset watermark over every record of a batch
+     * that is now durably in ClickHouse (max offset per {@code TopicPartition}).
+     *
+     * <p>Called only after the rows are durable -- never on a failure path --
+     * so {@code ClickHouseSinkTask.preCommit()} can only commit offsets whose
+     * rows are actually written (spec 09.01 section 3.2).</p>
+     *
+     * @param records the records whose rows are durable; null entries and
+     *                records without a topic or partition are skipped.
+     */
+    void mergeDurablyInsertedOffsets(List<ClickHouseStruct> records) {
+        if (records == null) {
+            return;
+        }
+        for (ClickHouseStruct record : records) {
+            if (record.getKafkaPartition() == null || record.getTopic() == null) {
+                continue;
+            }
+            this.durablyInsertedOffsets.merge(
+                    new TopicPartition(record.getTopic(), record.getKafkaPartition()),
+                    record.getKafkaOffset(), Math::max);
+        }
+    }
+
     boolean processRecordsByTopic(String topicName,
                                   List<ClickHouseStruct> records)
             throws Exception {
@@ -1194,13 +1296,7 @@ public class ClickHouseBatchRunnable implements Runnable {
         // before reaching the merge below, and the watermark must reflect
         // every row that is actually durable, whichever attempt wrote it.
         if (!records.isEmpty() && records.stream().allMatch(ClickHouseStruct::isAppliedToClickHouse)) {
-            for (ClickHouseStruct record : records) {
-                if (record.getKafkaPartition() != null && record.getTopic() != null) {
-                    this.durablyInsertedOffsets.merge(
-                            new TopicPartition(record.getTopic(), record.getKafkaPartition()),
-                            record.getKafkaOffset(), Math::max);
-                }
-            }
+            mergeDurablyInsertedOffsets(records);
             return true;
         }
         //The user parameter will override the topic mapping to table.
@@ -1222,21 +1318,6 @@ public class ClickHouseBatchRunnable implements Runnable {
 
         DbWriter writer = getDbWriterForTable(topicName, tableName, databaseName,
                 firstRecord, databaseConn);
-        // Sorting key passed as a supplier, not a snapshot: this executor is
-        // built BEFORE the metadata-retry block below, which is where a table
-        // created by DDL (rather than by auto-create) first resolves its
-        // sorting key. A value captured here would still be empty, and the
-        // writer would then silently skip the UPDATE tombstone.
-        final DbWriter sortingKeySource = writer;
-        PreparedStatementExecutor preparedStatementExecutor = new
-                PreparedStatementExecutor(
-                        writer != null ? writer.getReplacingMergeTreeDeleteColumn() : null,
-                        writer != null && writer.isReplacingMergeTreeWithIsDeletedColumn(),
-                        writer != null ? writer.getSignColumn() : null,
-                        writer != null ? writer.getVersionColumn() : null,
-                        writer != null ? writer.getDatabaseName() : databaseName,
-                        getServerTimeZone(this.config),
-                        sortingKeySource != null ? sortingKeySource::getSortingKeyColumns : null);
         if (writer == null || writer.wasTableMetaDataRetrieved() == false) {
             log.error(String.format("*** TABLE METADATA not retrieved for " +
                             "Database(%s), table(%s) retrying",
@@ -1250,13 +1331,51 @@ public class ClickHouseBatchRunnable implements Runnable {
                 writer.updateColumnNameToDataTypeMap();
             if (writer == null ||
                     writer.wasTableMetaDataRetrieved() == false) {
+                // Three states produce an unresolved writer and they need
+                // opposite responses (spec 08.07 sections 3.1 and 3.3). A table
+                // the catalog positively reports missing can never settle by
+                // retrying; left as a retry it fills the handoff FIFO and trips
+                // the hard cap, which reads as a performance problem and names
+                // neither the table nor the cause. A table the catalog reports
+                // PRESENT whose engine or column list came back empty is a
+                // retriable metadata read -- but the batch must not fall
+                // through to the executor either: with engine == null the
+                // version / sign / delete columns are unresolved and a DELETE
+                // would land as a live row. Only an
+                // inconclusive probe stays a plain retry.
+                if (writer == null) {
+                    log.error(String.format("*** TABLE METADATA not retrieved for " +
+                            "Database(%s), table(%s), retrying on next attempt",
+                            databaseName, tableName));
+                    return false;
+                }
+                DbWriter.classifyUnresolvedWriter(writer,
+                        writer.getDatabaseName() + "." + writer.getTableName());
                 log.error(String.format("*** TABLE METADATA not retrieved for " +
                                 "Database(%s), table(%s), retrying on next attempt",
-                        writer != null ? writer.getDatabaseName() : databaseName,
-                        writer != null ? writer.getTableName() : tableName));
+                        writer.getDatabaseName(), writer.getTableName()));
                 return false;
             }
         }
+        // The executor is built only now, after the metadata-retry block above:
+        // the version / sign / delete columns it binds are resolved by
+        // DbWriter.updateColumnNameToDataTypeMap(), so a writer first built
+        // while the table was missing has none of them until that refresh. An
+        // executor built before it captured null and, for a custom
+        // ReplacingMergeTree(ver, del), omitted both columns from the INSERT
+        // (stored as 0: a delete landed as a live row). Past this point the
+        // writer is non-null and its metadata is retrieved.
+        final DbWriter resolvedWriter = writer;
+        PreparedStatementExecutor preparedStatementExecutor = new
+                PreparedStatementExecutor(
+                        resolvedWriter.getReplacingMergeTreeDeleteColumn(),
+                        resolvedWriter.isReplacingMergeTreeWithIsDeletedColumn(),
+                        resolvedWriter.getSignColumn(),
+                        resolvedWriter.getVersionColumn(),
+                        resolvedWriter.getDatabaseName(),
+                        getServerTimeZone(this.config),
+                        // A supplier, not a snapshot: the sorting key is read on use.
+                        resolvedWriter::getSortingKeyColumns);
         // Step 1: The Batch Insert with preparedStatement in JDBC works by
         // forming the Query and then adding records to the Batch.
         // This step creates an ordered list of segments, each a Map of

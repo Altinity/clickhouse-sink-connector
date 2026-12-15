@@ -72,7 +72,7 @@ Changed:
 | aopalliance:aopalliance:1.0 | Public Domain | http://aopalliance.sourceforge.net/ |
 | at.yawk.lz4:lz4-java:1.10.4 | Apache-2.0 | https://www.apache.org/licenses/LICENSE-2.0.txt |
 | ch.qos.reload4j:reload4j:1.2.25 | Apache-2.0 | https://www.apache.org/licenses/LICENSE-2.0.txt |
-| com.alibaba:fastjson:1.2.83 | Apache-2.0 | https://www.apache.org/licenses/LICENSE-2.0.txt |
+| com.alibaba:fastjson:1.2.84 | Apache-2.0 | https://www.apache.org/licenses/LICENSE-2.0.txt |
 | com.clickhouse:clickhouse-client:0.9.8 | Apache-2.0 | https://www.apache.org/licenses/LICENSE-2.0.txt |
 | com.clickhouse:clickhouse-data:0.9.8 | Apache-2.0 | https://www.apache.org/licenses/LICENSE-2.0.txt |
 | com.clickhouse:clickhouse-http-client:0.9.8 | Apache-2.0 | https://www.apache.org/licenses/LICENSE-2.0.txt |
@@ -158,7 +158,7 @@ Changed:
 | javax.xml.bind:jaxb-api:2.3.1 | CDDL-1.1 | licenses/CDDL-1.1.md |
 | org.antlr:antlr4-runtime:4.13.1 | BSD-3-Clause | https://opensource.org/license/bsd-3-clause |
 | org.antlr:antlr4-runtime:4.13.2 | BSD-3-Clause | https://opensource.org/license/bsd-3-clause |
-| org.apache.avro:avro:1.9.0 | Apache-2.0 | https://www.apache.org/licenses/LICENSE-2.0.txt |
+| org.apache.avro:avro:1.11.4 | Apache-2.0 | https://www.apache.org/licenses/LICENSE-2.0.txt |
 | org.apache.commons:commons-lang3:3.12.0 | Apache-2.0 | https://www.apache.org/licenses/LICENSE-2.0.txt |
 | org.apache.httpcomponents.client5:httpclient5:5.4.4 | Apache-2.0 | https://www.apache.org/licenses/LICENSE-2.0.txt |
 | org.apache.httpcomponents.core5:httpcore5:5.3.4 | Apache-2.0 | https://www.apache.org/licenses/LICENSE-2.0.txt |

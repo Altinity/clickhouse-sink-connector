@@ -73,7 +73,7 @@ public class KeylessTablePreflightTest {
     @Test
     public void testWarningNamesTheTablesAndTheFix() {
         String msg = KeylessTablePreflight.warningPreExisting(
-                Arrays.asList("app.events", "app.audit"));
+                Arrays.asList("app.events", "app.audit"), true);
 
         Assert.assertTrue("must name every offending table", msg.contains("app.events"));
         Assert.assertTrue(msg.contains("app.audit"));
@@ -328,9 +328,15 @@ public class KeylessTablePreflightTest {
 
         Properties verify = new Properties();
         verify.setProperty("database.ssl.mode", "verify_identity");
-        Assert.assertTrue("certificate verification must not be silently disabled",
-                KeylessTablePreflight.jdbcUrl("db", "3306", verify)
-                        .contains("verifyServerCertificate=true"));
+        // verify_identity must ask Connector/J for hostname verification.
+        // verifyServerCertificate=true only validated the CHAIN, so a valid
+        // certificate for any host was accepted; the explicit sslMode is what
+        // Connector/J actually acts on once it is set.
+        String verifyUrl = KeylessTablePreflight.jdbcUrl("db", "3306", verify);
+        Assert.assertTrue("certificate verification must not be silently disabled: " + verifyUrl,
+                verifyUrl.contains("sslMode=VERIFY_IDENTITY"));
+        Assert.assertTrue("TLS is mandatory in a verifying mode: " + verifyUrl,
+                verifyUrl.contains("requireSSL=true"));
 
         Properties disabled = new Properties();
         disabled.setProperty("database.ssl.mode", "disabled");
@@ -354,6 +360,219 @@ public class KeylessTablePreflightTest {
         Assert.assertTrue("and plaintext when not, so it must not be mandatory",
                 url.contains("requireSSL=false"));
         Assert.assertTrue("the check must never hang a startup", url.contains("connectTimeout="));
+    }
+
+    /**
+     * verify_ca and verify_identity are DIFFERENT transports.
+     *
+     * <p>Connector/J verifies the server certificate chain under both, but the
+     * HOSTNAME only under {@code sslMode=VERIFY_IDENTITY} (Connector/J manual,
+     * "Security": VERIFY_IDENTITY is "Like VERIFY_CA, but additionally verify that
+     * the server certificate matches the host to which the connection is
+     * attempted"). Collapsing both into {@code verifyServerCertificate=true}, as
+     * this did, accepted a valid certificate for any host -- on the connection
+     * that then sends {@code database.user} and {@code database.password}.</p>
+     */
+    @Test
+    public void testVerifyCaAndVerifyIdentityAreDistinct() {
+        Properties ca = new Properties();
+        ca.setProperty("database.ssl.mode", "verify_ca");
+        String caUrl = KeylessTablePreflight.jdbcUrl("db", "3306", ca);
+        Assert.assertTrue("verify_ca verifies the chain: " + caUrl,
+                caUrl.contains("sslMode=VERIFY_CA"));
+        Assert.assertFalse("verify_ca must NOT claim hostname verification: " + caUrl,
+                caUrl.contains("VERIFY_IDENTITY"));
+        Assert.assertTrue("TLS is mandatory in a verifying mode: " + caUrl,
+                caUrl.contains("requireSSL=true"));
+
+        Properties identity = new Properties();
+        identity.setProperty("database.ssl.mode", "verify_identity");
+        String identityUrl = KeylessTablePreflight.jdbcUrl("db", "3306", identity);
+        Assert.assertTrue("verify_identity must perform hostname verification: " + identityUrl,
+                identityUrl.contains("sslMode=VERIFY_IDENTITY"));
+        Assert.assertTrue("TLS is mandatory in a verifying mode: " + identityUrl,
+                identityUrl.contains("requireSSL=true"));
+        // JUnit 4's message overload is (message, unexpected, actual); the
+        // JUnit 5 (actual, expected, message) order would compare the two URLs
+        // and report the message as the expected value.
+        Assert.assertNotEquals("an operator who asked for hostname verification must not get chain-only",
+                caUrl, identityUrl);
+    }
+
+    /**
+     * Debezium's default {@code preferred} may fall back to plaintext, but that is
+     * not a reason to also permit the RSA public-key exchange: with
+     * {@code allowPublicKeyRetrieval=true} a man in the middle can harvest the
+     * {@code caching_sha2_password} exchange. Only {@code disabled}, where the link
+     * is necessarily plaintext, needs it.
+     */
+    @Test
+    public void testPublicKeyRetrievalIsOnlyAllowedWhenTlsIsDisabled() {
+        Properties preferred = new Properties();
+        preferred.setProperty("database.ssl.mode", "preferred");
+        String preferredUrl = KeylessTablePreflight.jdbcUrl("db", "3306", preferred);
+        Assert.assertFalse("preferred can still use TLS: " + preferredUrl,
+                preferredUrl.contains("allowPublicKeyRetrieval"));
+
+        String defaultUrl = KeylessTablePreflight.jdbcUrl("db", "3306", new Properties());
+        Assert.assertFalse("the default is preferred: " + defaultUrl,
+                defaultUrl.contains("allowPublicKeyRetrieval"));
+
+        for (String mode : new String[] {"required", "verify_ca", "verify_identity"}) {
+            Properties props = new Properties();
+            props.setProperty("database.ssl.mode", mode);
+            String url = KeylessTablePreflight.jdbcUrl("db", "3306", props);
+            Assert.assertFalse(mode + " is TLS-only, so no public key retrieval: " + url,
+                    url.contains("allowPublicKeyRetrieval"));
+        }
+
+        Properties disabled = new Properties();
+        disabled.setProperty("database.ssl.mode", "disabled");
+        String disabledUrl = KeylessTablePreflight.jdbcUrl("db", "3306", disabled);
+        Assert.assertTrue("plaintext-only needs public key retrieval for caching_sha2_password: "
+                + disabledUrl, disabledUrl.contains("allowPublicKeyRetrieval=true"));
+    }
+
+    /**
+     * A deployment that pins its own CA must be able to tell the preflight about
+     * it, in Connector/J's own property names. Debezium 3.1.3 defines only
+     * {@code database.ssl.mode}, so without this forwarding the preflight used the
+     * SYSTEM trust store while the connector used the configured one: the check
+     * then failed and was skipped on exactly the servers that need it.
+     */
+    @Test
+    public void testTrustStoreIsForwardedInConnectorJNames() {
+        Properties props = new Properties();
+        props.setProperty("database.ssl.mode", "verify_identity");
+        props.setProperty("database.ssl.truststore", "file:///etc/pki/mysql/ca.jks");
+        props.setProperty("database.ssl.truststore.password", "changeit");
+
+        String url = KeylessTablePreflight.jdbcUrl("db", "3306", props);
+        Assert.assertTrue("the truststore path must reach Connector/J: " + url,
+                url.contains("trustCertificateKeyStoreUrl="));
+        Assert.assertTrue("the path is URL-encoded so its ':' and '/' survive: " + url,
+                url.contains("file%3A%2F%2F%2Fetc%2Fpki%2Fmysql%2Fca.jks"));
+        Assert.assertTrue("the truststore password must reach Connector/J: " + url,
+                url.contains("trustCertificateKeyStorePassword=changeit"));
+
+        // A verifying mode without a truststore stays as it was: no empty properties.
+        Properties plain = new Properties();
+        plain.setProperty("database.ssl.mode", "verify_ca");
+        String plainUrl = KeylessTablePreflight.jdbcUrl("db", "3306", plain);
+        Assert.assertFalse("no truststore configured: " + plainUrl,
+                plainUrl.contains("trustCertificateKeyStore"));
+    }
+
+    /**
+     * The truststore password travels in the URL, so anything that reports the URL
+     * must have it redacted first. This pins the redaction the catch block applies
+     * to driver messages.
+     */
+    @Test
+    public void testTrustStorePasswordIsRedactedFromReportedFailures() {
+        Properties props = new Properties();
+        props.setProperty("database.ssl.truststore.password", "s3cr3t-value");
+        String message = "Could not connect to jdbc:mysql://db:3306/?trustCertificateKeyStorePassword=s3cr3t-value";
+        String reported = KeylessTablePreflight.redactSecrets(message, props);
+        Assert.assertFalse("the password must not be reported: " + reported,
+                reported.contains("s3cr3t-value"));
+        Assert.assertTrue("the value is replaced in place: " + reported, reported.contains("<redacted>"));
+
+        Assert.assertEquals("plain", KeylessTablePreflight.redactSecrets("plain", props));
+        Assert.assertNull(KeylessTablePreflight.redactSecrets(null, props));
+        Assert.assertEquals("plain", KeylessTablePreflight.redactSecrets("plain", new Properties()));
+    }
+
+    /**
+     * EVERY exception line this class logs goes through {@code redactSecrets},
+     * not only the outer catch.
+     *
+     * <p>{@code makeReadOnly} and the {@code @@GLOBAL} read run on the very
+     * connection whose JDBC URL carries {@code trustCertificateKeyStorePassword},
+     * so a driver message quoting that URL would leak the password. Source-level
+     * assertion: no {@code e.toString()} / {@code e.getMessage()} may reach a log
+     * call without a {@code redactSecrets(...)} wrapper on the same statement.</p>
+     */
+    @Test
+    public void testEveryLoggedExceptionTextIsRedacted() throws Exception {
+        String source = String.join("\n", Files.readAllLines(sourceFile()));
+        String[] lines = source.split("\n");
+        int exceptionTextSites = 0;
+        for (int i = 0; i < lines.length; i++) {
+            String code = lines[i].trim();
+            if (code.startsWith("*") || code.startsWith("//") || code.startsWith("/*")) {
+                continue;
+            }
+            boolean exceptionText = code.contains("e.toString()") || code.contains("e.getMessage()");
+            if (!exceptionText) {
+                continue;
+            }
+            // Find the statement this argument belongs to: walk BACK to the line that
+            // starts the log call, then FORWARD to its terminator, and require the
+            // wrapper somewhere in that whole statement. A log call that spans lines
+            // still passes; one that passes the exception text straight through does
+            // not.
+            int start = i;
+            for (int j = i; j >= 0 && j >= i - 15; j--) {
+                String candidate = lines[j].trim();
+                if (candidate.startsWith("log.")) {
+                    start = j;
+                    break;
+                }
+                if (candidate.endsWith(";") && j != i) {
+                    break;
+                }
+            }
+            StringBuilder statement = new StringBuilder();
+            for (int j = start; j < Math.min(start + 20, lines.length); j++) {
+                String part = lines[j].trim();
+                statement.append(part).append(' ');
+                if (part.endsWith(";")) {
+                    break;
+                }
+            }
+            if (!statement.toString().startsWith("log.")) {
+                // The exception text never reaches a log call: it is used some other
+                // way, so this scan has nothing to assert.
+                continue;
+            }
+            exceptionTextSites++;
+            Assert.assertTrue("exception text reaches a log call unredacted at line " + (i + 1)
+                            + ": " + statement.toString().trim(),
+                    statement.toString().contains("redactSecrets("));
+        }
+        Assert.assertTrue("found no exception-logging sites at all -- the scan is not working",
+                exceptionTextSites > 0);
+    }
+
+    /**
+     * A {@code UNIQUE KEY uq (name(10))} is a PREFIX index: two rows agreeing in
+     * their first ten characters collide on it, so it is not a row identity.
+     * {@code information_schema.statistics} marks it {@code sub_part = 10}. An
+     * expression index marks {@code column_name = NULL}. Counting either as a key
+     * is a false PASS, the one outcome worse than a false report.
+     */
+    @Test
+    public void testPrefixAndExpressionIndexesAreNotRowIdentity() {
+        String sql = KeylessTablePreflight.keylessTablesQuery(null);
+
+        Assert.assertTrue("a prefix index (sub_part set) must be disqualified: " + sql,
+                sql.contains("s.sub_part IS NULL"));
+        Assert.assertTrue("an expression index has no column_name: " + sql,
+                sql.contains("s.column_name IS NOT NULL"));
+
+        // Both predicates must sit inside the unique-key subquery, before its GROUP BY.
+        int exists = sql.indexOf("NOT EXISTS (");
+        int groupBy = sql.indexOf("GROUP BY s.index_name");
+        Assert.assertTrue("sub_part belongs inside the NOT EXISTS: " + sql,
+                exists >= 0 && sql.indexOf("s.sub_part IS NULL") > exists
+                        && sql.indexOf("s.sub_part IS NULL") < groupBy);
+        Assert.assertTrue("column_name belongs inside the NOT EXISTS: " + sql,
+                sql.indexOf("s.column_name IS NOT NULL") > exists
+                        && sql.indexOf("s.column_name IS NOT NULL") < groupBy);
+
+        // The narrowing keeps the existing per-index nullable test intact.
+        Assert.assertTrue(sql.contains("HAVING SUM(CASE WHEN c.is_nullable = 'YES' THEN 1 ELSE 0 END) = 0"));
     }
 
     /**
@@ -429,6 +648,77 @@ public class KeylessTablePreflightTest {
 
         Assert.assertEquals(keyless,
                 KeylessTablePreflight.withoutExcluded(keyless, new Properties()));
+    }
+
+    /**
+     * The banner advice follows the REAL state of {@code sql_generate_invisible_primary_key}: with it OFF the
+     * operator must be told to turn it on; claiming it is ON would say new tables are safe when they are not.
+     */
+    @Test
+    public void testPreExistingWarningReflectsGipkOffAndOn() {
+        List<String> tables = Arrays.asList("app.events");
+
+        String off = KeylessTablePreflight.warningPreExisting(tables, false);
+        Assert.assertTrue("GIPK off: must tell the operator how to turn it on",
+                off.contains("SET GLOBAL sql_generate_invisible_primary_key = ON"));
+        Assert.assertFalse("GIPK off: must not claim it is already on",
+                off.contains("is ON, so tables created from now"));
+
+        String on = KeylessTablePreflight.warningPreExisting(tables, true);
+        Assert.assertTrue("GIPK on: existing tables still need an ALTER", on.contains("NOT retroactive"));
+        Assert.assertFalse("GIPK on: no advice to turn it on", on.contains("SET GLOBAL"));
+    }
+
+    /** Table filters are case-insensitive, like Debezium's and {@code DdlCaptureFilter}'s. */
+    @Test
+    public void testTableExcludeListIsCaseInsensitive() {
+        Properties props = new Properties();
+        props.setProperty("table.exclude.list", "APP[.]Alembic_Version");
+
+        List<String> keyless = Arrays.asList("app.alembic_version", "app.trade");
+
+        Assert.assertEquals(Collections.singletonList("app.trade"),
+                KeylessTablePreflight.withoutExcluded(keyless, props));
+    }
+
+    @Test
+    public void testTableIncludeListIsCaseInsensitive() {
+        Properties props = new Properties();
+        props.setProperty("table.include.list", "APP[.]TRADE.*");
+
+        List<String> keyless = Arrays.asList("app.trade_scratch", "app.alembic_version");
+
+        Assert.assertEquals("only the included table, matched regardless of case, still blocks",
+                Collections.singletonList("app.trade_scratch"),
+                KeylessTablePreflight.withoutExcluded(keyless, props));
+    }
+
+    /** A table in a database named by {@code database.exclude.list} is not replicated, so it is not reported. */
+    @Test
+    public void testDatabaseExcludeListIsRespected() {
+        Properties props = new Properties();
+        props.setProperty("database.exclude.list", "scratch_.*,Archive");
+
+        List<String> keyless = Arrays.asList(
+                "SCRATCH_1.events",    // pattern, matched regardless of case
+                "archive.audit",       // literal, matched regardless of case
+                "archive_old.audit",   // anchored: not the excluded literal
+                "app.events");
+
+        Assert.assertEquals(Arrays.asList("archive_old.audit", "app.events"),
+                KeylessTablePreflight.withoutExcluded(keyless, props));
+    }
+
+    /** An unparseable database pattern is ignored, never treated as a match that hides a keyless table. */
+    @Test
+    public void testUnparseableDatabaseExcludePatternFailsSafe() {
+        Properties props = new Properties();
+        props.setProperty("database.exclude.list", "*[bad(regex,scratch");
+
+        List<String> keyless = Arrays.asList("scratch.events", "app.events");
+
+        Assert.assertEquals(Collections.singletonList("app.events"),
+                KeylessTablePreflight.withoutExcluded(keyless, props));
     }
 
     /**

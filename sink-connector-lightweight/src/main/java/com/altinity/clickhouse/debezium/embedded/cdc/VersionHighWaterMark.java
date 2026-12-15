@@ -3,6 +3,7 @@ package com.altinity.clickhouse.debezium.embedded.cdc;
 import com.altinity.clickhouse.debezium.embedded.ddl.DdlCaptureFilter;
 import com.altinity.clickhouse.sink.connector.ClickHouseSinkConnectorConfig;
 import com.altinity.clickhouse.sink.connector.ClickHouseSinkConnectorConfigVariables;
+import com.altinity.clickhouse.sink.connector.common.SnowFlakeId;
 import com.altinity.clickhouse.sink.connector.common.Utils;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -87,6 +88,15 @@ public final class VersionHighWaterMark {
     /** A decoded floor more than this far past the connector clock is not a timestamp. */
     static final long PLAUSIBLE_FUTURE_MS = 24L * 60 * 60 * 1000;
 
+    /**
+     * How far past the connector clock a decoded floor is still taken for a clock step
+     * and seeded as is (FM-02.02-4). Beyond it the value is not a sequence-domain
+     * timestamp: either a snowflake-domain mark (spec 02.02 section 3.5.1) -- in 2026
+     * a snowflake value decodes about seven years ahead as a sequence value, and the
+     * gap grows each year -- or a sentinel.
+     */
+    static final long MAX_FUTURE_MARK_MS = 365L * 24 * 60 * 60 * 1000;
+
     /** Attempts and delay for persisting the horizon before failing loudly. */
     static final int DEFAULT_WRITE_ATTEMPTS = 30;
     static final long DEFAULT_WRITE_RETRY_MS = 2_000L;
@@ -113,10 +123,26 @@ public final class VersionHighWaterMark {
 
     private final Supplier<Connection> connections;
     private final String offsetTable;
-    private final String database;
     private final LongSupplier clock;
     private final int writeAttempts;
     private final long writeRetryMs;
+
+    /**
+     * The database the mark table lives in: the qualifier of the configured offset
+     * table name, or -- for an unqualified name -- the database the ClickHouse
+     * connection is current in (resolved once, lazily). Never guessed.
+     */
+    private volatile String database;
+
+    /**
+     * Guards the mutable state below. A {@link java.util.concurrent.locks.ReentrantLock}
+     * rather than {@code synchronized} so that the retry delay in {@link #cover} can be
+     * taken OUTSIDE it: {@code cover} runs on the dispatch thread, and holding the same
+     * monitor across a {@link Thread#sleep} blocked {@link #load} and {@link #seedFloor}
+     * -- and so a re-setup after an engine retry -- for the whole retry budget.
+     */
+    private final java.util.concurrent.locks.ReentrantLock lock =
+            new java.util.concurrent.locks.ReentrantLock();
 
     /** The horizon in force: every version handed off so far is {@code <= horizon}. */
     private long horizon = 0L;
@@ -136,7 +162,11 @@ public final class VersionHighWaterMark {
         this.connections = connections;
         this.offsetTable = offsetTable.replace("\"", "").replace("`", "");
         int dot = this.offsetTable.indexOf('.');
-        this.database = dot > 0 ? this.offsetTable.substring(0, dot) : "system";
+        // An unqualified name is resolved against the connection's current database
+        // when it is first needed. It is NOT defaulted to "system": that database is
+        // read-only in ClickHouse, so the CREATE failed and the start was refused with
+        // a message that named neither the property nor the required form.
+        this.database = dot > 0 ? this.offsetTable.substring(0, dot) : null;
         this.clock = clock;
         this.writeAttempts = writeAttempts;
         this.writeRetryMs = writeRetryMs;
@@ -147,7 +177,9 @@ public final class VersionHighWaterMark {
      * ({@code offset.storage.jdbc.table.name}, e.g. {@code db.replica_source_info}).
      *
      * @param connections supplies the ClickHouse connection to use for each statement.
-     * @param offsetTable the fully qualified offset table name.
+     * @param offsetTable the offset table name; a {@code database.table} form is
+     *                    preferred, an unqualified one is resolved against the
+     *                    connection's current database.
      * @return the mark, with production retry settings.
      */
     static VersionHighWaterMark forOffsetTable(Supplier<Connection> connections, String offsetTable) {
@@ -155,17 +187,64 @@ public final class VersionHighWaterMark {
                 DEFAULT_WRITE_ATTEMPTS, DEFAULT_WRITE_RETRY_MS);
     }
 
+    /**
+     * The database holding the mark table.
+     *
+     * @return the qualifier of the offset table name, or the connection's current
+     *         database when the name is unqualified.
+     * @throws IllegalStateException when an unqualified name cannot be resolved to a
+     *                               writable database; the message names the property.
+     */
     String database() {
+        if (database != null) {
+            return database;
+        }
+        String current;
+        try {
+            current = currentDatabase();
+        } catch (SQLException e) {
+            throw unresolved(e.toString());
+        }
+        if (current == null || current.isBlank() || "system".equalsIgnoreCase(current)) {
+            throw unresolved("the connection's current database is " + current);
+        }
+        database = current;
         return database;
     }
 
+    /**
+     * Reads {@code currentDatabase()} on the supplied connection: the database an
+     * unqualified table name in a statement resolves against, which is exactly the
+     * rule Debezium's JDBC offset store applies (it interpolates the configured name
+     * into its statement unchanged).
+     */
+    private String currentDatabase() throws SQLException {
+        try (PreparedStatement ps = connection().prepareStatement("SELECT currentDatabase()");
+             ResultSet rs = ps.executeQuery()) {
+            return rs.next() ? rs.getString(1) : null;
+        }
+    }
+
+    private IllegalStateException unresolved(String detail) {
+        return new IllegalStateException("The version high-water table needs a writable database: the "
+                + "offset table name '" + offsetTable + "' carries no database qualifier and ClickHouse "
+                + "cannot resolve one (" + detail + "). Set "
+                + "offset.storage.jdbc.table.name in the database.table form, for example "
+                + "'altinity_sink_connector.replica_source_info'.");
+    }
+
     String qualifiedTableName() {
-        return "`" + database + "`.`" + TABLE_NAME + "`";
+        return "`" + database() + "`.`" + TABLE_NAME + "`";
     }
 
     /** The persisted horizon in force ({@code 0} before {@link #load} / the first write). */
-    synchronized long horizon() {
-        return horizon;
+    long horizon() {
+        lock.lock();
+        try {
+            return horizon;
+        } finally {
+            lock.unlock();
+        }
     }
 
     /**
@@ -192,9 +271,11 @@ public final class VersionHighWaterMark {
      * @return the persisted high-water version, or {@code 0} when there is none.
      * @throws SQLException if the read fails.
      */
-    synchronized long load() throws SQLException {
+    long load() throws SQLException {
         // I14-scan-allowed: the connector-owned mark table (spec 09.03 section 3.4),
         // one row per ~5 s of source time, filtered on its ORDER BY key.
+        // The statement runs OUTSIDE the lock: load() is called at a start and from
+        // seedFloor(), and holding the lock across a round trip would block cover().
         String sql = "SELECT max(`high_water_version`) FROM " + qualifiedTableName()
                 + " WHERE `offset_table` = ?";
         long persisted = 0L;
@@ -206,8 +287,20 @@ public final class VersionHighWaterMark {
                 }
             }
         }
-        if (persisted > horizon) {
-            horizon = persisted;
+        // The statement above runs OUTSIDE the lock: load() is called at a start and from
+        // seedFloor(), and holding the lock across a round trip would block cover().
+        // The field update is under the lock and monotonic: a cover() that made a higher
+        // horizon durable while this read was in flight must not be lowered by a value this
+        // load() read before that write landed.
+        if (persisted > 0L) {
+            lock.lock();
+            try {
+                if (persisted > horizon) {
+                    horizon = persisted;
+                }
+            } finally {
+                lock.unlock();
+            }
         }
         return persisted;
     }
@@ -221,17 +314,44 @@ public final class VersionHighWaterMark {
      *                               persisted after every attempt; the caller must
      *                               not hand the row off.
      */
-    synchronized void cover(long version) {
-        if (version <= horizon) {
-            return;
+    void cover(long version) {
+        lock.lock();
+        try {
+            if (version <= horizon) {
+                return;
+            }
+        } finally {
+            lock.unlock();
         }
         long next = version + HORIZON_HEADROOM_MS * VERSION_MULTIPLIER;
         SQLException last = null;
         for (int attempt = 1; attempt <= writeAttempts; attempt++) {
+            // The monitor is taken for the check-and-commit of the horizon only, never
+            // across the persist or the delay: the INSERT is a network round trip and the
+            // delay between attempts is up to DEFAULT_WRITE_RETRY_MS, so holding either
+            // under the lock stalled every other reader of this mark (load, seedFloor, a
+            // re-setup after an engine retry) for the whole retry budget.
+            lock.lock();
+            try {
+                if (horizon >= next) {
+                    // Another caller made a horizon at or above this one durable while
+                    // this one was retrying: its write already covers this version.
+                    return;
+                }
+            } finally {
+                lock.unlock();
+            }
             try {
                 persist(next);
-                horizon = next;
-                logHorizonMove(next);
+                lock.lock();
+                try {
+                    if (next > horizon) {
+                        horizon = next;
+                        logHorizonMove(next);
+                    }
+                } finally {
+                    lock.unlock();
+                }
                 return;
             } catch (SQLException e) {
                 last = e;
@@ -319,8 +439,13 @@ public final class VersionHighWaterMark {
     }
 
     /**
-     * The seed for this start: {@code floorDiv(V_max, 1e6) + 1} when a plausible mark
-     * row exists, otherwise the connector clock plus {@value #CLOCK_SEED_HEADROOM_MS} ms.
+     * The seed for this start: {@code floorDiv(V_max, 1e6) + 1} when a mark row decodes
+     * to a timestamp no more than {@value #MAX_FUTURE_MARK_MS} ms past the connector
+     * clock (a mark ahead of the clock after a clock step is still the seed: the floor
+     * never drops below rows already written, FM-02.02-4); the snowflake decoding of
+     * a mark in the snowflake domain, which also becomes the sequence's version floor
+     * (spec 02.02 section 3.5.1); otherwise the connector clock plus
+     * {@value #CLOCK_SEED_HEADROOM_MS} ms.
      *
      * <p>Exactly two statements are issued, both against {@value #TABLE_NAME}:
      * {@link #ensureTable()} and {@link #load()}. No target table is read -- a
@@ -333,7 +458,19 @@ public final class VersionHighWaterMark {
      * @return the seed; never {@code null}.
      * @throws SQLException if the mark table cannot be created or read.
      */
-    synchronized Seed seedFloor() throws SQLException {
+    Seed seedFloor() throws SQLException {
+        // A start-time operation, so it may hold the lock across its two statements: no
+        // row is being dispatched yet. It takes the same lock as cover() so a re-setup
+        // after an engine retry cannot interleave with a horizon move.
+        lock.lock();
+        try {
+            return seedFloorLocked();
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    private Seed seedFloorLocked() throws SQLException {
         ensureTable();
         long persisted = load();
         long now = clock.getAsLong();
@@ -341,6 +478,37 @@ public final class VersionHighWaterMark {
             long candidate = sequenceFloor(persisted);
             if (isPlausibleFloor(candidate, now)) {
                 return new Seed(candidate, true, "the persisted high-water version " + persisted);
+            }
+            if (candidate >= PLAUSIBLE_FLOOR_MIN_MS && candidate <= now + MAX_FUTURE_MARK_MS) {
+                // A clock step: the previous run versioned rows (and moved the horizon)
+                // ahead of this clock. Those rows are in ClickHouse at or below the
+                // mark, so a lower floor would leave them winning under FINAL; a
+                // too-high floor only clamps the first rows until the source clock
+                // catches up (FM-02.02-4, spec 02.02 section 3.5 (2)).
+                log.error("The persisted high-water version {} in {} decodes to floor {} ms, {} ms ahead of "
+                        + "the connector clock (a clock step on the source or connector host). Seeding the "
+                        + "floor from it anyway: rows are clamped to it until the source clock passes it, "
+                        + "which keeps every row already written below the new run. Check NTP on both hosts.",
+                        persisted, qualifiedTableName(), candidate, candidate - now);
+                return new Seed(candidate, true, "the persisted high-water version " + persisted
+                        + " (" + (candidate - now) + " ms ahead of the connector clock)");
+            }
+            long snowflakeFloor = SnowFlakeId.floorAbove(persisted);
+            if (candidate > now + MAX_FUTURE_MARK_MS && isPlausibleFloor(snowflakeFloor, now)) {
+                // The mark lies in the snowflake domain: the previous run carried rows
+                // without a GTID above GTID versions and covered them (spec 02.02
+                // section 3.5.1). Decoded as a sequence value it is years ahead, and
+                // seeding that as a millisecond floor would push every GTID version
+                // years ahead in turn. Seed the millisecond floor from its snowflake
+                // decoding (above every GTID version it covers) and hand the mark
+                // itself to the sequence as a version floor (above every row).
+                VersionSequencer.raiseSeededVersionFloor(persisted);
+                log.warn("The persisted high-water version {} in {} lies in the snowflake (GTID) version "
+                        + "domain; seeding the floor to {} ms from its snowflake timestamp and versioning "
+                        + "every first delivery above {} (spec 02.02 section 3.5.1)", persisted,
+                        qualifiedTableName(), snowflakeFloor, persisted);
+                return new Seed(snowflakeFloor, true, "the persisted high-water version " + persisted
+                        + " (snowflake domain)");
             }
             log.error("The persisted high-water version {} in {} decodes to floor {} ms, which is "
                     + "not a plausible timestamp; ignoring it and seeding from the connector clock",
@@ -438,7 +606,13 @@ public final class VersionHighWaterMark {
     private Connection connection() throws SQLException {
         Connection conn = connections.get();
         if (conn == null) {
-            throw new SQLException("no ClickHouse connection is available for " + qualifiedTableName());
+            // The table name is deliberately NOT resolved here: for an unqualified offset
+            // table that resolution reads currentDatabase() through this very method, so
+            // naming the table in the failure would recurse until the stack ran out --
+            // and it would replace the actionable "no connection" cause with a
+            // StackOverflowError. The caller's statement text carries the table name.
+            throw new SQLException("no ClickHouse connection is available for the " + TABLE_NAME
+                    + " table of offset table " + offsetTable);
         }
         return conn;
     }

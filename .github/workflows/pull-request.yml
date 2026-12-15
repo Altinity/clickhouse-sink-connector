@@ -17,6 +17,26 @@ jobs:
       IMAGE_TAG: ${{ github.event.number }}-${{ github.sha }}
       attach_stable_lightweight_jar_artifact: true
 
+  # The Go CLI (sink-connector-client) is a shipped binary and its HTTP layer,
+  # exit codes and handler error paths are covered only by its own unit tests.
+  # Nothing else in this pipeline runs them: docker-build.yml only compiles it,
+  # and that workflow is workflow_call-only. The toolchain comes from go.mod so
+  # a runner image bump cannot change the compiler silently.
+  go-client-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: sink-connector-client/go.mod
+          cache-dependency-path: sink-connector-client/go.sum
+
+      - name: Run Go client tests
+        working-directory: sink-connector-client
+        run: go test -v ./...
+
   checksum-tests-lightweight:
     needs: [build-kafka-lightweight]
     uses: ./.github/workflows/sink-connector-lightweight-checksum-tests.yml

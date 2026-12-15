@@ -105,6 +105,83 @@ public class DdlCaptureFilterTest {
                 "an include list that matches nothing captures nothing, the same as Debezium");
     }
 
+    /**
+     * A rename is kept only when its TARGET is inside an include rule.
+     *
+     * <p>With {@code table.include.list=db\.a}, {@code RENAME TABLE db.b TO db.c}
+     * targets {@code db.c}, which no include rule names: keeping the pair created
+     * {@code db.c} in ClickHouse even though Debezium's row filter never fills it.
+     * {@code RENAME TABLE db.b TO db.a} targets {@code db.a}, which is named, so
+     * that pair must be kept: the rename is how the captured table is created.</p>
+     */
+    @Test
+    @DisplayName("A rename target is pulled in only when table.include.list names it")
+    @SuppressWarnings("deprecation") // the legacy call below is the compatibility check
+    public void renameTargetMustMatchTheTableIncludeList() {
+        Properties include = props("table.include.list", "db\\.a");
+
+        assertFalse(DdlCaptureFilter.isRenameTargetPulledIntoInclude("db", "c", include),
+                "db.c is not in table.include.list, so the rename into it is dropped");
+        assertTrue(DdlCaptureFilter.isRenameTargetPulledIntoInclude("db", "a", include),
+                "db.a IS in table.include.list, so the rename into it is kept");
+        assertFalse(DdlCaptureFilter.isRenameTargetPulledIntoInclude("other", "a", include),
+                "the database is part of the match");
+        // The deprecated single-argument form cannot see the target: it answers only
+        // "an include rule is in force", for any table. It is kept for source
+        // compatibility only; the connector never calls it (the production call site
+        // is pinned by DdlRenameAndQualifierFilteringTest).
+        assertTrue(DdlCaptureFilter.isRenameTargetPulledIntoInclude("db", include),
+                "the legacy form reports only that table.include.list is set");
+    }
+
+    /**
+     * The reported case as the statements an operator writes: with
+     * {@code table.include.list=db\.a}, {@code RENAME TABLE db.b TO db.c} must pull
+     * nothing in, and {@code RENAME TABLE db.b TO db.a} must pull {@code db.a} in.
+     */
+    @Test
+    @DisplayName("RENAME db.b TO db.c pulls nothing in; RENAME db.b TO db.a pulls db.a in")
+    public void renameStatementTargetsAreJudgedByIdentity() {
+        Properties include = props("table.include.list", "db\\.a");
+
+        assertFalse(DdlCaptureFilter.isRenameTargetPulledIntoInclude("db", "c", include),
+                "RENAME TABLE db.b TO db.c creates db.c, which no include rule names");
+        assertTrue(DdlCaptureFilter.isRenameTargetPulledIntoInclude("db", "a", include),
+                "RENAME TABLE db.b TO db.a creates db.a, which table.include.list names");
+    }
+
+    @Test
+    @DisplayName("An include-only configuration cannot pull in a target it does not name")
+    public void renameTargetOutsideEveryIncludeIsDropped() {
+        // The reported case: table.include.list=db\.a with RENAME TABLE db.b TO db.c.
+        Properties include = props("table.include.list", "db\\.a");
+        assertFalse(DdlCaptureFilter.isRenameTargetPulledIntoInclude("db", "c", include));
+        assertTrue(DdlCaptureFilter.isRenameTargetPulledIntoInclude("db", "a", include));
+
+        // A database-level include covers every table of that database, so the
+        // target is pulled in whatever its name.
+        Properties dbInclude = props("database.include.list", "db");
+        assertTrue(DdlCaptureFilter.isRenameTargetPulledIntoInclude("db", "c", dbInclude));
+        assertFalse(DdlCaptureFilter.isRenameTargetPulledIntoInclude("other", "c", dbInclude));
+
+        // Being outside an EXCLUDE list is not the same as being asked for: no
+        // include rule is in force, so nothing pulls the target in.
+        Properties excludeOnly = props("table.exclude.list", "db\\.z");
+        assertFalse(DdlCaptureFilter.isRenameTargetPulledIntoInclude("db", "c", excludeOnly));
+
+        // A wildcard table include does match the target.
+        assertTrue(DdlCaptureFilter.isRenameTargetPulledIntoInclude("db", "c",
+                props("table.include.list", "db\\..*")));
+    }
+
+    @Test
+    @DisplayName("An uncompilable include pattern matches nothing, so no target is pulled in")
+    public void uncompilableIncludePullsNothingIn() {
+        Properties broken = props("table.include.list", "db\\.(");
+        assertFalse(DdlCaptureFilter.isRenameTargetPulledIntoInclude("db", "a", broken),
+                "an include list that matches nothing pulls nothing in, the same as isCaptured");
+    }
+
     @Test
     @DisplayName("The list property names are the ones Debezium defines, not restated literals")
     public void propertyNamesComeFromDebezium() {

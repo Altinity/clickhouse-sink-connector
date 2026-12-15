@@ -57,8 +57,9 @@ lists without a shell, parse the side output in Python (exactly one `Checksum fo
 table), relay every side ERROR line (that side then gives no result) and every side WARNING line (at INFO, as a
 side note), give every table an explicit verdict (`MATCH`, `DIFFERENT`, `EMPTY` or `ERROR`) and exit 1 when
 any table has no verdict. `EMPTY` (zero rows on both sides) is logged at INFO with exit 0 unless
-`--fail_on_empty` is passed: in the driver log, WARNING is reserved for `Checksum difference`, the line
-scheduled jobs scan for (§3.17). The packaged driver runs the packaged side modules with its own interpreter,
+`--fail_on_empty` is passed: in the driver log, WARNING is reserved for `Checksum difference` and for a
+floating point column left out by default (`Not compared`), the lines scheduled
+jobs scan for (§3.17). The packaged driver runs the packaged side modules with its own interpreter,
 passes the full DateTime64 range to both sides, and excludes JSON on both sides by default. The manual paths
 work in both copies: `--no_wc` (driver, MySQL side, both count runners), `--exclude_columns` as
 space-separated words or comma lists alike on both sides, the ClickHouse count without
@@ -162,8 +163,8 @@ code is the side script's own `str(process.poll())`. A side that cannot be start
 `run_quick_safe_checksum` then:
 
 - relays every side line containing ` - ERROR - ` or ` - CRITICAL - ` at ERROR, and every side line containing
-  ` - WARNING - ` at INFO as `<host> <table> side note: <line>`, with the level word removed and any other
-  `WARNING` lowered (`relay_side_messages`, `side_note_text`, §3.17);
+  ` - WARNING - `, a floating point `Not compared` line included, at INFO as `<host> <table> side note: <line>`,
+  with the level word removed and any other `WARNING` lowered (`relay_side_messages`, `side_note_text`, §3.17);
 - on rc 0 when the side logged an ERROR or CRITICAL line, logs `<argv>. logged an ERROR although it exited 0`
   and the last 20 side lines at ERROR, and returns `None`, so the table is `ERROR`;
 - otherwise on rc 0, parses the output with `parse_checksum` (§3.8). An unparseable output logs the last 20 side
@@ -184,27 +185,32 @@ from `sink-connector/python` with that directory on `PYTHONPATH` (§3.1). A miss
 | `--mysql_user` | str | Overwritten by `resolve_credentials_from_config(--defaults_file)` (LT450-452) | **ignored** |
 | `--defaults_file` | str, `~/.my.cnf` | `[client] user/password` for the driver's own connections. Also forwarded to the MySQL side as `--defaults_file=` | yes |
 | `--mysql_database` | str | Single database. Otherwise the config `source.mysql.databases` is used | yes |
-| `--mysql_port` | str, `3306` (no `type=int`) | The driver's own connections (`int()` in `get_mysql_connection`). **Not forwarded** to the MySQL side, which connects to 3306 (D-13.06-15) | partly |
+| `--mysql_port` | str, `3306` (no `type=int`) | Used by the driver's own connections and forwarded to the MySQL side, so discovery, locking and checksum read the same source endpoint (D-13.06-15, endpoint portion fixed) | yes |
 | `--tables_regex` | str, `.` | MySQL `rlike` on `information_schema.tables.table_name` | yes |
 | `--exclude_tables_regex` | str | `and table_name not rlike '<re>'` | yes |
 | `--include_partitions_regex` | str | Keeps only tables having a partition whose name matches. The **whole table** is still checksummed (D-13.06-37) | yes, table filter only |
 | `--non_partitioned_tables_only` | flag | Tables with exactly one `information_schema.partitions` row. A one-partition partitioned table counts as non-partitioned (D-13.03-14) | yes |
-| `--clickhouse_user`, `--clickhouse_config_file`, `--clickhouse_database`, `--clickhouse_port`, `--secure` | str | Parsed, then **never used or forwarded**. The ClickHouse side uses its own defaults (`./clickhouse-client.xml`, port 9000), and the database is the MySQL name or `database_override_map` | **ignored** |
+| `--clickhouse_config_file`, `--clickhouse_port`, `--secure` | str | Forwarded so the checksum endpoint agrees with the connector fence. Existing side TLS parsing stays unchanged. A false boolean retains the side's false default. Config paths are argv values, never password contents | yes |
+| `--clickhouse_user`, `--clickhouse_database` | str | Not forwarded. Credentials come from the config file; the database is the MySQL name or `database_override_map` | **ignored** |
 | `--threads_per_table` | int, 1 | Forwarded to the MySQL side (PK-range chunks, §3.9) | yes |
 | `--chunk_size` | int, 10000 | Not forwarded (the MySQL side uses its own default 10000) | **ignored** |
 | `--threads` | int, 1 | Size of the per-table pool, i.e. the number of tables, and therefore of **locks**, in flight. Also forwarded as `--threads=N` to both sides, where it sizes a per-table pool over the one matched table | yes |
 | `--debug` | flag | Root logger DEBUG. Logs each command and the captured side output line by line, through the same WARNING filter as the side notes (§3.17) | yes |
 | `--debug_output` | flag | Forwarded to both sides, which write their per-row strings to `out.<table>.mysql.txt` / `out.<table>.ch.txt` in the cwd and still print the checksum line, so the verdict is unaffected. Before the fix they printed no checksum line and every table failed (D-13.06-27, fixed) | yes |
 | `--no_wc` | flag | `--tables_regex` is the table name: `get_tables_from_regex` returns `[[regex]]` and `run_config` takes it as that one table. Before the fix it called `.fetchall()` on the list: AttributeError, exit 1 (D-13.06-26, fixed) | yes |
-| `--where` | str | ANDed into both sides' where, inside a double-quoted shell word (§3.13) | yes |
+| `--where` | str | ANDed into both sides' where, inside a double-quoted shell word (§3.13). Each side wraps the text in parentheses before it is ANDed with another predicate, so an `or` in it cannot bind the sign filter or the chunk bounds (spec 11.02 §3.11) | yes |
 | `--lock_tables_on_source` | flag | §3.7 | yes |
 | `--sleep_after_lock` | int, 3 | Seconds slept after the lock, before the sides start | yes |
-| `--source_timezone` | str, resolved | 11.02 §3.2 step 1. Forwarded to both sides | yes |
-| `--binary_encoding` | `hex`/`base64`/`raw`, `hex` | Forwarded to both sides. With `raw`, `--hex_columns` is derived per table | yes |
-| `--min_datetime_value`, `--max_datetime_value` | str (UTC instant `YYYY-MM-DD[ HH:MM:SS[.ffffff]]`), none | Not passed by default, so each side clamps to the full DateTime64 range. When given: canonicalised and confined by `canonical_datetime_bound` in `main` (`resolve_datetime_bounds`; a non-datetime value or min >= max is a `parser.error`, exit 2) and forwarded as identical text to both sides (11.02 §3.4). `--max_datetime_value 2299-12-31` makes every value on 2299-12-31 compare equal; since the saturated last day (11.02 §3.4) the default range does that too | yes |
+| `--source_timezone` | str, required (no default, no server query) | 11.02 §3.2 step 1. Forwarded to both sides | yes |
+| `--binary_encoding` | `hex`/`base64`/`raw`, `base64` | Forwarded to both sides. The default is the connector's own default (`binary.handling.mode=base64`, 07.05 §3.2) and the loader's default (`--binary_handling_mode base64`, 13.04 §3.2), so a default connector, a default load and a default compare agree with no flags; a connector on `binary.handling.mode=bytes` needs `--binary_encoding hex` (11.02 §3.6). With `raw`, `--hex_columns` is derived per table | yes |
+| `--min_datetime_value`, `--max_datetime_value` | str (UTC instant `YYYY-MM-DD[ HH:MM:SS[.ffffff]]`), none | Not passed by default, so each side clamps to the full DateTime64 range. When given: canonicalised and confined by `canonical_datetime_bound` in `main` (`resolve_datetime_bounds`; a non-datetime value or min >= max is a `parser.error`, exit 2) and forwarded as identical text to both sides (11.02 §3.4). `--max_datetime_value 2299-12-31` clamps every value on 2299-12-31, which is an INFO line and leaves the verdict unchanged unless `--fail_on_clamped` is given, as for any clamped value (11.02 §3.4); the saturated last day (11.02 §3.4) does the same with the default range | yes |
 | `--include_floating_point_columns`, `--include_json_columns` | flag | Forwarded to both sides | yes |
 | `--lock_wait_timeout` | int, 30 | `SET SESSION lock_wait_timeout` before `LOCK TABLES` | yes |
-| `--fail_on_lock_timeout` | flag | A lock timeout aborts the run instead of skip-and-warn | yes |
+| `--fail_on_lock_timeout` | flag | A lock timeout aborts the run (that table gets no verdict, exit 1) instead of skip-and-warn | yes |
+| `--allow_coverage_gap` | flag | Accepts a COVERAGE GAP (a table skipped for a lock timeout): still named, at INFO (the driver log keeps WARNING for differences only), exit 0. Default: the skipped table makes the run exit 1 (11.02 §3.2) | yes |
+| `--fail_on_different` | flag | A table with verdict `DIFFERENT` makes the run exit 1. Default: logged, exit 0 (FM-11.02-1;) | yes |
+| `--fail_on_clamped` | flag, off | Treats a clamped out-of-range date/datetime value as `DIFFERENT` (and logs the clamp at WARNING) even when checksums and row counts match (11.02 §3.4). Default: an INFO line per clamping side, verdict unchanged, so a table whose only defect is a `9999-12-31 23:59:59` sentinel clamped by design still passes | n/a (driver verdict only) |
+| `--mysql_max_execution_time` | int ≥ 0, 0 | Session statement timeout in milliseconds for the MySQL side; `0` (default) is unlimited and clears a server-wide statement timeout that would otherwise fail a checksum query with errno 3024 (§3.6.1). Forwarded as `--max_execution_time <N>` only when non-zero, so a default run's argv is unchanged | yes, only when non-zero |
 | `--fail_on_empty` | flag | A table with verdict `EMPTY` (zero rows on both sides) makes the run exit 1. Default: INFO only, exit 0 (§3.8) | yes |
 | `--recheck_differences` | int ≥ 0, 1 | How many more times a `DIFFERENT` table is checksummed before its difference is reported; 0 restores the single pass (§3.7.3) | yes |
 | `--recheck_delay_seconds` | int ≥ 0, 60 | Seconds slept before each re-check (§3.7.3) | yes |
@@ -216,9 +222,11 @@ from `sink-connector/python` with that directory on `PYTHONPATH` (§3.1). A miss
 | `--fence_poll_seconds` | int ≥ 0, 1 | Seconds between reads of the connector offset | yes |
 | `--fence_idle_seconds` | int ≥ 0, 10 | The source wrote nothing after the target and the offset has not moved for this long: the wait ends; later waits reuse that verdict at once while the source head and the offset are unchanged (§3.7.1) | yes |
 
-The packaged driver (PT404-445) has the same flags **minus** `--source_timezone`, `--binary_encoding`, the two
-include flags, `--lock_wait_timeout` and `--fail_on_lock_timeout`. It has `--fail_on_empty`. Their effects
-differ as described in §3.6.2, §3.7.2 and §3.16.
+The packaged driver (PT404-445) has the same flags **minus** `--binary_encoding`, the two include flags,
+`--lock_wait_timeout` and `--fail_on_lock_timeout` (this list was not re-verified in the zone change). It has
+`--fail_on_empty`. It takes the same required `--source_timezone` as the legacy driver: both run one implementation,
+`ch_sink_tools/db_compare/top_level_table_checksum.py`, and `db_compare/top_level_table_checksum.py` is a shim that
+imports it. Their effects differ as described in §3.6.2, §3.7.2 and §3.16.
 
 The scheduled job runs the legacy driver from a bash script with `set -euo pipefail` that sources
 `install.sh` (a venv with `requirements.txt`, then `PYTHONPATH="${PYTHONPATH:-}":.`), runs the partitioned and
@@ -280,8 +288,9 @@ Parsing rules as built:
 ### 3.5 Table enumeration, ordering and concurrency (legacy)
 
 1. Databases are processed **sequentially** in config order. Each one gets a new metadata connection, which is
-   never closed. `resolve_source_timezone` runs on the first database and stores its result in
-   `args.source_timezone`, so later databases reuse it.
+   never closed. `resolve_source_timezone` validates the required `--source_timezone` (no server query) and
+   stores its result in `args.source_timezone`, so later databases reuse it. One zone applies to the whole
+   run (11.02 §3.2 step 1); a database with tables in different zones needs one run per zone.
 2. Tables come from `get_tables_from_regex_sql` (Spec 13.02): `select TABLE_SCHEMA, TABLE_NAME from
    information_schema.tables where table_type='BASE TABLE' and table_schema='<db>' and table_name rlike '<re>'
    [and table_name not rlike '<ex>'] [partition subqueries] order by 1`. `order by 1` sorts by schema, which is
@@ -305,19 +314,37 @@ Parsing rules as built:
 
 #### 3.6.1 Legacy (`get_mysql_checksum_command`, `get_clickhouse_checksum_command`)
 
-Both builders return an **argv list**; each element below is one argv word:
+Both builders return an **argv list**; each element below is one argv word.
+The source port is forwarded as `--mysql_port`; the replica port, config path and
+truthy TLS option are forwarded as `--clickhouse_port`, `--clickhouse_config_file`
+and `--secure`. Missing attributes in older programmatic Namespace callers retain
+the sides' existing defaults. No password is added to argv. Regression tests parse
+the generated argv with the real side parsers (`test_checksum_identity.py`).
+
+The driver's `--source_columns` JSON list carries source **ordinal order**, not
+just membership. Retained replica metadata follows that list before row text and
+NULL flags are built. Source `(a=1,b=2)` must differ from replica physical
+`(b=1,a=2)`, even though the unaligned builders both produced `1#2#00`.
+Equal named values must match despite reordered replica columns. JSON names with
+commas/spaces and case-insensitive membership are preserved. The public
+`parse_source_columns` helper still returns a set by default; its explicit ordered
+mode returns a list. Standalone comparisons without source metadata retain catalog
+order. Column exclusions and intentional bounded snapshot/history scope do not change.
+
+Command templates:
 
 ```
 python db_compare/mysql_table_checksum.py --threads_per_table <N> --threads=<T>
   --min_date_value 1900-01-01 --mysql_host <host> --mysql_database <db> --tables_regex <exact table regex>
-  --where " 1=1 [ and <where> ][ and {partition_expression}=YYYYMMDD]" --source_timezone <tz>
+  --where " 1=1 [ and (<where>) ][ and {partition_expression}=YYYYMMDD]" --source_timezone <tz>
   --binary_encoding <enc> [--include_floating_point_columns] [--include_json_columns]
   [--min_datetime_value <min>] [--max_datetime_value <max>]
+  [--max_execution_time <ms>]  # only when --mysql_max_execution_time is non-zero
   [--exclude_columns a,b] [--debug_output] [--defaults_file=<file>]
 
 python db_compare/clickhouse_table_checksum.py --max_memory_usage 80000000000 --threads=<T>
   --clickhouse_host <replica> --clickhouse_database <db|override> --tables_regex <exact table regex>
-  --where " 1=1 [ and <where> ][ and {partition_expression}=toDate('YYYY-MM-DD') ]" --source_timezone <tz>
+  --where " 1=1 [ and (<where>) ][ and {partition_expression}=toDate('YYYY-MM-DD') ]" --source_timezone <tz>
   [--timestamp_columns c1,c2] [--json_columns j1] --binary_encoding <enc> [--hex_columns b1,b2]
   [include flags] [--min_datetime_value <min>] [--max_datetime_value <max>]
   --exclude_columns _version,is_deleted,_is_deleted,__is_deleted[,ignored...]
@@ -356,6 +383,9 @@ value, no shell). They differ from the legacy ones in five ways:
   ClickHouse side as `--json_columns`. Both packaged sides exclude JSON by default with a WARNING, as the
   legacy sides do (D-13.06-7, fixed). No `--source_timezone`, `--timestamp_columns`, `--hex_columns` or include
   flags are passed.
+- The MySQL `char` columns (read from `information_schema.columns`, `DATA_TYPE = 'char'`, `mysql_char_columns`)
+  are passed to the ClickHouse side as `--char_columns` (unit D, 11.02 §3.3). The ClickHouse side trims trailing
+  spaces from those `String` columns only. The MySQL side is not given the list.
 - The partition literal is `toDate(\'YYYY-MM-DD\')` (one backslash before each quote), which the packaged
   `eval`-based `fstr` turns into `toDate('YYYY-MM-DD')`. This is the text the side received through the shell
   before the fix.
@@ -372,7 +402,7 @@ Timeline per table, when `--lock_tables_on_source` is set:
 1. A new SQLAlchemy connection to `source.mysql.host` (`get_mysql_connection`, `wait_timeout=28000`).
 2. `SET SESSION lock_wait_timeout = <int(--lock_wait_timeout)>`, then ``LOCK TABLES `<t>` READ`` (backticks
    doubled by `quote_mysql_identifier`). Errno 1205, read from the structured driver error code or from the
-   exact message, becomes `LockAcquisitionError`. That gives skip-and-warn, or exit 1 with
+   exact message, becomes `LockAcquisitionError`. That gives a skipped table (a COVERAGE GAP: exit 1 unless `--allow_coverage_gap`), or an abort with
    `--fail_on_lock_timeout` (11.02 §3.2 step 2, FM-11.02-7).
 3. `time.sleep(--sleep_after_lock)`.
 4. The MySQL side and every ClickHouse side start **at the same time**. Each side runs its own sessions. A
@@ -640,21 +670,33 @@ logs the table's verdict:
 At the end of the run `report_run_summary` logs `Run summary: N table(s) verified: a MATCH, b DIFFERENT,
 c EMPTY, d ERROR`, then `EMPTY on both sides: <n> table(s) compared 0 rows ...: <tables>` when any table is
 EMPTY (at INFO; at ERROR with `--fail_on_empty`, which fails the run), and an ERROR `<n> table(s) have NO verdict ...: <tables>` when any is ERROR. It returns the
-exit code: 1 when any table is `ERROR`, or when any is `EMPTY` and `--fail_on_empty` is set; otherwise 0. A
-lock-timeout skip keeps its own `COVERAGE GAP` summary (legacy).
+exit code: 1 when any table is `ERROR`, when any table is a COVERAGE GAP (a lock-timeout skip) and
+`--allow_coverage_gap` is not set, when any table is `DIFFERENT` and `--fail_on_different` is set, or when any is
+`EMPTY` and `--fail_on_empty` is set; otherwise 0. The skipped list spans every database of the run.
+For each `DIFFERENT` table the summary also logs one INFO line, `Mixed-zone limit for <table>: DIFFERENT, and this run
+read every DATETIME/TIMESTAMP value in <zone> (--source_timezone) ...`, naming the table and the zone the run compared
+in (11.02 §3.2 step 1). The zone is `(not given to the run summary)` only when a caller passes none, which the driver
+never does. The line is INFO so that the difference stays the one WARNING line per table the job's scan prints (§3.17).
+It does not change the exit code, and a clean run logs none.
+The rules are pinned by `db_compare/tests/test_coverage_gap_exit.py`.
 
 Outcome table (`exit` is the process exit code of the driver):
 
 | Situation | Legacy driver | Packaged driver |
 |---|---|---|
 | All sides equal | `No difference for db.t`, exit 0 | same |
-| A replica differs | `WARNING Checksum difference` after the re-check(s) still differ, exit 0 (FM-11.02-1, unchanged) | same |
+| A replica differs | `WARNING Checksum difference` after the re-check(s) still differ, exit 0 (FM-11.02-1, unchanged by default); exit 1 with `--fail_on_different` | same |
 | A replica differs on one pass and matches on the re-check (a write raced the pass) | INFO `Checksum mismatch on pass 1 of 2, ...`, then `No difference`, verdict `MATCH`, exit 0 (§3.7.3) | same |
 | One side script exits non-zero (connection refused, SQL error, script or module not found) | `ERROR` for that table, the other tables still get verdicts, exit 1 | same (before the fix: `Checksum difference`, exit 0) |
 | **Both** sides fail | `ERROR`, exit 1 | same (before the fix: **`No difference`, exit 0**, D-13.06-1) |
 | Side exits 0 but prints no checksum line (table missing on the replica) | `ERROR`, exit 1 (before the fix the legacy driver reported `Checksum difference`, exit 0, for a missing replica table) | same |
 | Side logs an ERROR or CRITICAL line but exits 0 | `ERROR`, exit 1 | same |
-| Side logs a WARNING (columns not compared, clamped values, SQL or client-library warnings) | INFO side note, verdict unchanged | same |
+| Side logs a WARNING (columns not compared, SQL or client-library warnings) | INFO side note, verdict unchanged; a floating point `Not compared` line is an INFO side note too (11.02 §3.9) | same |
+| Side logs a clamp WARNING (`<n> out-of-range ... values clamped ...`) | default: one INFO line `Clamped values on <host> for <table>: <n> out-of-range value(s) were clamped to the datetime bounds; hashes compared on clamped values`, no WARNING, verdict unchanged (a matching table is MATCH, exit 0). With `--fail_on_clamped`: WARNING and DIFFERENT (11.02 §3.4); on a re-check pass it is INFO | same |
+| A table is DIFFERENT, for any cause (drift, a `--fail_on_clamped` clamp, or a table written in another zone) | one run-summary INFO line `Mixed-zone limit for <table>: DIFFERENT, ... in <zone> (--source_timezone)` (11.02 §3.2 step 1); the exit code is unchanged | same |
+| The server has a global statement timeout (MySQL `max_execution_time`, MariaDB `max_statement_time`) | none: the MySQL side sets its own session `max_execution_time` (default `0`, unlimited; `--mysql_max_execution_time` on the driver, `--max_execution_time` on the side), so a long checksum query is never interrupted with errno 3024. A server that does not know the variable (errno 1193: MariaDB, MySQL before 5.7.8) keeps its own timeout and the run continues (§3.6.1) | same |
+
+Unit D adds one run-level INFO line after the per-table lines, `NOT COMPARED (named, left out of the verdicts by default): N column(s) in T table(s): ...`, which names every float or JSON hole the run found and the flag that compares it (11.02 §3.9). Each side WARNING gives the count and the names (`N floating point column(s) [...]`), and the driver relays every such line at INFO as a side note (11.02 §3.9); the default skip is unchanged. A table whose only difference lies in a named hole reports MATCH by design, and the INFO line is the record of it.
 | `--debug_output` | normal verdict, per-row files written by both sides (before the fix: `ERROR` for every table, D-13.06-27) | same |
 | A name containing "checksum" in other side log lines | parsed correctly, normal verdict | same |
 | MySQL host string equals a replica host | normal verdict | same |
@@ -690,9 +732,9 @@ Outcome table (`exit` is the process exit code of the driver):
 | `--no_wc` | flag | `--tables_regex` is the table name, no catalog query. Before the fix `.mappings()` on the `[[regex]]` list raised AttributeError, exit 1 (D-13.06-26, fixed) | yes |
 | `--debug_output` | flag | Also writes the per-row strings to `out.<table>.mysql.txt` (truncated per run, appended per chunk; `--debug_limit` applies to this query only). The checksum line is still printed. Before the fix it printed **no** checksum (D-13.06-27, fixed) | yes |
 | `--debug_limit` | none | `limit N` on the debug query only | yes |
-| `--binary_encoding` | `hex` (choices) | §3.11 | yes |
-| `--min_date_value` / `--max_date_value` | `1900-01-01` / `2299-12-31` | DATE clamp (not counted or warned, D-13.06-34) | yes |
-| `--source_timezone` | `UTC` | DATETIME clamp bounds shifted into the zone | yes |
+| `--binary_encoding` | `base64` (choices `hex`/`base64`/`raw`) | §3.11. The default is the connector's own (`binary.handling.mode=base64`, 07.05 §3.2) and the loader's (`--binary_handling_mode base64`, 13.04 §3.2) | yes |
+| `--min_date_value` / `--max_date_value` | `1900-01-01` / `2299-12-31` | DATE clamp: counted and warned like the DATETIME clamp, so a clamped DATE follows the same rule — INFO and verdict unchanged by default, DIFFERENT only with `--fail_on_clamped` (11.02 §3.4; supersedes D-13.06-34's "not counted") | yes |
+| `--source_timezone` | none: required, refused without it | DATETIME clamp bounds shifted into the zone. The zone is trusted, not validated, for checksum runs (11.02 §3.4); each DIFFERENT table's run-summary WARNING names it | yes |
 | `--min_datetime_value` / `--max_datetime_value` | `DATETIME_MIN` / `DATETIME_MAX` | canonicalised and confined (11.02 §3.4) | yes |
 | `--debug` | flag | DEBUG logging | yes |
 | `--exclude_columns` | `nargs='+'`, `[]` | Space-separated words and comma-separated lists alike: each token is split on `,` and stripped (`parse_exclude_columns`, the same parser as the ClickHouse side, D-13.06-17) | yes |
@@ -732,7 +774,8 @@ from ( select @md5sum := md5(convert(concat_ws('#', <pieces>) using utf8mb4)) as
 
 5. The chunk tuples are summed in Python (arbitrary precision). `checksum_from_aggregate(cnt, a, b, c, d)` is
    computed, and `INFO Checksum for table <db>.<table> = <md5> count <cnt>` is printed. A `WARNING <n>
-   out-of-range datetime values clamped ...` is printed when `clamped > 0`.
+   out-of-range datetime values clamped ...` is printed when `clamped > 0`; by default the driver relays it at INFO and
+   the verdict is unchanged, and only `--fail_on_clamped` makes that side's table DIFFERENT (11.02 §3.4). The MySQL side prints `out-of-range date/datetime values clamped (datetime to [...], date to [...])` (unit D: its `clamped` also counts DATE values, 11.02 §3.4).
 
 `<db>.<table>` in the aggregate is **not quoted**. Only the unused `query` string (LM184) is backticked. A table
 named with `-`, or a reserved word, fails here even though the lock path quotes it (D-13.06-28). Column names
@@ -742,7 +785,7 @@ and table into `'...'` literals.
 Exit codes: 0, also when nothing matched; 1 on any exception (`Exception in main thread` + traceback); 2 on
 argparse errors. A credential `assert` failure exits 1 with a raw traceback, outside the `try`.
 
-### 3.10 ClickHouse side script (legacy, LC415-509)
+### 3.10 ClickHouse side script (legacy, LC610-656, CC670-713)
 
 | Flag | Default | Effect | Honoured? |
 |---|---|---|---|
@@ -756,26 +799,29 @@ argparse errors. A credential `assert` failure exits 1 with a raw traceback, out
 | `--ignore_tables_regex` | none | `re.match` IGNORECASE → table skipped silently | yes |
 | `--no_wc` | flag | `--tables_regex` is used as the table name | yes |
 | `--debug_output` / `--debug_limit` | flag / none | Per-row strings to `out.<table>.ch.txt` (`--debug_limit` applies to that query only), and the checksum line is still printed. Before the fix there was **no** checksum line (D-13.06-27, fixed) | yes |
-| `--binary_encoding` | `hex` (choices) | §3.11 | yes |
+| `--binary_encoding` | `base64` (choices `hex`/`base64`/`raw`) | §3.11. The default is the connector's own (`binary.handling.mode=base64`, 07.05 §3.2) and the loader's (`--binary_handling_mode base64`, 13.04 §3.2) | yes |
 | `--hex_columns` | `nargs='+'`, `[]` | Joined with `,` and split again. Requires `raw`, else ValueError (exit 1) | yes |
-| `--exclude_columns` | `nargs='+'`, `['_sign,_version,is_deleted,_is_deleted']` | `parse_exclude_columns`: space-separated words and comma-separated lists alike, as on the MySQL side. Before the fix it was `"','".join(tokens).split(',')`, so several tokens got stray quotes and nothing was excluded (D-13.06-17, fixed) | yes |
+| `--exclude_columns` | `nargs='+'`, `['_sign,_version,is_deleted,_is_deleted,__is_deleted']` | `parse_exclude_columns`: space-separated words and comma-separated lists alike, as on the MySQL side. Before the fix it was `"','".join(tokens).split(',')`, so several tokens got stray quotes and nothing was excluded (D-13.06-17, fixed). The default is the full `SINK_METADATA_COLUMNS` set, the same list the driver forwards (13.06 §3.5), so a standalone run and a driver run exclude the same columns | yes |
 | `--threads` | 1 | tables in parallel | yes |
-| `--source_timezone`, `--timestamp_columns` | `UTC`, `''` | 11.02 §3.4 | yes |
+| `--source_timezone`, `--timestamp_columns` | none (`--source_timezone` required), `''` | 11.02 §3.4 | yes |
 | `--min_datetime_value` / `--max_datetime_value` | `DATETIME_MIN` / `DATETIME_MAX` | 11.02 §3.4 | yes |
 | `--max_memory_usage` | none | `settings max_memory_usage = N` | yes |
 | `--include_floating_point_columns`, `--include_json_columns`, `--json_columns` | False, False, `''` | 11.02 §3.9 | yes |
+| `--char_columns` (ClickHouse side) | `''` | 11.02 §3.3 CHAR PAD SPACE: trailing spaces are trimmed from the named `String` columns on the ClickHouse side only. A standalone ClickHouse run must pass it | yes (the driver forwards the MySQL `char` names) |
 
-Per table (`calculate_checksum`, LC364-400):
+Per table (`calculate_checksum`, LC610-656):
 
 1. Substitute the partition expression if the where contains the placeholder. The forwarded `--partition_key`
    wins. Otherwise the side reads `system.tables.partition_key`, which is a list of rows. With no row, the
    list `[]` is substituted as the text `[]`. With `''`, a WARNING is logged and an empty string substituted.
    Both give a ClickHouse syntax error.
-2. Read `engine_full` and derive the sign column. Read `system.columns` (`name, type,
-   if(match(type,'Nullable'),1,0), numeric_scale, is_in_partition_key, is_in_sorting_key`).
+2. Read `engine_full`: it decides whether `FINAL` is legal (`engine_supports_final()`, §3.10
+   above) and, unless `--sign_column` was given, the sign column. Read `system.columns` (`name,
+   type, if(startsWith(type,'Nullable(') or startsWith(type,'LowCardinality(Nullable('),1,0),
+   numeric_scale, is_in_partition_key, is_in_sorting_key`).
 3. Apply the exclusion and un-exclusion rule. A column in the exclusion list is kept if `_<name>` also exists
    **and** the name is a connector metadata name.
-4. Build the row expression, then issue (LC327-344):
+4. Build the row expression, then issue (LC533-595):
 
 ```sql
 select count(*) as "cnt",
@@ -786,7 +832,16 @@ from ( select hex(MD5( <pieces joined by ||'#'||> )) as "hash", <clamped express
 [ settings do_not_merge_across_partitions_select_final=1[, max_memory_usage = N] ]
 ```
 
-`FINAL` is always applied. Deleted rows are removed by `FINAL` only for `ReplacingMergeTree(ver, is_deleted)`
+`FINAL` is applied only when the engine accepts it: `engine_supports_final()` reads the
+engine name from `system.tables.engine_full` (`get_engine_full()`, the same read the sign
+column uses) and answers true for `ReplacingMergeTree`, `CollapsingMergeTree`,
+`VersionedCollapsingMergeTree`, `AggregatingMergeTree`, `SummingMergeTree` and
+`GraphiteMergeTree` and their `Replicated*` / `Shared*` variants — the modes
+`MergeTreeData::supportsFinal()` lists (24.8 `MergeTreeData.cpp:533-541`). A plain
+`MergeTree`, a `ReplicatedMergeTree`, a `Memory` table or an unreadable engine is hashed
+**without** `FINAL` (`Code: 181 ILLEGAL_FINAL` otherwise), and
+`do_not_merge_across_partitions_select_final` is written only together with `FINAL`.
+Deleted rows are removed by `FINAL` only for `ReplacingMergeTree(ver, is_deleted)`
 tables. For an older `ReplacingMergeTree(_version)` table that has an `is_deleted` column but no engine
 `is_deleted` argument, no filter is derived. Its delete markers survive `FINAL` and are counted, which is noise
 (code-read; 11.02 §3.8). The WHERE is applied to the merged rows. `optimize_move_to_prewhere_if_final` is not
@@ -820,7 +875,7 @@ equal values give byte-identical text (expressions compared, not executed).
 | `bit(n>1)` → `String` | `lower(hex(cast(c as binary)))` under every `--binary_encoding`: the connector stores BIT(n>1) as lower-case hex text under every `binary.handling.mode` (base64 applies to binary/varbinary/blob only; observed end to end). Before the fix `--binary_encoding base64` rendered base64 (D-13.06-38) | `toString` (raw: `lower(hex(c))` if listed) | yes | base64 (driver-forced) | `toString` | only when the connector stores base64 |
 | `enum('float','x')` → `String` | `` `c` `` (classified on `DATA_TYPE`) | `toString` | yes | **skipped** (`'float' in COLUMN_TYPE`) | `toString` | no (column sets differ, noise, D-13.06-20) |
 | `set('realtime','b')` → `String` | `` `c` `` | `toString` | yes | **skipped** (`'real'` substring) | `toString` | no |
-| `json` → `String` | skipped unless opted in. Opt-in: eleven `REGEXP_REPLACE`s over `json_pretty` | skipped if listed in `--json_columns` (the driver derives the list) | not compared by default | skipped by default with a WARNING (`--include_json_columns` now defaults to False). Opt-in: the same regexes | skipped by default with a WARNING: native JSON types and the `--json_columns` the packaged driver derives from MySQL. Opt-in: `toString` (stored text) | not compared by default, as in legacy. Before the fix JSON was always compared with one-sided normalisation, so `{"a": 1.0}` against `{"a":1}` compared EQUAL (D-13.06-7) |
+| `json` → `String` | skipped unless opted in. Opt-in: eleven `REGEXP_REPLACE`s over `json_pretty`. The second replacement is `CONCAT('":', '$1')`, never the bare `'":$1'`: SQLAlchemy 2.0.54's bind pattern includes `$` in the name, so the bare form compiled to a `$1` parameter and pymysql raised `KeyError: '$1'` (D-13.06-42) | skipped if listed in `--json_columns` (the driver derives the list) | not compared by default | skipped by default with a WARNING (`--include_json_columns` now defaults to False). Opt-in: the same regexes | skipped by default with a WARNING: native JSON types and the `--json_columns` the packaged driver derives from MySQL. Opt-in: `toString` (stored text) | not compared by default, as in legacy. Before the fix JSON was always compared with one-sided normalisation, so `{"a": 1.0}` against `{"a":1}` compared EQUAL (D-13.06-7) |
 | `blob`, `binary(n)`, `varbinary(n)` → `String` | hex mode: `lower(hex(cast(c as binary)))`. base64: `replace(to_base64(...),'\n','')`. raw: hex | hex/base64: `toString("c")`. raw: `lower(hex("c"))` for `--hex_columns` | yes with a matching mode (11.02 §3.6) | base64 (forced by the driver). Note `cast(` `` `c` ``as binary)` with no space, which is valid | `toString`. `--hex_columns` means `toString(unhex(c))` (the inverse), never passed | only when the connector uses base64 |
 | spatial (`point`, `geometry`, ...) → per Spec 07.06 | binary rendering of MySQL's internal SRID+WKB | `toString` | **not determined** (depends on the connector's spatial encoding) | binary rendering | `toString` | not determined |
 | `char`/`varchar`/`text`, one collation in the table | `` `c` `` (the outer `convert(concat_ws(...) using utf8mb4)` turns it into UTF-8) | `toString` | yes (MySQL strips CHAR trailing spaces, and so does Debezium; `PAD_CHAR_TO_FULL_LENGTH` not considered) | same | same | yes |
@@ -932,12 +987,22 @@ option compares two hosts (there is no `--dr_host`): run the runner once per hos
 
 Behaviour per table:
 
-1. Without `--include_partitions_regex`: one `select count(*) cnt from <db>.<table> final where 1=1 [and
-   <where>] settings do_not_merge_across_partitions_select_final=1` over the whole table.
-2. With it: read `select distinct partition from system.parts where ... active and
-   match(partition,'<include_partitions_regex>')`, run the same count per partition with `and <partition_key> =
-   '<partition>'` (no filter when the partition key is empty), then sum. With `--no_wc` (`--tables_regex` is
+1. Without `--include_partitions_regex`: one `select count(*) cnt from <db>.<table> [final] where 1=1
+   [and <where>] [and <sign> > 0] [settings do_not_merge_across_partitions_select_final=1]` over the
+   whole table. `final` is written only when `engine_supports_final(engine_full)` is true, and the
+   per-partition setting only when `FINAL` is written **and** every partition-key column is in the
+   sorting key (11.02 §3.7); a plain `MergeTree` is therefore counted without either, instead of
+   dying with `Code: 181 ILLEGAL_FINAL`.
+2. With it: read `select distinct partition_id from system.parts where ... active and
+   match(partition,'<include_partitions_regex>')`, run the same count per partition with
+   `and _partition_id = '<partition_id>'`, then sum. With `--no_wc` (`--tables_regex` is
    the table name) the partition key is read from `system.tables`.
+   Filtering on ClickHouse's `_partition_id` virtual column avoids emitting `system.parts.partition`
+   into SQL expressions: `system.parts.partition` is a display string (raw unescaped values for `String`
+   keys, `tuple()` for non-partitioned tables), so filtering by `<partition_key> = <partition>` fails
+   with syntax errors on string/tuple partitions and returns `0` on unpartitioned tables (`partition_id = 'all'`).
+   Filtering by `_partition_id` works uniformly across numeric, date, string, composite tuple, and
+   unpartitioned tables (`partition_predicate()`).
 
 Faults:
 
@@ -947,9 +1012,13 @@ Faults:
   partition key) and now counts the named table.
 - The partition filter is added only when a regex is given and the table is partitioned. If the regex matched
   partitions without a filter, each partition would count the whole table.
-- The per-partition-`FINAL` setting is always on (11.02 §3.7 explains why that over-counts rows moved between
-  partitions), even though the code's own comment calls it unsafe.
-- No sign filter is applied. `FINAL` drops `is_deleted` rows only for `ReplacingMergeTree(ver, is_deleted)`.
+- `FINAL` and the per-partition-`FINAL` setting are decided per table, not unconditionally: the engine
+  decides `FINAL` (`engine_supports_final()`, 11.02 §3.7) and the partition key decides the setting
+  (11.02 §3.7 explains why an unconditional setting over-counts rows moved between partitions). The
+  statement and the decision are pinned by `db_compare/tests/test_db_compare_fixes.py::
+  TestCountSqlIsGatedOnEngineSupport`.
+- The sign filter is derived from the engine (or from `--sign_column`), the same filter the checksum
+  applies (11.02 §3.8). `FINAL` drops `is_deleted` rows only for `ReplacingMergeTree(ver, is_deleted)`.
 
 ### 3.15 Shared modules as used by these runners
 
@@ -1031,9 +1100,9 @@ Faults:
 |---|---|
 | `compute_checksum` | LC reads 6 values, logs the clamp WARNING and uses `checksum_from_aggregate`. PC hashes every returned value (5) inline. Same formula |
 | `get_table_checksum_query` | LC: `build_clickhouse_row_expression` (list-join, `'Bool' in type`, `toDecimalString`, six-digit datetime in the UTC or source zone with the shared clamp, raw hex, JSON skip by type or `--json_columns`), un-exclusion only for connector metadata names, and the per-partition `FINAL` decision. PC: inline loop (`'Bool' ==` exact, a PostgreSQL-style `to_char` for types containing `timestamp` or equal to `date` that never match ClickHouse types, trim-based `DateTime64(0`/`(6` clamp with the given bounds, `toString(unhex(c))` for `--hex_columns`, JSON skip by type (case-insensitive) or `--json_columns` with a WARNING, separator before each compared column), un-exclusion for **any** excluded column whose `_`-prefixed twin exists, an unused `excluded_columns_str` |
-| `SINK_METADATA_COLUMNS`, `is_datetime_type`, `clickhouse_datetime_rendering`, `clickhouse_column_expression`, `build_clickhouse_row_expression`, `get_engine_full`, `sign_column_from_engine`, `partition_key_within_sorting_key`, `warned_tables` | LC only |
+| `SINK_METADATA_COLUMNS`, `is_datetime_type`, `clickhouse_datetime_rendering`, `clickhouse_column_expression`, `build_clickhouse_row_expression`, `get_engine_full`, `engine_supports_final`, `sign_column_from_engine`, `partition_key_within_sorting_key`, `warned_tables` | LC only. `engine_supports_final` is also imported by both count runners |
 | `fstr` | literal (LC) against `eval` (PC) |
-| `select_table_statements` | LC: settings only when needed (per-partition `FINAL`, memory), sign column passed in. PC: always `do_not_merge_across_partitions_select_final=1`, sign from `args.sign_column` |
+| `select_table_statements` | LC: `FINAL` only when `supports_final`, settings only when needed (per-partition `FINAL` with `FINAL`, memory), sign column passed in. PC: always `do_not_merge_across_partitions_select_final=1`, sign from `args.sign_column` |
 | `calculate_checksum` | LC: engine-derived sign. PC: sign from `--sign_column`. Neither runs a count pre-check (PC's dead `select count(*)` pre-check was removed, D-13.06-25 fixed) |
 | `main` / parser | PC no longer runs `CREATE FUNCTION ... format_decimal` (unused; it needed the DDL privilege, D-13.06-25 fixed). PC defaults: `--sign_column _sign`, `--exclude_columns nargs='*'`, `--include_json_columns` False, `--json_columns ''`, min/max `1900-01-01 00:00:00` / `2299-12-31 23:59:59` (the max was `2299-12-31 23:59:59.000000`). PC lacks `--binary_encoding`, `--source_timezone` and `--timestamp_columns`, so the legacy driver's flags would make it exit 2 |
 
@@ -1049,18 +1118,21 @@ Faults:
 - **Log-level contract (both drivers).** In the driver log, WARNING is reserved for `Checksum difference`,
   whose message format is unchanged. Scheduled jobs tee the driver's stdout to a file and fail when any line
   contains the word WARNING; that scan exists to catch differences. So everything a clean run logs is INFO or
-  below: `No difference`, `EMPTY on both sides`, the run summary and the side notes. A side WARNING (columns not
-  compared, clamped values, SQL or client-library warnings) is relayed at INFO as `<host> <table> side note:
-  ...`, with the level word removed and any other `WARNING` lowered (`side_note_text`). A side ERROR or
+  below: `No difference`, `EMPTY on both sides`, the run summary, the mixed-zone note of a DIFFERENT table and
+  the side notes. A floating point `Not compared in table ... floating point columns [...]` line (spec 11.02
+  §3.9) is a side note like the others, so a table with a float column left out by default passes the scan when
+  it matches; the hole is named again in the run summary. A side WARNING (floating point or JSON
+  columns not compared, clamped values, SQL or client-library warnings) is relayed at INFO as `<host> <table>
+  side note: ...`, with the level word removed and any other `WARNING` lowered (`side_note_text`). A side ERROR or
   CRITICAL line is relayed at ERROR and voids that side's result, so the table is `ERROR` and the run exits 1.
   `--debug` dumps the side output line by line through the same filter. Pre-existing driver WARNINGs are
   unchanged: the lock-timeout `COVERAGE GAP` lines, `Failed to close connection`, and the `SQL warnings` that
   `execute_mysql` logs when the client library raises a Python warning on the driver's own catalog or lock
   queries. Side scripts run standalone still log their notices at WARNING. Pinned by
   `sink-connector/python/db_compare/tests/test_checksum_job_log_contract.py::TestScheduledJobLogContract`.
-- **Side output.** The driver relays side ERROR and CRITICAL lines at ERROR and side WARNING lines at INFO
-  (above), logs the last 20 side lines at ERROR when a side fails or its output cannot be parsed, and logs the
-  command and the side output at DEBUG.
+- **Side output.** The driver relays side ERROR and CRITICAL lines at ERROR and every side WARNING line, a
+  floating point `Not compared` line included, at INFO (above), logs the last 20 side lines at ERROR when a side
+  fails or its output cannot be parsed, and logs the command and the side output at DEBUG.
 - **Resources.** Per table, the legacy driver holds:
   - one lock connection (when locking);
   - one metadata connection per database, never closed;
@@ -1172,6 +1244,11 @@ The suite was run on 2026-10-01 from `sink-connector/python` with the toolset ve
   - `sink-connector/python/db_compare/tests/test_json_column_hint.py` (the MySQL side's JSON WARNING names
     `--json_columns <list>` for `clickhouse_table_checksum.py`, both copies; the ClickHouse side's warning has no
     hint; both drivers relay the side note without it, unchanged and without the word WARNING; D-13.06-41)
+- JSON opt-in under SQLAlchemy 2.0.54 (D-13.06-42):
+  - `sink-connector/python/db_compare/tests/test_db_compare_fixes.py::TestJsonExpressionSurvivesSQLAlchemyText`
+    (the expression compiles with no bind parameters and pymysql's `%` substitution
+    keeps working; the 2.0.54 bind pattern is shown to match the old literal and
+    not the fix, so the assertion bites on any installed version)
 - Where quoting (§3.13):
   - `sink-connector/python/db_compare/tests/test_top_level_where_quoting.py::ClickHouseWhereQuotingTestCase::test_partition_date_uses_plain_quotes`
   - `sink-connector/python/db_compare/tests/test_top_level_where_quoting.py::WhereOverrideNormalizationTestCase::test_legacy_escaped_quotes_are_folded`
@@ -1300,7 +1377,7 @@ database or network is contacted. Side scripts are stubbed, or the shell runs a 
 | R08 `r08_packaged_datetime_model.py` | Python model of the packaged datetime SQL | `1950-05-05` and `1961-01-01` both render `1969-12-31 18:00:00` → EQUAL; legacy DIFFERENT |
 | R09 `r09_urls_and_creds.py` | URL encoding and ClickHouse credential logging | legacy `'a b'` → `'a+b'`; packaged `p@ss:w/rd` → ValueError; packaged DEBUG `clickhouse_password S3cret!` |
 | R10 `r10_config_parsing.py` | include-list pre-filter, override whitespace, `--secure` | `db1\.orders` → ALL tables; override with a space → database `db2`; `'False'` is truthy |
-| R11 `r11_warnings_dropped_by_driver.py` | Same as R07 with a float column `ratio` and equal data | each side logs `Not compared in table db1.t1: floating point columns ['ratio']`; after grep/awk only `db1.t1 <md5> 2` remains |
+| R11 `r11_warnings_dropped_by_driver.py` | Same as R07 with a float column `ratio` and equal data | each side logs `Not compared in table db1.t1: 1 floating point column ['ratio'] (pass ...)`; after grep/awk only `db1.t1 <md5> 2` remains |
 | R12 `r12_abort_waits_for_all.py` | Failure-modes harness: the first table fails | exit 1, `tables computed after the failure: ['b', 'c', 'd']`, no verdict for them |
 
 ## 6. Failure Modes & Recovery
@@ -1329,9 +1406,9 @@ cross-referenced where this spec adds a trigger or corrects them.
 
 - **FM-13.06-2 A name containing "checksum" makes both outputs unparseable**
   - **Trigger**: a table, database or **column** whose name contains `checksum` (any case) appears in a side
-    script's own log lines. Column cases: `Not compared ... floating point columns ['checksum_ratio']`,
+    script's own log lines. Column cases: `Not compared ... 1 floating point column ['checksum_ratio']`,
     `Excluded columns, [...]` / `Excluding column ...` for an ignored column, `Row filter ... engine
-    <engine_full>` when it names such a column, `FINAL per partition: ... ['checksum_date']`.
+    <engine_full>; FINAL ...` when it names such a column, `FINAL per partition: ... ['checksum_date']`.
   - **Behaviour**: `grep -i checksum` keeps two lines per side. Each parses to `(None, None)`, and
     `analyze_differences` logs `No difference` (LT343-355). This extends FM-11.02-2, which names only database
     and table names.
@@ -1424,7 +1501,7 @@ cross-referenced where this spec adds a trigger or corrects them.
   - **Recovery**: run the side scripts standalone for tables with float, JSON or out-of-range datetime columns.
   - **RTO**: one standalone pair per table (unmeasured).
   - **Test**: `sink-connector/python/db_compare/tests/test_checksum_verdicts.py::TestSideWarningsReachTheDriverLog::test_side_warnings_are_logged_by_the_driver`.
-  - **FIXED**: D-13.06-8. Both drivers relay every side ERROR/CRITICAL line at ERROR (that side gives no result) and every side WARNING line at INFO as a side note (§3.17).
+  - **FIXED**: D-13.06-8. Both drivers relay every side ERROR/CRITICAL line at ERROR (that side gives no result) and every side WARNING line at INFO as a side note (§3.17), a floating point `Not compared` line included (11.02 §3.9): the job WARNING scan passes on a table with a float column left out by default.
 
 - **FM-13.06-9 The tools crash on SQLAlchemy 2.x**
   - **Trigger**: a fresh install from `requirements.txt` or `pyproject.toml` (`sqlalchemy>=1.4` resolves to
@@ -1650,7 +1727,35 @@ cross-referenced where this spec adds a trigger or corrects them.
     end to end `sink-connector/python/tests_e2e/mysql/test_mysql_06_null_flags.py::test_job_matches_a_replica_with_non_nullable_twins`.
   - **FIXED**: D-13.06-40. One value-based flag per compared column on both sides, in both copies.
 
-Summary: 24 failure modes, 10 DEFECT, 10 GAP.
+- **FM-13.06-25 The JSON opt-in crashes on SQLAlchemy 2.0.54+**
+  - **Trigger**: `--include_json_columns` on a table with a `json` column, with
+    SQLAlchemy 2.0.54 or newer installed (a fresh install from
+    `requirements.txt`, whose `sqlalchemy>=1.4` resolves to 2.x).
+  - **Behaviour**: the JSON expression's second replacement was the bare
+    literal `'":$1'`. SQLAlchemy 2.0.54 widened the bind-parameter pattern to
+    `(?<![:\w\$\x5c]):([\w\$]+)(?![:\w\$])`, so `$` is part of the bind name
+    and `:$1` compiled to a parameter named `$1`; `pymysql`'s `query % args`
+    then raised `KeyError: '$1'`. The table gets no verdict (the side reports
+    `no valid checksum`, the run exits 1). Measured end to end with SQLAlchemy
+    2.0.54 and pymysql 1.2.3: seven tables, five MATCH, two ERROR.
+  - **Detection**: the side's traceback names `KeyError: '$1'` and the driver
+    reports the table ERROR. A default run never reaches the expression (JSON
+    is excluded by default), so only an opt-in run fails.
+  - **Blast radius**: every table with a `json` column in an opt-in run gets no
+    verdict.
+  - **Recovery**: run without `--include_json_columns` (the default), or on
+    SQLAlchemy 1.4 / 2.1.x, which keep `$` out of the bind-name class.
+  - **RTO**: one run.
+  - **Test**: `sink-connector/python/db_compare/tests/test_db_compare_fixes.py::TestJsonExpressionSurvivesSQLAlchemyText`
+    (`test_the_bind_pattern_of_2_0_54_matches_the_old_literal_and_not_the_fix`
+    pins both directions against the 2.0.54 pattern, so the check bites whatever
+    version is installed).
+  - **FIXED**: D-13.06-42. The replacement is `CONCAT('":', '$1')`: MySQL
+    evaluates it to the same literal, so the checksum is unchanged, and the
+    colon and the group reference sit in separate string literals, which no
+    version of the pattern can match.
+
+Summary: 25 failure modes, 10 DEFECT, 10 GAP.
 
 ## 7. Defect Register
 
@@ -1673,7 +1778,7 @@ LCC/PCC the ClickHouse count runners.
 | D-13.06-12 | S3 | legacy | `db_compare/top_level_table_checksum.py:496-551` | reproduced (R12: tables b, c, d computed after the failure, no verdicts, exit 1) | A raise inside the executor block waits for every submitted table to finish (locks, load), then discards their results. FM-11.02-3 wrongly says they are skipped. |
 | D-13.06-13 | S3 | packaged | `ch_sink_tools/db_compare/top_level_table_checksum.py:205-208,319-353` | reproduced (R06: all locks taken before the first unlock) | `FLUSH TABLE ... WITH READ LOCK` on every table serially, held until each result is read after all are submitted. No timeout, no escaping, connections never closed. |
 | D-13.06-14 | S3 | packaged | `ch_sink_tools/db_compare/top_level_table_checksum.py:6-10,357,360` | reproduced (R06: `NameError name 'traceback' is not defined`) | FIXED: `os` and `traceback` are imported. Test: `test_packaged_checksum_verdicts.py::TestPackagedSidesAndFailures::test_unexpected_exception_is_logged_and_exits_one`. Was: not imported, so every error and interrupt path raised NameError instead of logging. |
-| D-13.06-15 | S2 | both | `db_compare/top_level_table_checksum.py:265,321,614-635`; `ch_sink_tools/db_compare/top_level_table_checksum.py:159,186,409-430` | code-read (templates omit `--mysql_port` and every `--clickhouse_*` flag) | The driver's `--mysql_port`, `--mysql_user`, `--clickhouse_user/config_file/database/port`, `--secure` and `--chunk_size` are not forwarded. The sides use defaults and may compare a different instance. |
+| D-13.06-15 | S2 | both | `db_compare/top_level_table_checksum.py:265,321,614-635`; `ch_sink_tools/db_compare/top_level_table_checksum.py:159,186,409-430` | code-read (templates omit `--mysql_port` and every `--clickhouse_*` flag) | Endpoint/configuration portion fixed: source port and replica port/config-file/truthy TLS option are forwarded, with generated argv tested through real side parsers. Remaining legacy options `--mysql_user`, `--clickhouse_user`, `--clickhouse_database` and `--chunk_size` are not forwarded; credentials remain config-driven and the replica database remains source-name/override-map driven. |
 | D-13.06-16 | S2 | both | `db_compare/top_level_table_checksum.py:148-156`; `ch_sink_tools/db_compare/top_level_table_checksum.py:108-116` | reproduced (R10: `db1:ch_db1, db2:ch_db2` → database `db2`) | `database_override_map` uses a substring test and exact unstripped pairs. A space or partial match silently falls back to the MySQL name. A pair without `:` aborts the run. |
 | D-13.06-17 | S2 | both | `db_compare/clickhouse_table_checksum.py:241-242`; `ch_sink_tools/db_compare/clickhouse_table_checksum.py:101-102` | reproduced (R05: `["_version'", "'is_deleted"]`, columns kept) | FIXED: both sides parse space-separated words and comma lists alike (`parse_exclude_columns`; inlined in the packaged sides). Test: `test_manual_runner_recipes.py::TestExcludeColumnsForms::test_legacy_clickhouse_side_space_separated_recipe`. Was: space-separated `--exclude_columns` (as the help text and the FM-11.02-9 recipe use) excluded nothing on the ClickHouse side, and `a, b` kept ` b` on the MySQL side. |
 | D-13.06-18 | S2 | both | `db_compare/clickhouse_table_count.py:60`; `ch_sink_tools/db_compare/clickhouse_table_count.py:64` | reproduced (R05: `match(partition,'None')` → `= 0`, both copies) | FIXED: without `--include_partitions_regex` the table is counted whole; `--no_wc` counts the named table (it raised IndexError). Test: `test_manual_runner_recipes.py::TestClickHouseCount::test_legacy`. Was: the ClickHouse count without `--include_partitions_regex` printed 0 for every table. No `--dr_host` (prod against DR) option exists in either copy. |
@@ -1700,3 +1805,4 @@ LCC/PCC the ClickHouse count runners.
 | D-13.06-39 | S2 | legacy | `install.sh:4` | reproduced end to end (`install.sh: line 4: PYTHONPATH: unbound variable` under the job's `set -euo pipefail`) | FIXED: `export PYTHONPATH="${PYTHONPATH:-}":.`. Test: `test_scheduled_job_findings.py::TestInstallShUnderStrictMode::test_sources_with_pythonpath_unset`; e2e `tests_e2e/mysql/test_mysql_01_production_job.py::test_job_sources_install_sh_under_set_euo_pipefail`. Was: a job sourcing `install.sh` after `set -u` with `PYTHONPATH` unset died before any checksum. |
 | D-13.06-40 | S1 | both | `db_compare/mysql_table_checksum.py` (`build_mysql_row_expression`); `db_compare/clickhouse_table_checksum.py` (`build_clickhouse_row_expression`); `ch_sink_tools/db_compare/mysql_table_checksum.py` and `ch_sink_tools/db_compare/clickhouse_table_checksum.py` (`get_table_checksum_query`) | reproduced end to end (a MySQL `tinyint(1) GENERATED ALWAYS AS (...) STORED` column, nullable but never NULL, replicated as a non-Nullable `Int8`: the `--debug_output` row strings were identical except the trailing flags, `0000000010` on MySQL against `000000001` on ClickHouse; every row differed and the scheduled job reported a `Checksum difference` for a table whose values were all equal) | FIXED in both copies: the trailing null-flags element holds one value-based flag per compared column (after exclusions and the floating-point/JSON skips) on both sides, nullable or not: `ISNULL(c)` on MySQL, `case when c is null then '1' else '0' end` on ClickHouse. The per-value NULL guards are unchanged, so a MySQL NULL against a non-Nullable default still differs in its flag. Tests: `test_checksum_fidelity.py::TestNullFlagsOverEveryComparedColumn::test_nullability_mismatch_gives_the_same_flags_on_both_sides`, `::test_excluded_and_skipped_columns_contribute_no_flag`, `::test_table_without_nullable_columns_gets_one_flag_per_column`, `::test_returned_nullables_are_still_the_declared_nullable_columns`; packaged `test_packaged_checksum_verdicts.py::TestPackagedNullFlagsOverEveryComparedColumn::test_nullability_mismatch_gives_the_same_flags_on_both_sides`, `::test_excluded_and_skipped_columns_contribute_no_flag`, `::test_table_without_nullable_columns_gets_one_flag_per_column`; e2e `tests_e2e/mysql/test_mysql_06_null_flags.py::test_job_matches_a_replica_with_non_nullable_twins`, `::test_manual_recipe_is_equal_for_a_replica_with_non_nullable_twins`, and, for real changes still being reported, `::test_planted_difference_in_a_replica_with_non_nullable_twins_fails_the_job`, `::test_null_against_the_non_nullable_default_fails_the_job`. Was: each side flagged only the columns its own catalog declares nullable, so a column declared nullable on one side and not on the other made every row hash differently on clean data. It hid nothing, but every scheduled run failed on every such table. |
 | D-13.06-41 | S3 | both | `db/checksum_common.py` (`warn_not_compared`, `json_columns_hint`); `db_compare/mysql_table_checksum.py` (`get_table_checksum_query`); `db_compare/top_level_table_checksum.py` (`side_note_text`); `ch_sink_tools/db_compare/mysql_table_checksum.py`, `ch_sink_tools/db_compare/top_level_table_checksum.py` (same functions) | reproduced with the manual recipe in a production-shaped sandbox (both side scripts standalone with the same `--exclude_columns` and no `--json_columns` on a table with a JSON column: the MySQL side skips the column with its WARNING, the ClickHouse side cannot tell the JSON-origin String from any other String and hashes it, so every row string has one more field and every row differs) | FIXED: the MySQL side's JSON WARNING keeps its level and prefix and adds `; pass --json_columns <list> to clickhouse_table_checksum.py so both row strings skip them`. The scheduled job is unaffected: both drivers already derive the JSON columns from MySQL and forward them as `--json_columns`, and they drop the hint from the side note they relay, so the job log is unchanged and gains no WARNING. Test: `test_json_column_hint.py` (both copies). Was: the warning named only `--include_json_columns`, and the documented recipe reported every row of such a table DIFFERENT. |
+| D-13.06-42 | S2 | both | `ch_sink_tools/db_compare/mysql_table_checksum.py` (`mysql_column_expression`, JSON branch); spec 11.02 §3.9 | reproduced end to end (SQLAlchemy 2.0.54 + pymysql 1.2.3, `--include_json_columns` on a seven-table schema: two tables ERROR with `KeyError: '$1'`) and at unit level in both installed versions (2.0.54 matches `$1` in the pre-fix literal, 2.1.9 does not) | FIXED: the second JSON replacement is `CONCAT('":', '$1')` instead of the bare `'":$1'`. MySQL evaluates `CONCAT` to the same literal, so the checksum the server computes is unchanged; separating the colon from the group reference in two string literals leaves nothing for any version of the bind pattern to match. Test: `test_db_compare_fixes.py::TestJsonExpressionSurvivesSQLAlchemyText`. Was: SQLAlchemy 2.0.54 includes `$` in the bind-name class, so the bare literal compiled to a `$1` bind parameter and pymysql's `query % args` raised `KeyError: '$1'`. |

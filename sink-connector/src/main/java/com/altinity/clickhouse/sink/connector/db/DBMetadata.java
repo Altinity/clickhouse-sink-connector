@@ -5,6 +5,8 @@ import static com.altinity.clickhouse.sink.connector.db.ClickHouseDbConstants.CH
 
 import com.altinity.clickhouse.sink.connector.ClickHouseSinkConnectorConfig;
 import com.altinity.clickhouse.sink.connector.ClickHouseSinkConnectorConfigVariables;
+import com.altinity.clickhouse.sink.connector.common.ClickHouseErrorClassifier;
+import com.altinity.clickhouse.sink.connector.common.ServerTimeZoneUnavailableException;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.commons.lang3.tuple.MutablePair;
 import org.apache.logging.log4j.LogManager;
@@ -12,6 +14,7 @@ import org.apache.logging.log4j.Logger;
 import org.apache.maven.artifact.versioning.DefaultArtifactVersion;
 
 import java.sql.*;
+import java.time.DateTimeException;
 import java.time.ZoneId;
 import java.util.*;
 
@@ -505,86 +508,144 @@ public class DBMetadata {
      * @param conn The database connection.
      * @param database The database name.
      * @param config The configuration for the ClickHouse sink connector.
-     * @return A map containing the column names as keys and their data types as values.
+     * @return A map containing the column names as keys and their data types as values. Empty only when the
+     *         table does not exist.
+     * @throws ColumnMetadataUnavailableException when the column list cannot be read after MAX_RETRIES
+     *         attempts. A failed read is never returned as an empty map, including a listing with no rows
+     *         for a table that system.tables lists.
      */
     public Map<String, String> getColumnsDataTypesForTable(String tableName, Connection conn, String database) {
-        // Add retry logic.
+        // One listing supplies the columns and their default_kind, so ALIAS and
+        // MATERIALIZED columns are dropped here without a second query (spec 08.06 section 3.2).
+        // A read that cannot complete is raised, never returned as an empty map (spec 08.06 section 3.1).
         int retryCount = 0;
-        Set<String> aliasColumns = new HashSet<>();
-        try {
-            aliasColumns = getAliasAndMaterializedColumnsForTableAndDatabase(tableName, database, conn);
-        } catch (Exception e) {
-            log.error("Error getting alias columns, retrying ({}/{})", retryCount,MAX_RETRIES,e);
-
-            try {
-                conn = reconnectIfPooled(conn, database);
-            } catch (SQLException e1) {
-                log.error("Error initiating new connection retrying ({}/{})", retryCount,MAX_RETRIES,e1);
-
-            }
-        }
-        LinkedHashMap<String, String> result = new LinkedHashMap<>();
-        // Add retry logic.
-        retryCount = 0;
+        Connection current = conn;
+        Exception lastFailure = null;
         while (retryCount < MAX_RETRIES) {
             try {
                 String query = String.format(
                         "SELECT name, type, default_kind FROM system.columns WHERE database = '%s' AND table = '%s' ORDER BY position",
                         database, tableName);
-                ResultSet columns = conn.createStatement().executeQuery(query);
-                while (columns.next()) {
-                    String columnName = columns.getString("name");
-                    String typeName = columns.getString("type");
-                    String defaultKind = columns.getString("default_kind");
+                LinkedHashMap<String, String> result = new LinkedHashMap<>();
+                try (Statement statement = current.createStatement();
+                     ResultSet columns = statement.executeQuery(query)) {
+                    while (columns.next()) {
+                        String columnName = columns.getString("name");
+                        String typeName = columns.getString("type");
+                        String defaultKind = columns.getString("default_kind");
 
-                    if ("ALIAS".equals(defaultKind) || "MATERIALIZED".equals(defaultKind)) {
-                        continue;
+                        if ("ALIAS".equals(defaultKind) || "MATERIALIZED".equals(defaultKind)) {
+                            continue;
+                        }
+                        result.put(columnName, typeName);
                     }
-                    if (aliasColumns.contains(columnName)) {
-                        log.debug("Skipping alias column: " + columnName);
-                        continue;
-                    }
-                    result.put(columnName, typeName);
                 }
-                columns.close();
-                break;
-            } catch (SQLException sq) {
+                if (result.isEmpty() && tableExists(current, database, tableName)) {
+                    // An existing table always has at least one column, so a successful listing with no rows
+                    // means the rows were hidden or lost (for example by a row policy on system.columns).
+                    // Retry it like a failed read; an empty map here would make the writer build with no columns.
+                    throw new SQLException(String.format(
+                            "system.columns returned no rows for %s.%s, although system.tables lists it",
+                            database, tableName));
+                }
+                return result;
+            } catch (Exception e) {
+                lastFailure = e;
                 log.error("Exception retrieving Column Metadata, retrying ({}/{}), use error.max.retries to configure",
-                        retryCount,MAX_RETRIES, sq);
+                        retryCount, MAX_RETRIES, e);
                 try {
-                    conn = reconnectIfPooled(conn, database);
+                    current = reconnectIfPooled(current, database);
                 } catch (SQLException e1) {
-                    log.error("Error initiating new connection, retrying ({}/{})", retryCount,MAX_RETRIES,e1);
+                    log.error("Error initiating new connection, retrying ({}/{})", retryCount, MAX_RETRIES, e1);
                 }
                 retryCount++;
             }
         }
-        return result;
+        throw new ColumnMetadataUnavailableException(String.format(
+                "Could not read the column list of %s.%s after %d attempts", database, tableName, MAX_RETRIES),
+                lastFailure);
     }
 
     /**
-     * Retrieves the server's timezone. Defaults to UTC if the query fails or no
-     * timezone is provided.
+     * Whether the target table is positively absent, as a tri-state answer.
+     *
+     * <p>{@link #getColumnsDataTypesForTable} answers an absent table with an
+     * empty map, and so it also answers a read whose rows were hidden. The
+     * write path needs to tell those apart to decide between retrying and
+     * failing, and an empty map alone cannot do it (spec 08.07 section 3.2).
+     * This probe asks the catalog directly.</p>
+     *
+     * @return {@link Boolean#TRUE} when the catalog answered that the table does
+     *         not exist, {@link Boolean#FALSE} when it answered that it does, and
+     *         {@code null} when the probe could not answer -- no connection or a
+     *         failed query. A caller must treat {@code null} as unresolved and
+     *         retry, never as absence: reporting an unreachable server as a
+     *         dropped table would name the wrong cause and the wrong remedy.
+     */
+    public Boolean isTableAbsent(Connection conn, String databaseName, String tableName) {
+        if (conn == null) {
+            log.error("Cannot determine whether {}.{} exists: no database connection",
+                    databaseName, tableName);
+            return null;
+        }
+        try {
+            return !tableExists(conn, databaseName, tableName);
+        } catch (Exception e) {
+            log.error(String.format("Could not determine whether %s.%s exists", databaseName, tableName), e);
+            return null;
+        }
+    }
+
+    /**
+     * Returns true when system.tables lists the table. Called only after system.columns returned no rows, to tell
+     * a table that does not exist (an empty column map is correct) from a column list that could not be read.
+     */
+    private boolean tableExists(Connection conn, String database, String tableName) throws SQLException {
+        String query = String.format(
+                "SELECT count() FROM system.tables WHERE database = '%s' AND name = '%s'", database, tableName);
+        try (Statement statement = conn.createStatement();
+             ResultSet tables = statement.executeQuery(query)) {
+            return tables.next() && tables.getLong(1) > 0;
+        }
+    }
+
+    /**
+     * Retrieves the ClickHouse server's timezone ({@code SELECT timezone()}).
+     *
+     * <p>Fails loudly (spec 07.03 §3.1.2, B2): there is no UTC fallback. A missing connection, a failed
+     * query, an empty result, or a zone this JVM cannot resolve throws
+     * {@link ServerTimeZoneUnavailableException}, so the caller's batch or start fails instead of writing
+     * DateTime values in a zone nobody configured.</p>
      *
      * @param conn The database connection.
      * @return The server's timezone.
+     * @throws ServerTimeZoneUnavailableException when the server zone cannot be read or resolved.
      */
     public ZoneId getServerTimeZone(Connection conn) {
-        ZoneId result = ZoneId.of("UTC");
-        if (conn != null) {
-            try {
-                // Perform a query to get the server timezone
-                ResultSet rs = conn.prepareStatement("SELECT timezone()").executeQuery();
-                if (rs.next()) {
-                    String serverTimeZone = rs.getString(1);
-                    result = ZoneId.of(serverTimeZone);
-                }
-                rs.close();
-            } catch (Exception e) {
-                log.error("Error retrieving server timezone", e);
-            }
+        if (conn == null) {
+            throw new ServerTimeZoneUnavailableException(
+                    "No ClickHouse connection to read the server timezone (SELECT timezone())");
         }
-        return result;
+        String serverTimeZone;
+        try (PreparedStatement ps = conn.prepareStatement("SELECT timezone()");
+             ResultSet rs = ps.executeQuery()) {
+            if (!rs.next()) {
+                throw new ServerTimeZoneUnavailableException("SELECT timezone() returned no row");
+            }
+            serverTimeZone = rs.getString(1);
+        } catch (SQLException e) {
+            throw new ServerTimeZoneUnavailableException("SELECT timezone() failed: " + e.getMessage(), e);
+        }
+        if (serverTimeZone == null || serverTimeZone.trim().isEmpty()) {
+            throw new ServerTimeZoneUnavailableException("SELECT timezone() returned an empty zone");
+        }
+        try {
+            return ZoneId.of(serverTimeZone);
+        } catch (DateTimeException e) {
+            throw new ServerTimeZoneUnavailableException("ClickHouse reports server timezone '" + serverTimeZone
+                    + "', which this JVM cannot resolve to a zone (abbreviations such as EST are not zone ids here)",
+                    e);
+        }
     }
 
     /**
@@ -594,6 +655,10 @@ public class DBMetadata {
      * <p>Needed to rewrite a column definition: {@code MODIFY COLUMN} must
      * restate the type, and restating it from anywhere other than
      * {@code system.columns} risks changing it by accident.</p>
+     *
+     * <p>Diagnostic lookups only: an unreadable catalog and an absent column
+     * share one answer here. The write path uses
+     * {@link #getColumnTypeOrThrow}, which tells them apart.</p>
      *
      * @param tableName    the ClickHouse table name.
      * @param databaseName the ClickHouse database name.
@@ -607,19 +672,88 @@ public class DBMetadata {
                 || conn == null) {
             return null;
         }
-        String query = String.format(
-                "SELECT type FROM system.columns WHERE database = '%s' "
-                        + "AND table = '%s' AND lower(name) = lower('%s')",
-                databaseName, tableName, columnName);
-        try (ResultSet rs = conn.createStatement().executeQuery(query)) {
-            if (rs != null && rs.next()) {
-                return rs.getString(1);
-            }
+        try {
+            return getColumnTypeOrThrow(tableName, databaseName, columnName, conn);
         } catch (Exception e) {
             log.warn("Could not read the declared type of {}.{}.{}",
                     databaseName, tableName, columnName, e);
+            return null;
+        }
+    }
+
+    /**
+     * Returns the declared type of a single column, and distinguishes the two
+     * outcomes {@link #getColumnType} conflates.
+     *
+     * <p>A caller that must decide between retrying and failing needs to know
+     * whether the catalog ANSWERED that the column is not there or never
+     * answered at all. Returning null for both made a transient metadata
+     * outage look exactly like an absent column, i.e. like a permanent,
+     * operator-owned defect (spec 08.04 section 3.3).</p>
+     *
+     * @param tableName    the ClickHouse table name.
+     * @param databaseName the ClickHouse database name.
+     * @param columnName   the column to look up; matched case-insensitively.
+     * @param conn         the connection to read metadata with.
+     * @return the column's declared type when {@code system.columns} has a row
+     *         for it; null ONLY when the query succeeded and returned no row,
+     *         i.e. the column is positively absent.
+     * @throws SQLException when an argument is missing, no connection is
+     *         available, or the metadata query fails. A failed read is never
+     *         reported as an absent column.
+     */
+    public String getColumnTypeOrThrow(String tableName, String databaseName,
+                                       String columnName, Connection conn) throws SQLException {
+        requireColumnProbeArguments(tableName, databaseName, columnName, conn,
+                "type");
+        // The identifiers are replicated names, and a single quote inside one
+        // would otherwise close the literal and make the query malformed --
+        // which reads back as a probe that could not answer (the retriable
+        // branch) rather than as the column it was asked about.
+        String query = String.format(
+                "SELECT type FROM system.columns WHERE database = '%s' "
+                        + "AND table = '%s' AND lower(name) = lower('%s')",
+                DDLSchemaChangeWaiter.escapeSqlLiteral(databaseName),
+                DDLSchemaChangeWaiter.escapeSqlLiteral(tableName),
+                DDLSchemaChangeWaiter.escapeSqlLiteral(columnName));
+        try (Statement stmt = conn.createStatement();
+             ResultSet rs = stmt.executeQuery(query)) {
+            if (rs == null) {
+                throw new SQLException(String.format(
+                        "Reading the declared type of %s.%s.%s returned no result set",
+                        databaseName, tableName, columnName));
+            }
+            if (rs.next()) {
+                return rs.getString(1);
+            }
         }
         return null;
+    }
+
+    /**
+     * Rejects the inputs a single-column catalog probe cannot work with.
+     *
+     * @param tableName    the ClickHouse table name.
+     * @param databaseName the ClickHouse database name.
+     * @param columnName   the column to look up.
+     * @param conn         the connection to read metadata with.
+     * @param what         the value being read, for the error message.
+     * @throws SQLException naming the missing input.
+     */
+    private static void requireColumnProbeArguments(String tableName, String databaseName,
+                                                    String columnName, Connection conn,
+                                                    String what) throws SQLException {
+        if (tableName == null || databaseName == null || columnName == null) {
+            throw new SQLException(String.format(
+                    "Cannot read the %s of a column without a table, database and column name "
+                            + "(table %s, database %s, column %s)",
+                    what, tableName, databaseName, columnName));
+        }
+        if (conn == null) {
+            throw new SQLException(String.format(
+                    "Cannot read the %s of %s.%s.%s: no database connection",
+                    what, databaseName, tableName, columnName));
+        }
     }
 
     /**
@@ -638,6 +772,10 @@ public class DBMetadata {
      * is caught below and reported as "no expression", which the caller reads
      * as "abandon the conversion".</p>
      *
+     * <p>Diagnostic lookups only: an unreadable catalog, an absent column and
+     * a blank expression share one answer here. The write path uses
+     * {@link #getColumnDefaultExpressionOrThrow}, which tells them apart.</p>
+     *
      * @param tableName    the ClickHouse table name.
      * @param databaseName the ClickHouse database name.
      * @param columnName   the column to look up; matched case-insensitively.
@@ -652,6 +790,41 @@ public class DBMetadata {
                 || conn == null) {
             return null;
         }
+        try {
+            return getColumnDefaultExpressionOrThrow(tableName, databaseName,
+                    columnName, conn);
+        } catch (Exception e) {
+            log.warn("Could not read the default expression of {}.{}.{}",
+                    databaseName, tableName, columnName, e);
+            return null;
+        }
+    }
+
+    /**
+     * Returns the {@code default_expression} of a single column, and
+     * distinguishes an absent/blank expression from an unreadable catalog.
+     *
+     * <p>The identifiers are bound as parameters rather than interpolated,
+     * exactly as {@link #getColumnDefaultExpression} documents: they are
+     * replicated names, and one containing a single quote would otherwise
+     * make the query malformed.</p>
+     *
+     * @param tableName    the ClickHouse table name.
+     * @param databaseName the ClickHouse database name.
+     * @param columnName   the column to look up; matched case-insensitively.
+     * @param conn         the connection to read metadata with.
+     * @return the column's default expression when {@code system.columns} has
+     *         a non-blank one; null when the query succeeded and the column
+     *         has no row or no expression, i.e. positively nothing to restate.
+     * @throws SQLException when an argument is missing, no connection is
+     *         available, or the metadata query fails.
+     */
+    public String getColumnDefaultExpressionOrThrow(String tableName,
+                                                   String databaseName,
+                                                   String columnName,
+                                                   Connection conn) throws SQLException {
+        requireColumnProbeArguments(tableName, databaseName, columnName, conn,
+                "default expression");
         String query = "SELECT default_expression FROM system.columns WHERE "
                 + "database = ? AND table = ? AND lower(name) = lower(?)";
         try (PreparedStatement ps = conn.prepareStatement(query)) {
@@ -659,16 +832,18 @@ public class DBMetadata {
             ps.setString(2, tableName);
             ps.setString(3, columnName);
             try (ResultSet rs = ps.executeQuery()) {
-                if (rs != null && rs.next()) {
+                if (rs == null) {
+                    throw new SQLException(String.format(
+                            "Reading the default expression of %s.%s.%s returned no result set",
+                            databaseName, tableName, columnName));
+                }
+                if (rs.next()) {
                     String expression = rs.getString(1);
                     if (expression != null && !expression.trim().isEmpty()) {
                         return expression;
                     }
                 }
             }
-        } catch (Exception e) {
-            log.warn("Could not read the default expression of {}.{}.{}",
-                    databaseName, tableName, columnName, e);
         }
         return null;
     }
@@ -731,6 +906,10 @@ public class DBMetadata {
      * while the column was MATERIALIZED still hold ClickHouse's computed
      * values; reconciling those is a backfill, and the caller is told so.</p>
      *
+     * <p>Diagnostic callers only: every failure is reported as false here.
+     * The write path uses {@link #makeColumnWritableOrThrow}, which separates a
+     * deterministic refusal from a failure that a retry may clear.</p>
+     *
      * @param tableName    the ClickHouse table name.
      * @param databaseName the ClickHouse database name.
      * @param columnName   the column being converted to DEFAULT.
@@ -741,6 +920,44 @@ public class DBMetadata {
     public boolean makeColumnWritable(String tableName, String databaseName,
                                       String columnName, String columnType,
                                       Connection conn) {
+        try {
+            return makeColumnWritableOrThrow(tableName, databaseName, columnName,
+                    columnType, conn);
+        } catch (Exception e) {
+            log.warn("Could not make {}.{}.{} writable; the source value for "
+                            + "this column cannot be stored until the "
+                            + "ClickHouse definition is corrected.",
+                    databaseName, tableName, columnName, e);
+            return false;
+        }
+    }
+
+    /**
+     * Converts a MATERIALIZED column into a DEFAULT column, telling a
+     * deterministic refusal apart from a failure that can clear by retrying.
+     *
+     * <p>{@link #makeColumnWritable} answers every failure with false, which
+     * is enough for a report and not enough for a decision: a reader cannot
+     * tell "ClickHouse refuses this conversion, a human must act" from "the
+     * catalog or the ALTER did not answer, try again". Treating the second as
+     * the first stops replication on a condition that would have cleared;
+     * treating the first as the second retries forever a definition only an
+     * operator can change (spec 08.04 section 3.3).</p>
+     *
+     * @param tableName    the ClickHouse table name.
+     * @param databaseName the ClickHouse database name.
+     * @param columnName   the column being converted to DEFAULT.
+     * @param columnType   the column's declared type, restated verbatim.
+     * @param conn         the connection to issue the DDL on.
+     * @return true when the column was made writable.
+     * @throws SQLException when the outcome is not yet known: the expression
+     *         or the post-ALTER kind could not be read, or the ALTER failed
+     *         with a non-fatal error. The batch must be retried against fresh
+     *         metadata, not failed as a missing column.
+     */
+    public boolean makeColumnWritableOrThrow(String tableName, String databaseName,
+                                             String columnName, String columnType,
+                                             Connection conn) throws SQLException {
         if (tableName == null || databaseName == null || columnName == null
                 || columnType == null || columnType.isEmpty() || conn == null) {
             return false;
@@ -748,8 +965,10 @@ public class DBMetadata {
 
         // The existing expression, restated verbatim. Without it the DDL
         // below degenerates into the silent no-op described above, so the
-        // conversion is abandoned rather than issued blind.
-        String defaultExpression = getColumnDefaultExpression(
+        // conversion is abandoned rather than issued blind. A read that THROWS
+        // is not that case: the expression may well exist, so the outcome is
+        // unknown and the exception propagates.
+        String defaultExpression = getColumnDefaultExpressionOrThrow(
                 tableName, databaseName, columnName, conn);
         if (defaultExpression == null) {
             log.warn("Could not read the expression behind {}.{}.{}, so it "
@@ -773,30 +992,45 @@ public class DBMetadata {
         try {
             log.info("Enforcing source conformance on {}.{}: {}",
                     databaseName, tableName, ddl);
-            executeSystemQuery(conn, ddl);
+            // Strict: a retry-exhausted ALTER must reach the catch below. The
+            // lenient form returns normally after the retry budget, which is
+            // indistinguishable from a statement that ran and changed nothing.
+            executeSystemQueryOrThrow(conn, ddl);
         } catch (Exception e) {
             log.warn("Could not make {}.{}.{} writable; the source value for "
                             + "this column cannot be stored until the "
                             + "ClickHouse definition is corrected.",
                     databaseName, tableName, columnName, e);
+            if (ClickHouseErrorClassifier.classify(e)
+                    != ClickHouseErrorClassifier.ErrorCategory.FATAL) {
+                // A timeout, a busy server, a lost connection: the same ALTER
+                // may succeed on the next attempt, so the caller must retry
+                // rather than report an unfixable column.
+                throw new SQLException(String.format(
+                        "ALTER TABLE `%s`.`%s` MODIFY COLUMN `%s` %s DEFAULT ... failed with a "
+                                + "non-fatal error, so whether the column is now writable is "
+                                + "unknown; the batch is retried against fresh metadata.",
+                        databaseName, tableName, columnName, columnType), e);
+            }
             return false;
         }
 
         // Confirm the enforcement actually took effect rather than trusting
-        // the absence of an exception. executeSystemQuery retries a failing
-        // statement and, once the retry budget is spent, RETURNS NORMALLY --
-        // so a rejected ALTER (missing privilege, unsupported change) is
-        // indistinguishable from a successful one at the call site. Reporting
-        // success there would be the worst possible outcome: the caller would
-        // believe the replica had been corrected and stop warning, while the
-        // source value continued to be silently discarded.
+        // the absence of an exception. executeSystemQueryOrThrow reports a
+        // retry-exhausted statement to its caller, so a rejected ALTER
+        // (missing privilege, unsupported change) reaches the catch above;
+        // this re-read is what tells an ALTER that was ACCEPTED but changed
+        // nothing from one that took effect. Reporting success there would be
+        // the worst possible outcome: the caller would believe the replica
+        // had been corrected and stop warning, while the source value
+        // continued to be silently discarded.
         //
         // Asserted positively: the column must now read back as DEFAULT.
         // A negative check ("no longer MATERIALIZED") would also accept an
         // ordinary column with no default at all, which is the outcome this
         // change exists to avoid -- the replica would stop deriving the
         // column and store a type zero whenever the connector omits it.
-        String kindAfter = getColumnDefaultKind(tableName, databaseName,
+        String kindAfter = getColumnDefaultKindOrThrow(tableName, databaseName,
                 columnName, conn);
         if (!"DEFAULT".equalsIgnoreCase(kindAfter)) {
             log.warn("Conversion did not take effect on {}.{}.{}: its "
@@ -835,6 +1069,10 @@ public class DBMetadata {
      * <p>Distinguishing the two is what lets the caller stay silent about the
      * former and report the latter.</p>
      *
+     * <p>Diagnostic lookups only: an absent column and an unreadable catalog
+     * share one answer here. The write path uses
+     * {@link #getColumnDefaultKindOrThrow}, which tells them apart.</p>
+     *
      * @param tableName    the ClickHouse table name.
      * @param databaseName the ClickHouse database name.
      * @param columnName   the column to look up; matched case-insensitively.
@@ -848,18 +1086,59 @@ public class DBMetadata {
                 || conn == null) {
             return null;
         }
-        String query = String.format(
-                "SELECT default_kind FROM system.columns WHERE database = '%s' "
-                        + "AND table = '%s' AND lower(name) = lower('%s')",
-                databaseName, tableName, columnName);
-        try (ResultSet rs = conn.createStatement().executeQuery(query)) {
-            if (rs != null && rs.next()) {
-                String kind = rs.getString(1);
-                return kind == null ? "" : kind;
-            }
+        try {
+            return getColumnDefaultKindOrThrow(tableName, databaseName, columnName, conn);
         } catch (Exception e) {
             log.warn("Could not read default_kind for {}.{}.{}", databaseName,
                     tableName, columnName, e);
+            return null;
+        }
+    }
+
+    /**
+     * Returns the {@code default_kind} of a single column, and distinguishes
+     * the two outcomes {@link #getColumnDefaultKind} conflates.
+     *
+     * <p>The distinction decides the batch's fate. A null kind from a read
+     * that FAILED says nothing about the column, so the batch must be retried
+     * against fresh metadata; a null kind from a read that SUCCEEDED with no
+     * row means the column is positively absent, so the replica is incomplete
+     * and the failure is real (spec 08.04 section 3.1 and section 3.3).</p>
+     *
+     * @param tableName    the ClickHouse table name.
+     * @param databaseName the ClickHouse database name.
+     * @param columnName   the column to look up; matched case-insensitively.
+     * @param conn         the connection to read metadata with.
+     * @return the column's {@code default_kind} (possibly an empty string for
+     *         an ordinary column), or null ONLY when the query succeeded and
+     *         returned no row, i.e. the column is positively absent.
+     * @throws SQLException when an argument is missing, no connection is
+     *         available, or the metadata query fails.
+     */
+    public String getColumnDefaultKindOrThrow(String tableName, String databaseName,
+                                              String columnName, Connection conn) throws SQLException {
+        requireColumnProbeArguments(tableName, databaseName, columnName, conn,
+                "default_kind");
+        // Escaped for the same reason as getColumnTypeOrThrow: a single quote
+        // in a replicated name would break the literal and turn a question
+        // about one column into a query that could not answer at all.
+        String query = String.format(
+                "SELECT default_kind FROM system.columns WHERE database = '%s' "
+                        + "AND table = '%s' AND lower(name) = lower('%s')",
+                DDLSchemaChangeWaiter.escapeSqlLiteral(databaseName),
+                DDLSchemaChangeWaiter.escapeSqlLiteral(tableName),
+                DDLSchemaChangeWaiter.escapeSqlLiteral(columnName));
+        try (Statement stmt = conn.createStatement();
+             ResultSet rs = stmt.executeQuery(query)) {
+            if (rs == null) {
+                throw new SQLException(String.format(
+                        "Reading default_kind for %s.%s.%s returned no result set",
+                        databaseName, tableName, columnName));
+            }
+            if (rs.next()) {
+                String kind = rs.getString(1);
+                return kind == null ? "" : kind;
+            }
         }
         return null;
     }
@@ -872,38 +1151,43 @@ public class DBMetadata {
      * @param databaseName The name of the database.
      * @param conn The database connection.
      * @return A set of column names that are aliases or materialized.
-     * @throws SQLException if an error occurs while querying the database.
+     * @throws ColumnMetadataUnavailableException when the listing cannot be read after MAX_RETRIES attempts.
+     *         A failed read is never returned as an empty set.
      */
     public Set<String> getAliasAndMaterializedColumnsForTableAndDatabase(String tableName, String databaseName,
                                                                          Connection conn) throws SQLException {
         // Add retry logic.
         int retryCount = 0;
-        Set<String> aliasColumns = new HashSet<>();
+        Connection current = conn;
+        Exception lastFailure = null;
         while (retryCount < MAX_RETRIES) {
             try {
                 String query = "SELECT name FROM system.columns WHERE (table = '%s') AND (database = '%s') and " +
                         "(default_kind='ALIAS' or default_kind='MATERIALIZED')";
                 String formattedQuery = String.format(query, tableName, databaseName);
 
-                // Execute query
-                ResultSet rs = conn.createStatement().executeQuery(formattedQuery);
-
-                // Get the list of columns from rs.
-                if (rs != null) {
+                Set<String> aliasColumns = new HashSet<>();
+                try (Statement statement = current.createStatement();
+                     ResultSet rs = statement.executeQuery(formattedQuery)) {
                     while (rs.next()) {
-                        String response = rs.getString(1);
-                        aliasColumns.add(response);
+                        aliasColumns.add(rs.getString(1));
                     }
                 }
-                rs.close();
-                break;
+                return aliasColumns;
             } catch (Exception e) {
-                log.error("Error getting alias columns, retrying ({}/{})", retryCount,MAX_RETRIES,e);
-                conn = reconnectIfPooled(conn, databaseName);
+                lastFailure = e;
+                log.error("Error getting alias columns, retrying ({}/{})", retryCount, MAX_RETRIES, e);
+                try {
+                    current = reconnectIfPooled(current, databaseName);
+                } catch (SQLException e1) {
+                    log.error("Error initiating new connection, retrying ({}/{})", retryCount, MAX_RETRIES, e1);
+                }
                 retryCount++;
             }
         }
-        return aliasColumns;
+        throw new ColumnMetadataUnavailableException(String.format(
+                "Could not read the alias and materialized columns of %s.%s after %d attempts",
+                databaseName, tableName, MAX_RETRIES), lastFailure);
     }
 
     /**
@@ -1057,11 +1341,63 @@ public class DBMetadata {
             java.util.regex.Pattern.compile("^[^:]{0,64}?\\bCode:\\s*(\\d+)");
 
     public String executeSystemQuery(Connection conn, String sql) throws SQLException {
-        // Add retry logic.
-        int retryCount = 0;
+        return executeSystemQuery(conn, sql, false);
+    }
+
+    /**
+     * Executes a statement and reports a retry-exhausted failure to the caller
+     * instead of returning normally.
+     *
+     * <p>For callers whose NEXT STEP depends on whether the statement ran: the
+     * MATERIALIZED to DEFAULT conversion and the schema-evolution
+     * {@code ADD COLUMN} both have to tell "ClickHouse refused this" from "this
+     * never got an answer". {@link #executeSystemQuery} cannot: on a retryable
+     * error it spends the retry budget and then RETURNS NORMALLY (spec 08.01
+     * FM-08.01-6), which reads exactly like a statement that succeeded and
+     * changed nothing -- and the two demand opposite responses, a retry
+     * against fresh metadata versus a terminal failure (spec 08.04 section
+     * 3.3).</p>
+     *
+     * @param conn the connection to issue the statement on.
+     * @param sql  the statement.
+     * @return the first column of the first row when the statement returns a
+     *         result set, else null.
+     * @throws SQLException when the statement failed: immediately for a
+     *         non-retryable error, and after the retry budget for a retryable
+     *         one. The last driver failure is the cause.
+     */
+    public String executeSystemQueryOrThrow(Connection conn, String sql) throws SQLException {
+        return executeSystemQuery(conn, sql, true);
+    }
+
+    /**
+     * Runs one statement with the class's shared retry policy.
+     *
+     * @param conn              the connection to issue the statement on.
+     * @param sql               the statement.
+     * @param throwOnExhaustion whether a retry-exhausted failure is thrown
+     *                          (strict) or swallowed (the historical
+     *                          behaviour of {@link #executeSystemQuery}).
+     * @return the first column of the first row, or null.
+     * @throws SQLException when the statement failed and the caller asked to
+     *         hear about it.
+     */
+    private String executeSystemQuery(Connection conn, String sql,
+                                      boolean throwOnExhaustion) throws SQLException {
+        // A budget of zero (or below) means "do not retry", never "never
+        // execute": a strict caller whose next step depends on whether the
+        // statement ran must still make one attempt, or every CREATE, ALTER
+        // and replicated DDL it issues is silently skipped and reported as
+        // done. The lenient form keeps its historical contract, where a zero
+        // budget leaves the loop before the first attempt.
+        int maxAttempts = throwOnExhaustion ? Math.max(1, MAX_RETRIES) : MAX_RETRIES;
+        int attempts = 0;
         String result = null;
         ResultSet rs = null;
-        while (retryCount < MAX_RETRIES) {
+        SQLException lastFailure = null;
+        boolean succeeded = false;
+        while (attempts < maxAttempts) {
+            attempts++;
             try {
                 if (conn == null) {
                     // createConnection() returns null when ClickHouse is
@@ -1080,8 +1416,15 @@ public class DBMetadata {
                 if (ps.execute()) {
                     rs = ps.getResultSet();
                 }
+                // The statement ran. Clear the failure carried by an earlier
+                // attempt: without this, a statement that recovered on a retry
+                // is still reported to a strict caller as "failed on all
+                // attempts", which is the opposite of what happened.
+                succeeded = true;
+                lastFailure = null;
                 break;
             } catch (SQLException sqle) {
+                lastFailure = sqle;
                 // A missing connection can only be recovered from the pool. If
                 // no pool can supply one, the initial connection never
                 // succeeded and retrying would just sleep out the whole retry
@@ -1090,6 +1433,9 @@ public class DBMetadata {
                     log.error("ClickHouse connection is not available and no "
                             + "connection pool can provide one, giving up on "
                             + "query: {}", sql, sqle);
+                    if (throwOnExhaustion) {
+                        throw sqle;
+                    }
                     break;
                 }
                 if (!isRetryable(sqle)) {
@@ -1102,15 +1448,25 @@ public class DBMetadata {
                     throw sqle;
                 }
                 try {
-                    log.error("Error executing query: Retrying ({}/{})" ,retryCount,MAX_RETRIES, sqle);
-                    Thread.sleep(1000 * retryCount);
+                    log.error("Error executing query: Retrying ({}/{})",
+                            attempts, maxAttempts, sqle);
+                    Thread.sleep(1000L * (attempts - 1));
                     // Get a new connection from pool.
                     conn = reconnectIfPooled(conn, SYSTEM_DB);
                 } catch (Exception e) {
-                    log.error("Error initiating DB connection, retrying ({}/{})",retryCount,MAX_RETRIES, e);
+                    log.error("Error initiating DB connection, retrying ({}/{})",
+                            attempts, maxAttempts, e);
                 }
-                retryCount++;
             }
+        }
+
+        if (throwOnExhaustion && !succeeded && lastFailure != null) {
+            // Every attempt failed and the caller needs to know: the statement
+            // may not have run at all. `attempts` is what was actually tried,
+            // which is not the configured budget when it was clamped to one.
+            throw new SQLException(String.format(
+                    "Statement failed on all %d attempts; whether it took effect is unknown: %s",
+                    attempts, sql), lastFailure);
         }
 
         if (rs != null) {
@@ -1127,20 +1483,20 @@ public class DBMetadata {
      * @param conn The database connection.
      * @param tableName The name of the table.
      * @param database The name of the database.
-     * @return A map of column names to their data types.
-     * @throws SQLException if an error occurs while querying the database.
+     * @return A map of column names to their data types. Empty only when the table has no columns.
+     * @throws ColumnMetadataUnavailableException when there is no connection, or when the column list
+     *         cannot be read after MAX_RETRIES attempts. A failed read is never returned as an empty map.
      */
     public Map<String, String> getColumnsDataTypesForTable(Connection conn, String tableName, String database) {
+        if (conn == null) {
+            throw new ColumnMetadataUnavailableException(String.format(
+                    "No connection to read the column list of %s.%s", database, tableName), null);
+        }
         // Add retry logic.
         int retryCount = 0;
-        LinkedHashMap<String, String> result = new LinkedHashMap<>();
+        Exception lastFailure = null;
         while (retryCount < MAX_RETRIES) {
             try {
-                if (conn == null) {
-                    log.error("Error with DB connection");
-                    return result;
-                }
-
                 // Query system.columns directly instead of
                 // DatabaseMetaData.getColumns(null, database, tableName, null).
                 //
@@ -1164,16 +1520,26 @@ public class DBMetadata {
                 String query = String.format(
                         "SELECT name, type FROM system.columns WHERE database = '%s' AND table = '%s' ORDER BY position",
                         database, tableName);
-                ResultSet columns = conn.createStatement().executeQuery(query);
-                while (columns.next()) {
-                    String columnName = columns.getString("name");
-                    String typeName = columns.getString("type");
+                LinkedHashMap<String, String> result = new LinkedHashMap<>();
+                try (Statement statement = conn.createStatement();
+                     ResultSet columns = statement.executeQuery(query)) {
+                    while (columns.next()) {
+                        String columnName = columns.getString("name");
+                        String typeName = columns.getString("type");
 
-                    result.put(columnName, typeName);
+                        result.put(columnName, typeName);
+                    }
                 }
-                columns.close();
-                break;
+                if (result.isEmpty() && tableExists(conn, database, tableName)) {
+                    // Same rule as the other overload: an existing table always has a column, so an empty
+                    // listing for it is a read that lost its rows, and is retried rather than returned.
+                    throw new SQLException(String.format(
+                            "system.columns returned no rows for %s.%s, although system.tables lists it",
+                            database, tableName));
+                }
+                return result;
             } catch (Exception sq) {
+                lastFailure = sq;
                 log.error("Exception retrieving Column Metadata, retrying ({}/{}),use error.max.retries to configure",
                         retryCount,MAX_RETRIES,sq);
                 try {
@@ -1185,7 +1551,9 @@ public class DBMetadata {
                 retryCount++;
             }
         }
-        return result;
+        throw new ColumnMetadataUnavailableException(String.format(
+                "Could not read the column list of %s.%s after %d attempts", database, tableName, MAX_RETRIES),
+                lastFailure);
     }
 
     /**
