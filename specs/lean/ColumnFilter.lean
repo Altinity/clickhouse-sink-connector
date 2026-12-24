@@ -111,8 +111,8 @@ theorem aConfiguredListRejects (lists : Lists) (h : lists ≠ .unset) :
 /-! ## One declared column, and the key promotion -/
 
 /-- A declared column, at the granularity the translator observes: what the lists say
-about it, and whether the key names it -- the table's PRIMARY KEY or first UNIQUE KEY
-for a CREATE, the target table's sorting key for an ALTER. -/
+about it, and whether the key names it -- the table's PRIMARY KEY for a CREATE, or its
+UNIQUE KEY when it declares no PRIMARY KEY; the target table's sorting key for an ALTER. -/
 structure Col where
   verdict : Verdict
   isKey : Bool
