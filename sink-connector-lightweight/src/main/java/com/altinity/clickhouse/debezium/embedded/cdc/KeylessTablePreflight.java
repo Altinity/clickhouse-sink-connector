@@ -328,7 +328,9 @@ public class KeylessTablePreflight {
         // this module and fails on an argument it cannot resolve to a key.
         String path = blankToNull(props.getProperty(SSL_TRUSTSTORE));
         if (path != null) {
-            url.append("&trustCertificateKeyStoreUrl=").append(urlEncode(path));
+            // database.ssl.truststore is a file path: Debezium forwards it to Connector/J
+            // as "file:" + path (BinlogConnectionConfiguration), and so does this probe.
+            url.append("&trustCertificateKeyStoreUrl=").append(urlEncode("file:" + path));
         }
         String password = blankToNull(props.getProperty(SSL_TRUSTSTORE_PASSWORD));
         if (password != null) {
