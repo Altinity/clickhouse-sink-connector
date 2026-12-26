@@ -531,7 +531,7 @@
             <!-- or clickhouse-grpc-client if you prefer gRPC -->
             <artifactId>clickhouse-jdbc</artifactId>
             <classifier>all-dependencies</classifier>
-            <version>0.9.8</version>
+            <version>0.11.3</version>
             <exclusions>
                 <exclusion>
                     <groupId>*</groupId>
