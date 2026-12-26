@@ -415,15 +415,15 @@ public class DebeziumConverterTest {
         Assert.assertEquals("10413791999.000000",
                 DebeziumConverter.ZonedTimestampConverter.convert("infinity", chicago,
                         ClickHouseDataType.DateTime64, clamp));
-        Assert.assertEquals("-2208988800.000000",
+        // Pre-1970 instants (including -infinity saturated to 1900-01-01T00:00:00Z)
+        // fall back to wall-clock digits because ClickHouse 26.12 rejects negative
+        // epoch text strings outright and 24.8 drops the sign of (-1, 0).
+        Assert.assertEquals("1899-12-31 18:00:00.000000",
                 DebeziumConverter.ZonedTimestampConverter.convert("-infinity", chicago,
                         ClickHouseDataType.DateTime64, clamp));
-        // A pre-1970 instant is a negative decimal ...
-        Assert.assertEquals("-1.500000",
+        Assert.assertEquals("1969-12-31 23:59:58.500000",
                 DebeziumConverter.ZonedTimestampConverter.convert("1969-12-31T23:59:58.5Z", utc,
                         ClickHouseDataType.DateTime64, clamp));
-        // ... except within the second before the epoch, where ClickHouse
-        // drops the sign of '-0.500000'; that second keeps the digits.
         Assert.assertEquals("1969-12-31 23:59:59.500000",
                 DebeziumConverter.ZonedTimestampConverter.convert("1969-12-31T23:59:59.5Z", utc,
                         ClickHouseDataType.DateTime64, clamp));
@@ -549,9 +549,9 @@ public class DebeziumConverterTest {
         // The second occurrence of 01:30 America/Chicago on the 2026 fall-back day.
         long secondOneThirty = Instant.parse("2026-11-01T07:30:00Z").toEpochMilli();
         Assert.assertEquals("1793518200.000000", DebeziumConverter.TimestampConverter.instantEpochText(secondOneThirty, chicago));
-        Assert.assertEquals("0.000000", DebeziumConverter.TimestampConverter.instantEpochText(0L, chicago));
-        Assert.assertEquals("-1.000000", DebeziumConverter.TimestampConverter.instantEpochText(-1000L, chicago));
-        Assert.assertEquals("-2.500000", DebeziumConverter.TimestampConverter.instantEpochText(-2500L, chicago));
+        Assert.assertEquals("0000000000.000000", DebeziumConverter.TimestampConverter.instantEpochText(0L, chicago));
+        Assert.assertEquals("1969-12-31 17:59:59.000", DebeziumConverter.TimestampConverter.instantEpochText(-1000L, chicago));
+        Assert.assertEquals("1969-12-31 17:59:57.500", DebeziumConverter.TimestampConverter.instantEpochText(-2500L, chicago));
     }
 
     /**
@@ -575,9 +575,37 @@ public class DebeziumConverterTest {
         assertEquals("-1.000001", DebeziumConverter.epochText(Instant.ofEpochSecond(-2, 999_999_500)));
         // 1969-12-31T23:59:58.000000500Z = -1.9999995 s; DOWN gave -1.999999, which is later than the instant
         assertEquals("-2.000000", DebeziumConverter.epochText(Instant.ofEpochSecond(-2, 000_000_500)));
-        // Positive instants are unchanged: floor and truncation agree
-        assertEquals("1.999999", DebeziumConverter.epochText(Instant.ofEpochSecond(1, 999_999_999)));
+        // Positive instants are unchanged by FLOOR, and short non-negative epochs are zero-padded to 10 integer digits
+        assertEquals("0000000001.999999", DebeziumConverter.epochText(Instant.ofEpochSecond(1, 999_999_999)));
         assertEquals("1793518200.123456", DebeziumConverter.epochText(Instant.ofEpochSecond(1793518200L, 123_456_789)));
+    }
+
+    @Test
+    @DisplayName("Short non-negative epochs are zero-padded to 10 integer digits for ClickHouse 26.12 compatibility")
+    public void epochTextZeroPadsShortNonNegativeEpochs() {
+        assertEquals("0000000000.000000", DebeziumConverter.epochText(Instant.ofEpochSecond(0, 0)));
+        assertEquals("0000000001.000000", DebeziumConverter.epochText(Instant.ofEpochSecond(1, 0)));
+        assertEquals("0000000001.500000", DebeziumConverter.epochText(Instant.ofEpochSecond(1, 500_000_000)));
+        assertEquals("0000000001", DebeziumConverter.epochText(Instant.ofEpochSecond(1, 0), 0));
+        assertEquals("0099999999.000000", DebeziumConverter.epochText(Instant.ofEpochSecond(99_999_999L, 0)));
+        assertEquals("0100000000.000000", DebeziumConverter.epochText(Instant.ofEpochSecond(100_000_000L, 0)));
+        assertEquals("1000000000.000000", DebeziumConverter.epochText(Instant.ofEpochSecond(1_000_000_000L, 0)));
+        assertEquals("10000000000.000000", DebeziumConverter.epochText(Instant.ofEpochSecond(10_000_000_000L, 0)));
+    }
+
+    @Test
+    @DisplayName("Negative epochs fall back to wall-clock digits instead of epoch text for ClickHouse 26.12 compatibility")
+    public void bindsAsEpochTextExcludesNegativeEpochs() {
+        Assert.assertTrue(DebeziumConverter.bindsAsEpochText(ClickHouseDataType.DateTime64, Instant.ofEpochSecond(0, 0)));
+        Assert.assertTrue(DebeziumConverter.bindsAsEpochText(ClickHouseDataType.DateTime64, Instant.ofEpochSecond(1, 0)));
+        Assert.assertFalse(DebeziumConverter.bindsAsEpochText(ClickHouseDataType.DateTime64, Instant.ofEpochSecond(-1, 500_000_000)));
+        Assert.assertFalse(DebeziumConverter.bindsAsEpochText(ClickHouseDataType.DateTime64, Instant.ofEpochSecond(-86400, 0)));
+        Assert.assertFalse(DebeziumConverter.bindsAsEpochText(ClickHouseDataType.DateTime64, Instant.ofEpochSecond(-100_000_000L, 0)));
+
+        Assert.assertEquals("1969-12-31 00:00:00.000",
+                DebeziumConverter.TimestampConverter.instantEpochText(-86_400_000L, ZoneId.of("UTC")));
+        Assert.assertEquals("0000000001.000000",
+                DebeziumConverter.TimestampConverter.instantEpochText(1_000L, ZoneId.of("UTC")));
     }
 
 }

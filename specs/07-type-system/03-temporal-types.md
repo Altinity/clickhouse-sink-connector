@@ -159,8 +159,12 @@ occurrence — one hour early, row counts intact.
 Rule — an instant is bound as epoch text whenever the target column is
 `DateTime64`:
 - `DebeziumConverter.epochText(Instant)` renders `<seconds>.<6 fraction digits>`
-  (`java.math.BigDecimal`, scale 6, truncated; sub-microsecond digits are
+  (`java.math.BigDecimal`, scale 6, floored; sub-microsecond digits are
   dropped exactly as the `MICROS_FORMAT` digits rendering dropped them).
+  Non-negative integer parts shorter than 10 digits (timestamps before
+  `2001-09-09 01:46:40 UTC`, including the `< 100000000` / `< 9` integer-digit
+  boundary rejected by ClickHouse 26.12+) are left-padded with zeros to 10
+  integer digits (e.g. `0000000001.000000`).
 - `ZonedTimestampConverter.convert(value, zone, ClickHouseDataType, policy)`
   parses and bounds the instant as before (§3.3; the PostgreSQL `infinity`
   literals bound to the `DateTime64` limits) and returns epoch text for a
@@ -181,12 +185,12 @@ Rule — an instant is bound as epoch text whenever the target column is
   CH 24.8), the batch is acknowledged, no error is logged, and the row is stored
   as NULL, so the connector keeps the digits rendering of §3.1.3 for that type.
   The overlap ambiguity remains for that type and is reported under `dst_overlap`
-  (§3.1.14), not corrected (F03); and ClickHouse drops the sign of an epoch between `-1` and `0`
-  (`'-0.500000'` reads back as `1970-01-01 00:00:00.500000`, while
-  `'-1.500000'` and `'-2208988799.500000'` are exact), so the one second
-  before `1970-01-01 00:00:00 UTC` is bound as digits as well
-  (`DebeziumConverter.bindsAsEpochText`). MySQL `TIMESTAMP` starts at
-  `1970-01-01 00:00:01 UTC` and cannot hold that second.
+  (§3.1.14), not corrected (F03); and negative epochs (`epochSecond < 0`) are
+  bound as digits as well (`DebeziumConverter.bindsAsEpochText`): ClickHouse 24.8
+  drops the sign of an epoch between `-1` and `0` (`'-0.500000'` reads back as
+  `1970-01-01 00:00:00.500000`), and ClickHouse 26.12 rejects negative epoch
+  strings outright (`'-86400.000000'`, `'-100000000.000000'`). MySQL `TIMESTAMP`
+  starts at `1970-01-01 00:00:01 UTC` and cannot hold pre-1970 instants.
 - The column zone resolved by §3.1.3 is therefore no longer part of the
   stored value for a `DateTime64` instant: the same instant binds the same
   text into a `'UTC'`, an `'America/Chicago'` and an unzoned column.
