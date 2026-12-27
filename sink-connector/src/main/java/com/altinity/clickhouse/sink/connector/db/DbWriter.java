@@ -157,9 +157,9 @@ public class DbWriter extends BaseDbWriter {
         this.dbMetadata = new DBMetadata(config);
 
         try {
+            initializeColumnMetadata();
             ensureDatabasesExist();
             initializeTableEngine(hostName, record);
-            initializeColumnMetadata();
             reconcileEngineAndColumnsAfterConcurrentDdl();
             configureEngineSpecificColumns();
         } catch (ColumnTypeOverrideMismatchException e) {
@@ -181,6 +181,12 @@ public class DbWriter extends BaseDbWriter {
             // no sorting key; returning it would let the caller cache it. Let the
             // batch fail, so the next lookup builds the writer again.
             throw e;
+        } catch (SQLException e) {
+            // A catalog read (engine or sorting key) failed before or after the
+            // column read. Returning a half-built writer would let the caller
+            // cache it without an engine or column map (Spec 08.06 section 3.5).
+            throw new ColumnMetadataUnavailableException(
+                    "Failed to read table metadata for " + database + "." + tableName, e);
         } catch (TimeZoneResolver.InvalidTimeZoneException e) {
             // An unusable zone property is a configuration contradiction, not a
             // transient initialisation failure: it must reach the operator with
@@ -341,14 +347,28 @@ public class DbWriter extends BaseDbWriter {
     private void reconcileEngineAndColumnsAfterConcurrentDdl() throws SQLException {
         boolean hasColumns = this.columnNameToDataTypeMap != null
                 && !this.columnNameToDataTypeMap.isEmpty();
-        if ((this.engine == null && hasColumns) || (this.engine != null && !hasColumns)) {
+        if (this.engine != null && !hasColumns) {
+            // Either this worker auto-created the table, another worker created
+            // it between the initial column read and the engine read, or the
+            // table was dropped between the engine read and the column read.
+            // Re-read columns first; if still empty, re-read the engine so a
+            // dropped table leaves engine == null instead of failing
+            // configureEngineSpecificColumns() with an empty column map.
+            initializeColumnMetadata();
+            hasColumns = this.columnNameToDataTypeMap != null
+                    && !this.columnNameToDataTypeMap.isEmpty();
+            if (!hasColumns) {
+                this.tableEngineResponse = dbMetadata.getTableEngine(this.conn, database, tableName);
+                this.engine = tableEngineResponse.getLeft();
+            }
+        } else if (this.engine == null && hasColumns) {
             this.tableEngineResponse = dbMetadata.getTableEngine(this.conn, database, tableName);
             this.engine = tableEngineResponse.getLeft();
-            if (this.engine != null && hasColumns
-                    && (this.sortingKeyColumns == null || this.sortingKeyColumns.isEmpty())) {
-                this.sortingKeyColumns = dbMetadata.getSortingKeyColumns(
-                        this.conn, database, tableName);
-            }
+        }
+        if (this.engine != null && hasColumns
+                && (this.sortingKeyColumns == null || this.sortingKeyColumns.isEmpty())) {
+            this.sortingKeyColumns = dbMetadata.getSortingKeyColumns(
+                    this.conn, database, tableName);
         }
     }
 

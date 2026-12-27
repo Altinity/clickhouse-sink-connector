@@ -233,8 +233,11 @@ public class DbWriterConcurrentAutoCreateRaceTest {
 
         DbWriter writer1 = new DbWriter("127.0.0.1", 1, DATABASE, TABLE, "default", "",
                 config(false), null, columnsFirstCatalog.connection());
-        assertNull(writer1.getVersionColumn(),
-                "must not throw UnversionedReplacingMergeTreeException when table appears after engine read");
+        assertEquals(DBMetadata.TABLE_ENGINE.REPLACING_MERGE_TREE, writer1.getEngine());
+        assertEquals("_version", writer1.getVersionColumn(),
+                "must reconcile columns when another worker creates the table before engine read");
+        assertTrue(writer1.getColumnNameToDataTypeMap().containsKey("_version"));
+        assertTrue(writer1.getColumnNameToDataTypeMap().containsKey("_sign"));
 
         // Interleaving 2: table appears right after the initial getTableEngine()
         // read (e.g. another worker finishes auto-create concurrently).
