@@ -138,13 +138,20 @@ public class DebeziumConverter {
      * of an epoch between -1 and 0 ({@code '-0.500000'} reads back as +0.5 s),
      * and ClickHouse 26.12 rejects negative epoch strings outright (e.g.
      * {@code '-86400.000000'} and {@code '-100000000.000000'}), so pre-1970
-     * instants keep the digits rendering.
+     * instants keep the digits rendering. Epochs above 10 integer digits
+     * ({@code > 9_999_999_999}, after {@code 2286-11-20T17:46:39Z}) are also
+     * excluded because ClickHouse 26.8+ rejects 11-digit epoch strings with
+     * {@code Code: 41 (CANNOT_PARSE_DATETIME): unexpected number of decimal
+     * digits: 11}.
      */
+    private static final long MAX_EPOCH_TEXT_SECONDS = 9_999_999_999L;
+
     static boolean bindsAsEpochText(ClickHouseDataType targetType, Instant instant) {
         if (targetType != ClickHouseDataType.DateTime64) {
             return false;
         }
-        return instant.getEpochSecond() >= 0;
+        long epochSecond = instant.getEpochSecond();
+        return epochSecond >= 0 && epochSecond <= MAX_EPOCH_TEXT_SECONDS;
     }
 
     /**
@@ -1010,7 +1017,11 @@ public class DebeziumConverter {
             if (bindsAsEpochText(targetType, bounded)) {
                 return epochText(bounded, Math.max(DataTypeRange.DATETIME64_DEFAULT_SCALE, policy.scale()));
             }
-            return ZonedDateTime.ofInstant(bounded, serverTimezone).format(MICROS_FORMAT.withZone(serverTimezone));
+            DateTimeFormatter fmt = (targetType == ClickHouseDataType.DateTime
+                    || targetType == ClickHouseDataType.DateTime32)
+                    ? SECONDS_FORMAT
+                    : MICROS_FORMAT;
+            return ZonedDateTime.ofInstant(bounded, serverTimezone).format(fmt.withZone(serverTimezone));
         }
 
         /**

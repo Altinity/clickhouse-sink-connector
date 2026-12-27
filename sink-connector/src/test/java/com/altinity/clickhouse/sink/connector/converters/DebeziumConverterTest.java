@@ -606,6 +606,17 @@ public class DebeziumConverterTest {
                 DebeziumConverter.TimestampConverter.instantEpochText(-86_400_000L, ZoneId.of("UTC")));
         Assert.assertEquals("0000000001.000000",
                 DebeziumConverter.TimestampConverter.instantEpochText(1_000L, ZoneId.of("UTC")));
+
+        // ClickHouse 26.8+ rejects 11-digit epoch text (> 9_999_999_999 / 2286-11-20T17:46:39Z) with Code: 41.
+        Assert.assertTrue(DebeziumConverter.bindsAsEpochText(
+                ClickHouseDataType.DateTime64, Instant.ofEpochSecond(9_999_999_999L, 999_999_000)));
+        Assert.assertFalse(DebeziumConverter.bindsAsEpochText(
+                ClickHouseDataType.DateTime64, Instant.ofEpochSecond(10_000_000_000L, 0)));
+
+        // DateTime / DateTime32 reject fractional seconds (.000000) with Code: 6 CANNOT_PARSE_TEXT.
+        Assert.assertEquals("2026-11-01 07:30:00",
+                DebeziumConverter.ZonedTimestampConverter.convert(
+                        "2026-11-01T07:30:00Z", ZoneId.of("UTC"), ClickHouseDataType.DateTime));
     }
 
 }
