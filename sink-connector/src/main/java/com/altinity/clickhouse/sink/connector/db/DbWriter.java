@@ -160,6 +160,7 @@ public class DbWriter extends BaseDbWriter {
             initializeColumnMetadata();
             ensureDatabasesExist();
             initializeTableEngine(hostName, record);
+            reconcileEngineAndColumnsAfterConcurrentDdl();
             configureEngineSpecificColumns();
         } catch (ColumnTypeOverrideMismatchException e) {
             // A configured column type override that contradicts the existing
@@ -180,6 +181,12 @@ public class DbWriter extends BaseDbWriter {
             // no sorting key; returning it would let the caller cache it. Let the
             // batch fail, so the next lookup builds the writer again.
             throw e;
+        } catch (SQLException e) {
+            // A catalog read (engine or sorting key) failed before or after the
+            // column read. Returning a half-built writer would let the caller
+            // cache it without an engine or column map (Spec 08.06 section 3.5).
+            throw new ColumnMetadataUnavailableException(
+                    "Failed to read table metadata for " + database + "." + tableName, e);
         } catch (TimeZoneResolver.InvalidTimeZoneException e) {
             // An unusable zone property is a configuration contradiction, not a
             // transient initialisation failure: it must reach the operator with
@@ -313,15 +320,56 @@ public class DbWriter extends BaseDbWriter {
                         + "auto.create.tables=true");
             }
 
-            // Update local metadata after table creation
-            this.columnNameToDataTypeMap = dbMetadata.getColumnsDataTypesForTable(
-                    tableName, this.conn, database);
+            // Re-read the table engine after auto-create; column metadata is
+            // loaded immediately after initializeTableEngine() returns so
+            // columns are never read before the table exists.
             this.tableEngineResponse = dbMetadata.getTableEngine(this.conn, database, tableName);
             this.engine = tableEngineResponse.getLeft();
         }
 
         // Read the sorting key once, here, rather than per batch on the write path.
         this.sortingKeyColumns = dbMetadata.getSortingKeyColumns(this.conn, database, tableName);
+    }
+
+    /**
+     * Reconciles a single-step race between {@code getTableEngine} and
+     * {@code getColumnsDataTypesForTable}:
+     * <ul>
+     *   <li>If another worker created the table between an empty engine read
+     *       and a non-empty column read, re-read the engine so this pass
+     *       resolves both consistently.</li>
+     *   <li>If the table was dropped between a non-null engine read and an
+     *       empty column read, re-read the engine so a dropped table leaves
+     *       {@code engine == null} instead of failing
+     *       {@link #configureEngineSpecificColumns()} with an empty column map.</li>
+     * </ul>
+     */
+    private void reconcileEngineAndColumnsAfterConcurrentDdl() throws SQLException {
+        boolean hasColumns = this.columnNameToDataTypeMap != null
+                && !this.columnNameToDataTypeMap.isEmpty();
+        if (this.engine != null && !hasColumns) {
+            // Either this worker auto-created the table, another worker created
+            // it between the initial column read and the engine read, or the
+            // table was dropped between the engine read and the column read.
+            // Re-read columns first; if still empty, re-read the engine so a
+            // dropped table leaves engine == null instead of failing
+            // configureEngineSpecificColumns() with an empty column map.
+            initializeColumnMetadata();
+            hasColumns = this.columnNameToDataTypeMap != null
+                    && !this.columnNameToDataTypeMap.isEmpty();
+            if (!hasColumns) {
+                this.tableEngineResponse = dbMetadata.getTableEngine(this.conn, database, tableName);
+                this.engine = tableEngineResponse.getLeft();
+            }
+        } else if (this.engine == null && hasColumns) {
+            this.tableEngineResponse = dbMetadata.getTableEngine(this.conn, database, tableName);
+            this.engine = tableEngineResponse.getLeft();
+        }
+        if (this.engine != null && hasColumns
+                && (this.sortingKeyColumns == null || this.sortingKeyColumns.isEmpty())) {
+            this.sortingKeyColumns = dbMetadata.getSortingKeyColumns(
+                    this.conn, database, tableName);
+        }
     }
 
     /**
@@ -628,10 +676,11 @@ public class DbWriter extends BaseDbWriter {
         this.replacingMergeTreeDeleteColumn = null;
         this.replacingMergeTreeWithIsDeletedColumn = false;
 
-        this.columnNameToDataTypeMap = dbMetadata.getColumnsDataTypesForTable(
-                tableName, this.conn, database);
         this.tableEngineResponse = dbMetadata.getTableEngine(this.conn, database, tableName);
         this.engine = tableEngineResponse.getLeft();
+        this.columnNameToDataTypeMap = dbMetadata.getColumnsDataTypesForTable(
+                tableName, this.conn, database);
+        reconcileEngineAndColumnsAfterConcurrentDdl();
         // Refresh the sorting key alongside the rest of the metadata. This is
         // the path taken when the table is created by a replicated DDL rather
         // than by auto-create, so leaving it stale here means the writer sees

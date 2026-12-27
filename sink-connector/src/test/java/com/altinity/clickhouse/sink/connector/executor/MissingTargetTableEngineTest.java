@@ -604,11 +604,10 @@ public class MissingTargetTableEngineTest {
     public void inconclusiveProbeIsStillARetryNotAStop() throws Exception {
         String database = uniqueDatabase("unknown");
         String topic = "SERVER5432." + database + ".bond_accrual_fx";
-        // Three count queries answer the column read of construction, its
-        // re-read inside initializeTableEngine, and the retry block's refresh.
-        // From the fourth on the server refuses -- which is when the absence
-        // probe asks -- so the probe cannot answer.
-        Catalog catalog = new Catalog(database, false, 3);
+        // Two count queries answer the column read of construction and the
+        // retry block's refresh. From the third on the server refuses -- which
+        // is when the absence probe asks -- so the probe cannot answer.
+        Catalog catalog = new Catalog(database, false, 2);
         CatalogWorker worker = new CatalogWorker(config(), catalog.connection());
         CountingCommitter committer = new CountingCommitter();
 
@@ -622,7 +621,7 @@ public class MissingTargetTableEngineTest {
         }
 
         assertFalse(applied, "the batch was not written, so the engine must retry it");
-        assertTrue(catalog.countQueries.get() >= 4,
+        assertTrue(catalog.countQueries.get() >= 3,
                 "the absence probe must have asked the catalog and been refused; the catalog was "
                         + "asked " + catalog.countQueries.get() + " count queries, so the probe never "
                         + "ran and this test proved nothing");
