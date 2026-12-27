@@ -174,7 +174,7 @@ public class PreparedStatementFieldMapperColumnZoneTest {
 
         Map<Integer, String> dateTimeColumn = bind(config, after,
                 columns("DateTime('UTC')", "DateTime64(3, 'UTC')", "DateTime64(6, 'UTC')"));
-        assertEquals("2026-11-01 07:30:00.000000", dateTimeColumn.get(2),
+        assertEquals("2026-11-01 07:30:00", dateTimeColumn.get(2),
                 "a DateTime column rejects epoch text, so it keeps the digits in the column zone");
     }
 

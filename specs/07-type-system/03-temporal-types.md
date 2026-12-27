@@ -189,7 +189,11 @@ Rule — an instant is bound as epoch text whenever the target column is
   bound as digits as well (`DebeziumConverter.bindsAsEpochText`): ClickHouse 24.8
   drops the sign of an epoch between `-1` and `0` (`'-0.500000'` reads back as
   `1970-01-01 00:00:00.500000`), and ClickHouse 26.12 rejects negative epoch
-  strings outright (`'-86400.000000'`, `'-100000000.000000'`). MySQL `TIMESTAMP`
+  strings outright (`'-86400.000000'`, `'-100000000.000000'`). Epochs above
+  10 integer digits (`epochSecond > 9_999_999_999`, after `2286-11-20T17:46:39Z`)
+  are also bound as digits because ClickHouse 26.8+ rejects 11-digit epoch
+  strings with `Code: 41 (CANNOT_PARSE_DATETIME): unexpected number of decimal
+  digits: 11`. MySQL `TIMESTAMP`
   starts at `1970-01-01 00:00:01 UTC` and cannot hold pre-1970 instants.
 - The column zone resolved by §3.1.3 is therefore no longer part of the
   stored value for a `DateTime64` instant: the same instant binds the same
