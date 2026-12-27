@@ -406,13 +406,13 @@ public class DebeziumConverterTest {
                 DebeziumConverter.ZonedTimestampConverter.convert("2026-11-01T01:30:00-06:00", chicago,
                         ClickHouseDataType.DateTime64, clamp));
 
-        // The DateTime64 bounds as epoch text: clamped, and the PostgreSQL
-        // infinity literals (10413791999 is 2299-12-31T23:59:59Z, -2208988800
-        // is 1900-01-01T00:00:00Z).
-        Assert.assertEquals("10413791999.000000",
+        // Instants beyond MAX_EPOCH_TEXT_SECONDS (9_999_999_999, 2286-11-20T17:46:39Z)
+        // — including clamped DateTime64 upper bounds and PostgreSQL infinity — fall back
+        // to wall-clock digits because ClickHouse 26.8+ rejects 11-digit epoch strings.
+        Assert.assertEquals("2299-12-31 23:59:59.000000",
                 DebeziumConverter.ZonedTimestampConverter.convert("2338-01-19T03:14:07.99Z", utc,
                         ClickHouseDataType.DateTime64, clamp));
-        Assert.assertEquals("10413791999.000000",
+        Assert.assertEquals("2299-12-31 17:59:59.000000",
                 DebeziumConverter.ZonedTimestampConverter.convert("infinity", chicago,
                         ClickHouseDataType.DateTime64, clamp));
         // Pre-1970 instants (including -infinity saturated to 1900-01-01T00:00:00Z)
@@ -428,9 +428,10 @@ public class DebeziumConverterTest {
                 DebeziumConverter.ZonedTimestampConverter.convert("1969-12-31T23:59:59.5Z", utc,
                         ClickHouseDataType.DateTime64, clamp));
 
-        // A DateTime or String target, and the type-less overloads, keep the
-        // digits in the column zone.
-        Assert.assertEquals("2026-11-01 01:30:00.000000",
+        // A DateTime target keeps whole-second digits in the column zone (ClickHouse 26.3+
+        // rejects fractional seconds in DateTime32 text); String and type-less overloads
+        // keep microsecond digits.
+        Assert.assertEquals("2026-11-01 01:30:00",
                 DebeziumConverter.ZonedTimestampConverter.convert("2026-11-01T07:30:00Z", chicago,
                         ClickHouseDataType.DateTime, clamp));
         Assert.assertEquals("2026-11-01 01:30:00.000000",
@@ -616,7 +617,12 @@ public class DebeziumConverterTest {
         // DateTime / DateTime32 reject fractional seconds (.000000) with Code: 6 CANNOT_PARSE_TEXT.
         Assert.assertEquals("2026-11-01 07:30:00",
                 DebeziumConverter.ZonedTimestampConverter.convert(
-                        "2026-11-01T07:30:00Z", ZoneId.of("UTC"), ClickHouseDataType.DateTime, DebeziumConverter.RangePolicy.CLAMP));
+                        "2026-11-01T07:30:00Z", ZoneId.of("UTC"), ClickHouseDataType.DateTime,
+                        DebeziumConverter.RangePolicy.CLAMP));
+        Assert.assertEquals("2026-11-01 07:30:00",
+                DebeziumConverter.ZonedTimestampConverter.convert(
+                        "2026-11-01T07:30:00Z", ZoneId.of("UTC"), ClickHouseDataType.DateTime32,
+                        DebeziumConverter.RangePolicy.CLAMP));
     }
 
 }

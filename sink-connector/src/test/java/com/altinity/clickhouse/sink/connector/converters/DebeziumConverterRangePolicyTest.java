@@ -618,14 +618,18 @@ public class DebeziumConverterRangePolicyTest {
         String digits = DebeziumConverter.MicroTimestampConverter.convert(
                 datetimeMicros(LocalDateTime.of(9999, 12, 31, 23, 59, 59)), UTC, UTC,
                 ClickHouseDataType.DateTime64, UTC, policy);
-        // Epoch-text carrier: the same instant, named as ISO-8601 text.
-        String epoch = DebeziumConverter.ZonedTimestampConverter.convert(
+        // ZonedTimestamp carrier: the same instant, named as ISO-8601 text.
+        // Saturated 2299-12-31T23:59:59Z (10413791999 s > MAX_EPOCH_TEXT_SECONDS)
+        // falls back to wall-clock digits because ClickHouse 26.8+ rejects 11-digit epoch text.
+        String zoned = DebeziumConverter.ZonedTimestampConverter.convert(
                 "9999-12-31T23:59:59Z", UTC, ClickHouseDataType.DateTime64, policy);
 
         assertEquals("2299-12-31 23:59:59.00000000", digits, "digits carrier");
-        assertEquals("10413791999.000000", epoch, "epoch-text carrier");
+        assertEquals("2299-12-31 23:59:59.000000", zoned, "zoned carrier");
+        DateTimeFormatter sixDigits = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss.SSSSSS");
         assertEquals(LocalDateTime.parse(digits, EIGHT_DIGITS).toInstant(ZoneOffset.UTC),
-                epochTextInstant(epoch), "one source instant, one stored instant");
+                LocalDateTime.parse(zoned, sixDigits).toInstant(ZoneOffset.UTC),
+                "one source instant, one stored instant");
     }
 
     @Test

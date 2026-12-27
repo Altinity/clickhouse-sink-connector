@@ -760,10 +760,11 @@ default. When `enable.time.adjuster` is absent or blank it is set to `false`
   and `2026-11-01T07:30:00Z` render the same digits
   (`2026-11-01 01:30:00.000000`) but distinct epoch text
   (`1793514600.000000` / `1793518200.000000`); microseconds are kept and a
-  seventh fraction digit is truncated; the PostgreSQL `infinity` literals and a
-  clamped out-of-range instant bind the `DateTime64` bounds as epoch text
-  (`10413791999.000000` / `-2208988800.000000`); a `DateTime` or `String`
-  target and the type-less overload keep the digits; the second before the
+  seventh fraction digit is truncated; the PostgreSQL `infinity` / `-infinity`
+  literals and a clamped out-of-range instant above `9_999_999_999` fall back
+  to wall-clock digits (`2299-12-31 23:59:59.000000` / `1899-12-31 18:00:00.000000`);
+  a `DateTime` target keeps whole-second digits and a `String` target or
+  type-less overload keeps microsecond digits; the second before the
   epoch (`1969-12-31T23:59:59.5Z`) keeps the digits; the different-zones
   `TimestampConverter` / `MicroTimestampConverter` instant is epoch text for
   `DateTime64` and digits for `DateTime`, and a same-zone digits decode is
