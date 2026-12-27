@@ -623,6 +623,10 @@ public class DebeziumConverterTest {
                 DebeziumConverter.ZonedTimestampConverter.convert(
                         "2026-11-01T07:30:00Z", ZoneId.of("UTC"), ClickHouseDataType.DateTime32,
                         DebeziumConverter.RangePolicy.CLAMP));
+        Assert.assertEquals("2026-11-01 07:30:00",
+                DebeziumConverter.ZonedTimestampConverter.convert(
+                        "2026-11-01T07:30:00.123456Z", ZoneId.of("UTC"), ClickHouseDataType.DateTime32,
+                        DebeziumConverter.RangePolicy.CLAMP));
     }
 
 }
