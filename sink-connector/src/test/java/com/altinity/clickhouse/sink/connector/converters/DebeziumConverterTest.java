@@ -616,7 +616,7 @@ public class DebeziumConverterTest {
         // DateTime / DateTime32 reject fractional seconds (.000000) with Code: 6 CANNOT_PARSE_TEXT.
         Assert.assertEquals("2026-11-01 07:30:00",
                 DebeziumConverter.ZonedTimestampConverter.convert(
-                        "2026-11-01T07:30:00Z", ZoneId.of("UTC"), ClickHouseDataType.DateTime));
+                        "2026-11-01T07:30:00Z", ZoneId.of("UTC"), ClickHouseDataType.DateTime, DebeziumConverter.RangePolicy.CLAMP));
     }
 
 }
