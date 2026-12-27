@@ -124,6 +124,43 @@ public class DdlColumnFilterEmissionTest {
     }
 
     @Test
+    @DisplayName("An excluded UNIQUE KEY column is not created when the table has a PRIMARY KEY")
+    public void uniqueKeyColumnIsFilteredWhenThePrimaryKeyIsTheSortingKey() {
+        String emitted = translate(service("column.include.list", REPORTED_LIST),
+                "CREATE TABLE users (id INT PRIMARY KEY, name VARCHAR(50), "
+                        + "email VARCHAR(100) NOT NULL, UNIQUE KEY uk_email (email))");
+
+        assertFalse(emitted.contains("email"),
+                "the PRIMARY KEY is the sorting key, so the list decides email: " + emitted);
+        assertTrue(emitted.contains("ORDER BY id"), emitted);
+    }
+
+    @Test
+    @DisplayName("An excluded column-level UNIQUE column is not created when the table has a PRIMARY KEY")
+    public void columnLevelUniqueIsFilteredWhenThePrimaryKeyIsTheSortingKey() {
+        // The PRIMARY KEY is declared last, so the decision cannot depend on
+        // the order the keys are read in.
+        String emitted = translate(service("column.include.list", REPORTED_LIST),
+                "CREATE TABLE users (email VARCHAR(100) NOT NULL UNIQUE, id INT, "
+                        + "name VARCHAR(50), PRIMARY KEY (id))");
+
+        assertFalse(emitted.contains("email"),
+                "the PRIMARY KEY is the sorting key, so the list decides email: " + emitted);
+        assertTrue(emitted.contains("ORDER BY (id)"), emitted);
+    }
+
+    @Test
+    @DisplayName("Without a PRIMARY KEY an excluded UNIQUE KEY column is still created: it is the sorting key")
+    public void uniqueKeyColumnIsCreatedWhenItIsTheSortingKey() {
+        String emitted = translate(service("column.include.list", REPORTED_LIST),
+                "CREATE TABLE users (name VARCHAR(50), email VARCHAR(100) NOT NULL, "
+                        + "UNIQUE KEY uk_email (email))");
+
+        assertTrue(emitted.contains("email String"), emitted);
+        assertTrue(emitted.contains("ORDER BY (email)"), emitted);
+    }
+
+    @Test
     @DisplayName("A CREATE with no matching column is created unfiltered, never empty")
     public void noMatchingColumnCreatesEveryColumn() {
         // A list that names no column of this table: an empty column set cannot

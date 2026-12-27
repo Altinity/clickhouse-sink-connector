@@ -470,14 +470,14 @@ public class MySqlDDLParserListenerImpl extends MySQLDDLParserBaseListener {
      * Whether a CREATE TABLE must translate the given column.
      *
      * <p>Always true for a column the new table's identity is built from: the
-     * names {@link #tableLevelPrimaryKeyColumns} and
-     * {@link #tableLevelUniqueKeyColumns} collected before the columns are
-     * emitted. Those go into {@code ORDER BY}, so filtering one out leaves
-     * the CREATE referring to a column it never declares (Code: 47) -- or,
-     * once the keyless fallback picks the remaining columns, silently changes
-     * which source rows ClickHouse collapses into one. Such a column is kept
-     * and reported: the lists are a projection, not a re-keying of the
-     * table.</p>
+     * names {@link #tableLevelPrimaryKeyColumns} collected before the columns
+     * are emitted or, only when the table declares no PRIMARY KEY, those in
+     * {@link #tableLevelUniqueKeyColumns}. Those go into {@code ORDER BY}, so
+     * filtering one out leaves the CREATE referring to a column it never
+     * declares (Code: 47) -- or, once the keyless fallback picks the remaining
+     * columns, silently changes which source rows ClickHouse collapses into
+     * one. Such a column is kept and reported: the lists are a projection, not
+     * a re-keying of the table.</p>
      *
      * <p>Also always true for a column the emitted {@code PARTITION BY} names
      * ({@link #partitionKeyColumnNames}). That is a separate set because a
@@ -497,8 +497,11 @@ public class MySqlDDLParserListenerImpl extends MySQLDDLParserBaseListener {
         if (clean == null || clean.isEmpty()) {
             return true;
         }
-        return keepsColumn(clean, tableLevelPrimaryKeyColumns.contains(clean.toLowerCase())
-                || tableLevelUniqueKeyColumns.contains(clean.toLowerCase())
+        // A UNIQUE key is the sorting key only when there is no PRIMARY KEY
+        // (ReplacingMergeTreeKeyPolicy.resolveSortingKey).
+        Set<String> sortingKeyColumns = tableLevelPrimaryKeyColumns.isEmpty()
+                ? tableLevelUniqueKeyColumns : tableLevelPrimaryKeyColumns;
+        return keepsColumn(clean, sortingKeyColumns.contains(clean.toLowerCase())
                 || partitionKeyColumnNames.contains(clean.toLowerCase()));
     }
 

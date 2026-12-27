@@ -228,9 +228,12 @@ matcher, so both paths and the record path cannot disagree:
    nothing: the ClickHouse table never had it, so there is nothing to drop or
    modify and no rebuild-plan entry to record.
 4. **A key column is never filtered out.** The columns collected for
-   `ORDER BY` — the table-level `PRIMARY KEY`, the first table-level
-   `UNIQUE KEY`, and a **column-level** `c INT PRIMARY KEY` / `UNIQUE` /
-   `SERIAL` — are always created, with a WARN naming the column and the list.
+   `ORDER BY` are always created, with a WARN naming the column and the list:
+   the `PRIMARY KEY` columns, table-level or **column-level**
+   (`c INT PRIMARY KEY`), and, only when the table declares no `PRIMARY KEY`,
+   the `UNIQUE KEY` columns, table-level or column-level (`UNIQUE` /
+   `SERIAL`). A `PRIMARY KEY` always wins the sorting key, so next to one a
+   `UNIQUE` column is an ordinary column and the lists decide it.
    Filtering one out would leave the CREATE referring to a column it never
    declares (`Code: 47`), or let the keyless fallback silently re-key the
    table and change which source rows ClickHouse collapses into one. The
@@ -250,8 +253,8 @@ Pinned by `DdlColumnFilterTest` (the matcher: include/exclude, include wins,
 full case-insensitive match, unknown identifiers kept, property names from
 Debezium, blank list) and `DdlColumnFilterEmissionTest` (the translator: the
 reported list `app.users.(id|name),app.orders.(id|user_id)`, the CREATE and
-every ALTER clause form, the key column, the no-match CREATE, and the source
-vs destination database).
+every ALTER clause form, the key column, a `UNIQUE` column with and without a
+`PRIMARY KEY`, the no-match CREATE, and the source vs destination database).
 
 ---
 
