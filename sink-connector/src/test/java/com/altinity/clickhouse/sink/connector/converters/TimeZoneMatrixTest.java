@@ -73,9 +73,17 @@ class TimeZoneMatrixTest {
 
     static final DateTimeFormatter MILLIS = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss.SSS");
 
-    /** Independent reference for the epoch bind: whole micros, rounded toward negative infinity. */
+    /** Independent reference for the epoch bind: whole micros, floored, non-negative integer part zero-padded to 10 digits. */
     static String referenceEpochText(long epochMillis) {
-        return new BigDecimal(epochMillis).movePointLeft(3).setScale(6, RoundingMode.FLOOR).toPlainString();
+        String plain = new BigDecimal(epochMillis).movePointLeft(3).setScale(6, RoundingMode.FLOOR).toPlainString();
+        if (!plain.startsWith("-")) {
+            int dot = plain.indexOf('.');
+            int intLen = dot >= 0 ? dot : plain.length();
+            if (intLen < 10) {
+                plain = "0".repeat(10 - intLen) + plain;
+            }
+        }
+        return plain;
     }
 
     @Test

@@ -76,16 +76,43 @@ public class DebeziumConverter {
      *                scale); a value above 9 is refused
      * @return {@code <seconds>.<scale fraction digits>}
      */
+    /**
+     * Minimum integer-part width for non-negative epoch text. ClickHouse 26.12+
+     * rejects numeric epoch strings with fewer than 9 integer digits (values
+     * below {@code 100000000}, i.e. before {@code 1973-03-03 09:46:40 UTC}) as
+     * invalid {@code DateTime64} text. Zero-padding to 10 digits keeps every
+     * non-negative epoch unambiguous across ClickHouse 24.8+ and 26.12+.
+     */
+    private static final int MIN_EPOCH_INTEGER_DIGITS = 10;
+
     static String epochText(Instant instant, int scale) {
         if (scale < 0 || scale > 9) {
             throw new IllegalArgumentException("epoch text scale must be 0..9, got " + scale);
         }
         // FLOOR, not DOWN: DOWN truncates toward zero, so a negative instant with a
         // sub-microsecond part was one microsecond late (Spec 07.03 section 3.1.11).
-        return BigDecimal.valueOf(instant.getEpochSecond())
+        String plain = BigDecimal.valueOf(instant.getEpochSecond())
                 .add(BigDecimal.valueOf(instant.getNano(), 9))
                 .setScale(scale, RoundingMode.FLOOR)
                 .toPlainString();
+        return padEpochIntegerDigits(plain);
+    }
+
+    private static String padEpochIntegerDigits(String plain) {
+        if (plain.startsWith("-")) {
+            return plain;
+        }
+        int dot = plain.indexOf('.');
+        int intLen = dot >= 0 ? dot : plain.length();
+        if (intLen >= MIN_EPOCH_INTEGER_DIGITS) {
+            return plain;
+        }
+        StringBuilder sb = new StringBuilder(plain.length() + (MIN_EPOCH_INTEGER_DIGITS - intLen));
+        for (int i = intLen; i < MIN_EPOCH_INTEGER_DIGITS; i++) {
+            sb.append('0');
+        }
+        sb.append(plain);
+        return sb.toString();
     }
 
     /**
@@ -107,15 +134,17 @@ public class DebeziumConverter {
      * as {@link #epochText(Instant)} (Spec 07.03 section 3.1.4). Only a
      * {@code DateTime64} column parses epoch text ({@code DateTime} rejects
      * {@code '1793518200'}: "Cannot parse DateTime from String", measured on
-     * 24.8.14), and ClickHouse drops the sign of an epoch between -1 and 0
-     * ({@code '-0.500000'} reads back as +0.5 s), so the second before
-     * 1970-01-01 00:00:00 UTC keeps the digits rendering.
+     * 24.8.14), and negative epochs are excluded: ClickHouse 24.8 drops the sign
+     * of an epoch between -1 and 0 ({@code '-0.500000'} reads back as +0.5 s),
+     * and ClickHouse 26.12 rejects negative epoch strings outright (e.g.
+     * {@code '-86400.000000'} and {@code '-100000000.000000'}), so pre-1970
+     * instants keep the digits rendering.
      */
     static boolean bindsAsEpochText(ClickHouseDataType targetType, Instant instant) {
         if (targetType != ClickHouseDataType.DateTime64) {
             return false;
         }
-        return !(instant.getEpochSecond() == -1L && instant.getNano() > 0);
+        return instant.getEpochSecond() >= 0;
     }
 
     /**
