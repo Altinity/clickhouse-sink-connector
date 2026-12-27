@@ -3,6 +3,9 @@ package com.altinity.clickhouse.debezium.embedded.cdc;
 import org.junit.Assert;
 import org.junit.jupiter.api.Test;
 
+import java.net.URL;
+import java.net.URLDecoder;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
@@ -444,14 +447,14 @@ public class KeylessTablePreflightTest {
     public void testTrustStoreIsForwardedInConnectorJNames() {
         Properties props = new Properties();
         props.setProperty("database.ssl.mode", "verify_identity");
-        props.setProperty("database.ssl.truststore", "file:///etc/pki/mysql/ca.jks");
+        props.setProperty("database.ssl.truststore", "/etc/pki/mysql/ca.jks");
         props.setProperty("database.ssl.truststore.password", "changeit");
 
         String url = KeylessTablePreflight.jdbcUrl("db", "3306", props);
         Assert.assertTrue("the truststore path must reach Connector/J: " + url,
                 url.contains("trustCertificateKeyStoreUrl="));
-        Assert.assertTrue("the path is URL-encoded so its ':' and '/' survive: " + url,
-                url.contains("file%3A%2F%2F%2Fetc%2Fpki%2Fmysql%2Fca.jks"));
+        Assert.assertTrue("the URL is URL-encoded so its ':' and '/' survive: " + url,
+                url.contains("file%3A%2Fetc%2Fpki%2Fmysql%2Fca.jks"));
         Assert.assertTrue("the truststore password must reach Connector/J: " + url,
                 url.contains("trustCertificateKeyStorePassword=changeit"));
 
@@ -461,6 +464,31 @@ public class KeylessTablePreflightTest {
         String plainUrl = KeylessTablePreflight.jdbcUrl("db", "3306", plain);
         Assert.assertFalse("no truststore configured: " + plainUrl,
                 plainUrl.contains("trustCertificateKeyStore"));
+    }
+
+    /**
+     * database.ssl.truststore is the file path Debezium's binlog client opens, while
+     * Connector/J's trustCertificateKeyStoreUrl needs a URL. Forwarding the bare path
+     * made Connector/J throw MalformedURLException and the connector exit at start-up;
+     * the probe must forward it as Debezium's own JDBC connection does, "file:" + path.
+     */
+    @Test
+    public void testTrustStorePathIsForwardedAsAFileUrl() throws Exception {
+        Properties props = new Properties();
+        props.setProperty("database.ssl.mode", "verify_identity");
+        props.setProperty("database.ssl.truststore", "/tls/rds.p12");
+
+        String url = KeylessTablePreflight.jdbcUrl("db", "3306", props);
+        String forwarded = null;
+        for (String param : url.substring(url.indexOf('?') + 1).split("&")) {
+            if (param.startsWith("trustCertificateKeyStoreUrl=")) {
+                forwarded = URLDecoder.decode(
+                        param.substring("trustCertificateKeyStoreUrl=".length()), StandardCharsets.UTF_8);
+            }
+        }
+        Assert.assertEquals("Debezium's form, \"file:\" + path: " + url, "file:/tls/rds.p12", forwarded);
+        // What Connector/J does with the value: new URL(...) must accept it.
+        Assert.assertEquals("/tls/rds.p12", new URL(forwarded).getPath());
     }
 
     /**

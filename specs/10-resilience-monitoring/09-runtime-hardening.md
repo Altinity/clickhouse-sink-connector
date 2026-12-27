@@ -100,11 +100,16 @@ that the server certificate matches the host to which the connection is attempte
 `database.user` / `database.password`. `allowPublicKeyRetrieval` is set **only** for `disabled`: leaving it on for
 `preferred` let a man in the middle harvest the RSA public-key exchange even when TLS was available. The truststore is
 forwarded in Connector/J's own names — `trustCertificateKeyStoreUrl` from `database.ssl.truststore` and
-`trustCertificateKeyStorePassword` from `database.ssl.truststore.password`, both URL-encoded — because Debezium 3.1.3
-defines only `database.ssl.mode` for the MySQL connector. The password is never logged: the catch block passes driver
-messages through `redactSecrets`, which replaces the configured value with `<redacted>`
+`trustCertificateKeyStorePassword` from `database.ssl.truststore.password`, both URL-encoded — because Connector/J has no
+`database.`-prefixed equivalent. `database.ssl.truststore` is a **file path**, not a URL: Debezium 3.1.3's binlog client
+opens it as a file name (`BinlogStreamingChangeEventSource`), and Debezium's own JDBC connection forwards it as
+`"file:" + path` (`BinlogConnectionConfiguration.jdbcConfig`). The preflight forwards it the same way, `file:` followed by
+the configured path, so a value both of Debezium's readers accept is also one Connector/J accepts; forwarding the bare path
+made Connector/J throw `MalformedURLException` and the connector exit at start-up. The password is never logged: the catch
+block passes driver messages through `redactSecrets`, which replaces the configured value with `<redacted>`
 (`KeylessTablePreflightTest.testVerifyCaAndVerifyIdentityAreDistinct`, `.testPublicKeyRetrievalIsOnlyAllowedWhenTlsIsDisabled`,
-`.testTrustStoreIsForwardedInConnectorJNames`, `.testTrustStorePasswordIsRedactedFromReportedFailures`).
+`.testTrustStoreIsForwardedInConnectorJNames`, `.testTrustStorePathIsForwardedAsAFileUrl`,
+`.testTrustStorePasswordIsRedactedFromReportedFailures`).
 
 ---
 
@@ -141,7 +146,7 @@ messages through `redactSecrets`, which replaces the configured value with `<red
 - Preflight transport (§3.6): `KeylessTablePreflightTest.testJdbcUrlHonoursTheConnectorsSslMode()`,
   `.testJdbcUrlDefaultsToPreferredNotPlaintext()`, `.testVerifyCaAndVerifyIdentityAreDistinct()`,
   `.testPublicKeyRetrievalIsOnlyAllowedWhenTlsIsDisabled()`, `.testTrustStoreIsForwardedInConnectorJNames()`,
-  `.testTrustStorePasswordIsRedactedFromReportedFailures()`; `MySqlSourceWaitTest.probeUsesThePreflightUrlAndLogin()`
+  `.testTrustStorePathIsForwardedAsAFileUrl()`, `.testTrustStorePasswordIsRedactedFromReportedFailures()`; `MySqlSourceWaitTest.probeUsesThePreflightUrlAndLogin()`
   (the probe uses the same URL).
 
 ---
