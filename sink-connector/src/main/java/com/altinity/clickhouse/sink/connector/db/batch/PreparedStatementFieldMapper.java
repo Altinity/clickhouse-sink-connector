@@ -2,6 +2,7 @@ package com.altinity.clickhouse.sink.connector.db.batch;
 
 import com.altinity.clickhouse.sink.connector.ClickHouseSinkConnectorConfig;
 import com.altinity.clickhouse.sink.connector.ClickHouseSinkConnectorConfigVariables;
+import com.altinity.clickhouse.sink.connector.common.BareReplacingMergeTreeDeleteRefusedException;
 import com.altinity.clickhouse.sink.connector.converters.ClickHouseConverter;
 import com.altinity.clickhouse.sink.connector.converters.ClickHouseDataTypeMapper;
 import com.altinity.clickhouse.sink.connector.converters.DebeziumConverter;
@@ -80,6 +81,93 @@ public class PreparedStatementFieldMapper {
         return DELETED_FROM_TIME_COLUMN.equalsIgnoreCase(columnName)
                 || DELETED_TIME_COLUMN.equalsIgnoreCase(columnName)
                 || OPERATION_COLUMN.equalsIgnoreCase(columnName);
+    }
+
+    /**
+     * Whether this column is a Kafka metadata column the connector binds
+     * itself because {@code store.kafka.metadata=true}
+     * ({@code handleKafkaMetadata}, Spec 04.03 section 3.6).
+     *
+     * <p>Three conditions, each one the handler's own: the feature must be
+     * enabled; the name must be one of the {@link KafkaMetaData} columns; and
+     * the column must be present in this statement's column map with a
+     * declared type. The last one matters because the column map is what
+     * {@code handleKafkaMetadata} tests before it binds, and a null declared
+     * type makes {@code ColumnData} omit the column from the INSERT entirely.
+     * A column named like a metadata column that no enabled path will bind is
+     * NOT exempt, so it keeps failing loudly as a stale cache.</p>
+     *
+     * <p>The name comparison is EXACT, not case-insensitive, because
+     * {@code handleKafkaMetadata} looks the {@link KafkaMetaData} column up in
+     * the parameter-index map with that exact spelling: a table hand-created as
+     * {@code _TIMESTAMP} gets a placeholder from
+     * {@code QueryFormatter.isKafkaMetaDataColumn} (which is case-insensitive)
+     * that the handler then never fills, so exempting it would write NULL
+     * instead of failing. Only a column the handler provably binds is exempt.</p>
+     *
+     * @param config                 the connector configuration
+     * @param columnName             the ClickHouse column being bound
+     * @param columnNameToDataTypeMap the statement's column map
+     * @return true when {@code handleKafkaMetadata} will bind this column
+     */
+    static boolean isKafkaMetadataColumn(ClickHouseSinkConnectorConfig config, String columnName,
+                                         Map<String, String> columnNameToDataTypeMap) {
+        if (columnName == null || config == null || !config.getBoolean(
+                ClickHouseSinkConnectorConfigVariables.STORE_KAFKA_METADATA.toString())) {
+            return false;
+        }
+        if (columnNameToDataTypeMap == null || columnNameToDataTypeMap.get(columnName) == null) {
+            return false;
+        }
+        for (KafkaMetaData metaDataColumn : KafkaMetaData.values()) {
+            if (metaDataColumn.getColumn().equals(columnName)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Whether this column is the configured raw-data column the connector
+     * writes itself because {@code store.raw.data=true}
+     * ({@code handleRawDataStorage}, Spec 04.03 section 3.6).
+     *
+     * <p>The conditions are the handler's own, so the exemption and the bind
+     * can never disagree: the feature must be enabled; the column must be the
+     * one named by {@code store.raw.data.column} (an empty default matches no
+     * column); its declared type must be present and contain {@code String},
+     * which is the type the handler requires before it writes JSON into it; and
+     * it must be in this statement's column map. A raw-data column whose type
+     * the handler would refuse is not exempt, so it still fails loudly rather
+     * than being silently NULL-filled.</p>
+     *
+     * <p>The name comparison is EXACT for the same reason as
+     * {@link #isKafkaMetadataColumn}: {@code handleRawDataStorage} looks the
+     * parameter index up under the CONFIGURED spelling, so a table
+     * hand-created as {@code RAW} for {@code store.raw.data.column=raw} would
+     * leave that placeholder unset.</p>
+     *
+     * @param config                 the connector configuration
+     * @param columnName             the ClickHouse column being bound
+     * @param columnNameToDataTypeMap the statement's column map
+     * @return true when {@code handleRawDataStorage} will bind this column
+     */
+    static boolean isRawDataColumn(ClickHouseSinkConnectorConfig config, String columnName,
+                                   Map<String, String> columnNameToDataTypeMap) {
+        if (columnName == null || config == null || !config.getBoolean(
+                ClickHouseSinkConnectorConfigVariables.STORE_RAW_DATA.toString())) {
+            return false;
+        }
+        String configured = config.getString(
+                ClickHouseSinkConnectorConfigVariables.STORE_RAW_DATA_COLUMN.toString());
+        if (configured == null || configured.isEmpty() || !configured.equals(columnName)) {
+            return false;
+        }
+        if (columnNameToDataTypeMap == null) {
+            return false;
+        }
+        String declaredType = columnNameToDataTypeMap.get(columnName);
+        return declaredType != null && declaredType.contains("String");
     }
 
     /**
@@ -274,8 +362,16 @@ public class PreparedStatementFieldMapper {
         String declaredType = columnNameToDataTypeMap.get(colName);
         ColumnBinding binding = columnBindings.get(colName);
         if (binding == null || !Objects.equals(binding.declaredType, declaredType)) {
+            // The bound's DateTime64 upper limit depends on the column's declared
+            // scale (Spec 07.03 section 3.1.8), so the scale is read from the type.
+            // A decimal's upper limit likewise depends on the declared precision
+            // and scale (Spec 07.02 section 3.1.4), which is why both travel with
+            // the policy; -1 marks a column that declares no decimal type.
+            int[] decimal = ClickHouseDataTypeMapper.decimalPrecisionScale(declaredType);
             binding = new ColumnBinding(declaredType, parseColumn(colName, columnNameToDataTypeMap),
-                    DebeziumConverter.RangePolicy.of(config, databaseName + "." + tableName + "." + colName));
+                    DebeziumConverter.RangePolicy.of(config, databaseName + "." + tableName + "." + colName,
+                            ClickHouseDataTypeMapper.dateTime64Scale(declaredType),
+                            decimal == null ? -1 : decimal[0], decimal == null ? -1 : decimal[1]));
             columnBindings.put(colName, binding);
         }
         return binding;
@@ -483,6 +579,34 @@ public class PreparedStatementFieldMapper {
                     ps.setNull(index, Types.OTHER);
                     continue;
                 }
+                if (isKafkaMetadataColumn(config, colName, columnNameToDataTypeMap)
+                        || isRawDataColumn(config, colName, columnNameToDataTypeMap)) {
+                    // A column the connector itself populates, never the source
+                    // record: handleKafkaMetadata (store.kafka.metadata) and
+                    // handleRawDataStorage (store.raw.data) bind it AFTER this
+                    // loop, into the same placeholder. Absent from the record's
+                    // schema is its normal state, not a stale cache -- the guard
+                    // below used to fail every such batch forever, so a table
+                    // with the Kafka metadata columns of doc/Kafka_metadata.md
+                    // and store.kafka.metadata=true could never be written at
+                    // all (Spec 04.03 section 3.6).
+                    //
+                    // Exempt ONLY the columns an ENABLED path will actually bind:
+                    // the Kafka metadata column names come from the same
+                    // KafkaMetaData enum handleKafkaMetadata iterates and must be
+                    // spelled exactly as its map lookup spells them, and the raw
+                    // data column must be the configured column of a String type
+                    // -- the test handleRawDataStorage itself applies. So a
+                    // dropped column, a Kafka metadata column with
+                    // store.kafka.metadata=false, and a raw data column the
+                    // handler would skip all still fail loudly below.
+                    //
+                    // NULL first: a handler may legitimately bind no value at all
+                    // (a null _key sets nothing), and an unset parameter makes the
+                    // driver's addBatch() fail on a null the operator cannot read.
+                    ps.setNull(index, Types.OTHER);
+                    continue;
+                }
                 throw new StaleSchemaCacheException(String.format(
                         "Column %s is present in the ClickHouse table but absent from the "
                                 + "record's schema, and the INSERT reserved a placeholder for "
@@ -508,7 +632,12 @@ public class PreparedStatementFieldMapper {
             if (type == Schema.Type.ARRAY) {
                 // Check if the ClickHouse column is a non-Array type (e.g. String/Nullable(String)).
                 // PG text[] columns may be auto-created as Nullable(String) in ClickHouse,
-                // so we serialize the array as a JSON string instead of using setArray().
+                // so we serialize the array as a string instead of using setArray().
+                // The form is java.util.List#toString ([a, b, c], no quoting), NOT JSON and
+                // not the PostgreSQL array literal ({a,b,c}) the snapshot path (ch-pg-dump)
+                // stores for the same source value. Changing this form mid-stream would
+                // store one source value two ways across releases and split a
+                // ReplacingMergeTree key, so it is left as built and reported instead.
                 String chColumnType = columnNameToDataTypeMap.get(colName);
                 if (chColumnType != null && !chColumnType.startsWith("Array")) {
                     if (value == null) {
@@ -531,8 +660,17 @@ public class PreparedStatementFieldMapper {
             ClickHouseDataType chDataType = binding.dataType;
             ZoneId columnTimeZone = binding.columnTimeZone;
             DebeziumConverter.RangePolicy rangePolicy = binding.rangePolicy;
+            // Spec 07.09: ClickHouse keeps only the column's decimal scale. The bind is
+            // unchanged; the narrowing is reported before it (or refused under strict mode).
+            ClickHouseDataTypeMapper.reportDecimalScaleNarrowing(value, binding.column, rangePolicy);
+            // Spec 07.10: a DATETIME fraction beyond the column's scale is reported before the bind.
+            ClickHouseDataTypeMapper.reportFractionTruncation(value, schemaName, binding.column, rangePolicy);
+            // Spec 07.12: a text value whose trailing NUL would read back as FixedString padding is reported before the bind.
+            ClickHouseDataTypeMapper.reportFixedStringNul(value, binding.column, rangePolicy);
+            // Spec 07.11: the field's schema parameters carry the propagated source type, which
+            // lets convert(...) report a BIGINT UNSIGNED value at or above 2^63 once, before the bind.
             if (!ClickHouseDataTypeMapper.convert(type, schemaName, value, index, ps, config, chDataType,
-                    serverTimeZone, columnTimeZone, rangePolicy)) {
+                    serverTimeZone, columnTimeZone, rangePolicy, f.schema().parameters())) {
                 // An unhandled type leaves the parameter unbound. Logging and
                 // continuing (the previous behaviour) let the V2 JDBC driver
                 // -- whose addBatch() does not clear its bound values -- write
@@ -651,7 +789,8 @@ public class PreparedStatementFieldMapper {
             if (config.getBoolean(ClickHouseSinkConnectorConfigVariables.STORE_KAFKA_METADATA.toString())) {
                 if (columnNameToDataTypeMap.containsKey(metaDataColName)) {
                     if (columnNameToIndexMap != null && columnNameToIndexMap.containsKey(metaDataColName)) {
-                        TableMetaDataWriter.addKafkaMetaData(metaDataColName, record, columnNameToIndexMap.get(metaDataColName), ps);
+                        TableMetaDataWriter.addKafkaMetaData(metaDataColName, record,
+                                columnNameToIndexMap.get(metaDataColName), ps);
                     }
                 }
             }
@@ -717,50 +856,79 @@ public class PreparedStatementFieldMapper {
             return;
         }
 
-        String sourceTimeZone = "UTC";
-        if(config.getString(ClickHouseSinkConnectorConfigVariables.SOURCE_DATETIME_TIMEZONE.toString()) != null){
-            String configSourceTimeZone = config.getString(ClickHouseSinkConnectorConfigVariables.SOURCE_DATETIME_TIMEZONE.toString());
-            if(configSourceTimeZone != null && !configSourceTimeZone.isEmpty()) {
-                sourceTimeZone = configSourceTimeZone;
-            }
-        }
+        // Spec 12.04 section 3.5: history instants are unix epoch seconds bound as numbers.
+        // A DateTime column rejects epoch text, and wall-clock text in a zone loses the
+        // second pass of a DST overlap, so no zone is read here.
+        // deleted_time / deleted_from_time (DateTime): DELETE and UPDATE close at the
+        // event time; the open-row sentinel is used otherwise.
+        // DateTime (UInt32) has no negative instants; 0 is its floor, as in ReplicationHistoryHandler.
+        // effectiveEventTimestampSeconds() resolves ts_sec -> ts_ms -> debezium_ts_ms: on the Kafka
+        // Connect path ts_sec is never populated, and Math.max(0L, -1) turned every validity boundary
+        // into epoch 0 (1970-01-01) with no error.
+        long eventEpochSeconds = Math.max(0L, record.effectiveEventTimestampSeconds());
+        long sentinelEpochSeconds = DataTypeRange.DATETIME32_MAX_TTL;
 
         // Handle deleted_time column
         if (columnNameToDataTypeMap.containsKey(DELETED_TIME_COLUMN) && columnNameToIndexMap.containsKey(DELETED_TIME_COLUMN)) {
             if (record.getCdcOperation().getOperation().equalsIgnoreCase(ClickHouseConverter.CDC_OPERATION.DELETE.getOperation())) {
-                ps.setString(columnNameToIndexMap.get(DELETED_TIME_COLUMN),
-                        DebeziumConverter.TimestampConverter.convertWithoutTimeZoneAdjustment(record.getTsSec() * 1000, ClickHouseDataType.DateTime,
-                                ZoneId.of(sourceTimeZone), serverTimeZone));
-            } else if(record.getCdcOperation().getOperation().equalsIgnoreCase(ClickHouseConverter.CDC_OPERATION.UPDATE.getOperation())) {
-                ps.setString(columnNameToIndexMap.get(DELETED_TIME_COLUMN),
-                        DebeziumConverter.TimestampConverter.convertWithoutTimeZoneAdjustment(DataTypeRange.DATETIME32_MAX_TTL * 1000, ClickHouseDataType.DateTime,
-                                ZoneId.of(sourceTimeZone), serverTimeZone));
-
+                ps.setLong(columnNameToIndexMap.get(DELETED_TIME_COLUMN), eventEpochSeconds);
             } else {
-                ps.setString(columnNameToIndexMap.get(DELETED_TIME_COLUMN),
-                        DebeziumConverter.TimestampConverter.convertWithoutTimeZoneAdjustment(DataTypeRange.DATETIME32_MAX_TTL * 1000, ClickHouseDataType.DateTime,
-                                ZoneId.of(sourceTimeZone), serverTimeZone));
+                ps.setLong(columnNameToIndexMap.get(DELETED_TIME_COLUMN), sentinelEpochSeconds);
             }
         }
 
         // Handle deleted_from_time column
         if (columnNameToDataTypeMap.containsKey(DELETED_FROM_TIME_COLUMN) && columnNameToIndexMap.containsKey(DELETED_FROM_TIME_COLUMN)) {
-            if (record.getCdcOperation().getOperation().equalsIgnoreCase(ClickHouseConverter.CDC_OPERATION.DELETE.getOperation()) ||
-                    record.getCdcOperation().getOperation().equalsIgnoreCase(ClickHouseConverter.CDC_OPERATION.UPDATE.getOperation())) {
-                ps.setString(columnNameToIndexMap.get(DELETED_FROM_TIME_COLUMN),
-                        DebeziumConverter.TimestampConverter.convertWithoutTimeZoneAdjustment(record.getTsSec() * 1000, ClickHouseDataType.DateTime,
-                                ZoneId.of(sourceTimeZone), serverTimeZone));
-            } else {
-                ps.setString(columnNameToIndexMap.get(DELETED_FROM_TIME_COLUMN),
-                        DebeziumConverter.TimestampConverter.convertWithoutTimeZoneAdjustment(record.getTsSec() * 1000, ClickHouseDataType.DateTime,
-                                ZoneId.of(sourceTimeZone), serverTimeZone));
-            }
+            ps.setLong(columnNameToIndexMap.get(DELETED_FROM_TIME_COLUMN), eventEpochSeconds);
         }
 
         // Handle operation column
         if(columnNameToDataTypeMap.containsKey(OPERATION_COLUMN) && columnNameToIndexMap.containsKey(OPERATION_COLUMN)) {
-            ps.setString(columnNameToIndexMap.get(OPERATION_COLUMN), record.getCdcOperation().getOperation());
+            ps.setString(columnNameToIndexMap.get(OPERATION_COLUMN), historyOperationCode(record));
         }
+    }
+
+    /**
+     * The single-letter code stored in {@code _operation} for one record
+     * (Spec 12.03 section 3.7: {@code 'C'}, {@code 'r'}, {@code 'U'}, {@code 'D'}).
+     *
+     * <p>{@code record.getCdcOperation().getOperation()} alone cannot answer
+     * this: {@code ClickHouseConverter} maps the snapshot {@code op = r} to
+     * {@link ClickHouseConverter.CDC_OPERATION#CREATE} together with the
+     * streamed {@code op = c} (section selection and batch grouping need
+     * both), so it reported EVERY snapshot row as {@code 'C'}. An operator
+     * could not tell a row captured by the initial snapshot from one the
+     * replica inserted, and a consumer filtering on {@code 'r'} found none
+     * (Spec 12.03 section 3.1).</p>
+     *
+     * <p>The raw envelope operation decides it. {@code op = r} binds
+     * {@code 'r'} ({@link ClickHouseConverter.CDC_OPERATION#READ}); every
+     * other operation -- {@code c}, {@code u}, {@code d}, {@code t}, and any
+     * value this connector does not recognise -- keeps the existing CDC code
+     * ({@code 'C'}, {@code 'U'}, {@code 'D'}, {@code 'T'}), so streamed rows
+     * are unchanged. A record with no raw operation at all falls back the same
+     * way. The match is case-insensitive, as every other operation comparison
+     * in this class is.</p>
+     *
+     * <p>Snapshot detection deliberately does NOT use
+     * {@code source.snapshot}: Debezium emits {@code "true"}, {@code "first"},
+     * {@code "first_in_data_collection"}, {@code "last"},
+     * {@code "last_in_data_collection"} and {@code "incremental"} there, all
+     * of which describe snapshot-phase records that carry {@code op = r} or a
+     * real {@code c}/{@code u}/{@code d}; the envelope {@code op} is the one
+     * field that says which code the row must carry.</p>
+     *
+     * @param record the record whose code is being bound
+     * @return the single-letter operation code, never null
+     */
+    static String historyOperationCode(ClickHouseStruct record) {
+        ClickHouseConverter.CDC_OPERATION cdcOperation = record.getCdcOperation();
+        String code = cdcOperation == null ? null : cdcOperation.getOperation();
+        String raw = record.getSourceOperation();
+        if (raw != null && raw.equalsIgnoreCase(ClickHouseConverter.CDC_OPERATION.READ.getOperation())) {
+            return ClickHouseConverter.CDC_OPERATION.READ.getOperation();
+        }
+        return code;
     }
 
     /**
@@ -883,6 +1051,29 @@ public class PreparedStatementFieldMapper {
                 && columnNameToDataTypeMap.containsKey(this.replacingMergeTreeDeleteColumn)) {
             return;
         }
+        if (this.replacingMergeTreeDeleteColumn == null) {
+            // A bare ReplacingMergeTree(ver) names no delete column and the
+            // engine never reads is_deleted or _sign. ALTER cannot change the
+            // engine's arguments, so the message gives the rebuild a human runs.
+            // Terminal (spec 08.06 section 6.5): no ALTER can add a delete
+            // argument to the engine, so a retry never succeeds.
+            throw new BareReplacingMergeTreeDeleteRefusedException(String.format(
+                    "%1$s for ReplacingMergeTree table %2$s.%3$s cannot be replicated: its engine clause is "
+                            + "ReplacingMergeTree(%4$s) and has no delete argument, so ClickHouse never removes a "
+                            + "row for a delete. Written as is, the before image would become a LIVE row with a "
+                            + "higher version and resurrect the key. replacingmergetree.delete.column is not "
+                            + "consulted for this table, and no flag is written into its columns. ALTER cannot "
+                            + "change an engine's arguments, so rebuild the table, then restart the connector: "
+                            + "(1) if the table has no is_deleted column, ALTER TABLE `%2$s`.`%3$s` ADD COLUMN IF "
+                            + "NOT EXISTS is_deleted UInt8 DEFAULT 0; "
+                            + "(2) CREATE TABLE `%2$s`.`%3$s_rmt` AS `%2$s`.`%3$s` ENGINE = ReplacingMergeTree(%4$s, "
+                            + "is_deleted); "
+                            + "(3) INSERT INTO `%2$s`.`%3$s_rmt` SELECT every column, with is_deleted = 0 for the "
+                            + "live rows, FROM `%2$s`.`%3$s`; "
+                            + "(4) EXCHANGE TABLES `%2$s`.`%3$s` AND `%2$s`.`%3$s_rmt`. "
+                            + "Or set ignore_delete=true if deletes must not be replicated. Refusing the row.",
+                    what, databaseName, tableName, versionColumn));
+        }
         throw new IllegalStateException(String.format(
                 "%s for ReplacingMergeTree table %s.%s cannot be replicated: the table has no "
                         + "delete column '%s' (table columns: %s). Written as is, the before image "
@@ -999,20 +1190,26 @@ public class PreparedStatementFieldMapper {
 
     /**
      * Handles raw data storage if configured.
+     *
+     * <p>The two tests are the same two {@link #isRawDataColumn} applies, so the
+     * bind-time exemption and this handler cannot disagree: a column the
+     * exemption skipped stays bound here, and a column this handler would skip
+     * is never exempted. The declared type is fetched by the CONFIGURED name and
+     * read through the null-safe {@link #isRawDataColumn}, which also fixes the
+     * NPE {@code rawDataColumnDataType.contains(...)} threw when the configured
+     * column was absent from the table: the map lookup answered null and the
+     * short-circuit never protected it.</p>
      */
     private void handleRawDataStorage(Map<String, Integer> columnNameToIndexMap,
                                        PreparedStatement ps,
                                        Struct struct,
                                        ClickHouseSinkConnectorConfig config,
                                        Map<String, String> columnNameToDataTypeMap) throws Exception {
-        if (config.getBoolean(ClickHouseSinkConnectorConfigVariables.STORE_RAW_DATA.toString())) {
-            String userProvidedColName = config.getString(ClickHouseSinkConnectorConfigVariables.STORE_RAW_DATA_COLUMN.toString());
-            String rawDataColumnDataType = columnNameToDataTypeMap.get(userProvidedColName);
-            if (columnNameToDataTypeMap.containsKey(userProvidedColName) && rawDataColumnDataType.contains("String")) {
-                if (columnNameToIndexMap.containsKey(userProvidedColName)) {
-                    TableMetaDataWriter.addRawData(struct, columnNameToIndexMap.get(userProvidedColName), ps);
-                }
-            }
+        String userProvidedColName = config.getString(
+                ClickHouseSinkConnectorConfigVariables.STORE_RAW_DATA_COLUMN.toString());
+        if (isRawDataColumn(config, userProvidedColName, columnNameToDataTypeMap)
+                && columnNameToIndexMap.containsKey(userProvidedColName)) {
+            TableMetaDataWriter.addRawData(struct, columnNameToIndexMap.get(userProvidedColName), ps);
         }
     }
 

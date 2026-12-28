@@ -1,6 +1,8 @@
 package com.altinity.clickhouse.debezium.embedded.cdc;
 
+import com.altinity.clickhouse.debezium.embedded.ZoneFixtures;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -54,13 +56,28 @@ public class VersionHighWaterMarkTest {
 
     /** Scripted ClickHouse: records SQL + bound parameters, answers by SQL substring. */
     static final class FakeClickHouse {
-        final List<String> executed = new ArrayList<>();
-        final List<List<Object>> boundParameters = new ArrayList<>();
+        // Synchronized: cover() runs from several threads at once, and the SQL and its
+        // parameters must be recorded as ONE entry so the two lists stay index-aligned.
+        final List<String> executed = Collections.synchronizedList(new ArrayList<>());
+        final List<List<Object>> boundParameters = Collections.synchronizedList(new ArrayList<>());
         final Map<String, List<Object[]>> rowsBySqlFragment = new LinkedHashMap<>();
-        int failingInsertsRemaining = 0;
+        volatile int failingInsertsRemaining = 0;
+        /**
+         * Runs before a SELECT returns its row value, so a test can interleave another
+         * operation between the read and the point load() makes the value its horizon.
+         */
+        volatile java.util.function.Consumer<String> beforeRowRead = sql -> { };
 
         void answer(String sqlFragment, Object[]... rows) {
             rowsBySqlFragment.put(sqlFragment, Arrays.asList(rows));
+        }
+
+        /** Records one statement and its parameters atomically, so the lists stay aligned. */
+        void record(String sql, List<Object> params) {
+            synchronized (this) {
+                executed.add(sql);
+                boundParameters.add(new ArrayList<>(params));
+            }
         }
 
         Connection connection() {
@@ -89,13 +106,11 @@ public class VersionHighWaterMarkTest {
                 }
                 switch (name) {
                     case "executeQuery":
-                        executed.add(sql);
-                        boundParameters.add(new ArrayList<>(params));
+                        record(sql, params);
                         return resultSet(sql);
                     case "execute":
                     case "executeUpdate":
-                        executed.add(sql);
-                        boundParameters.add(new ArrayList<>(params));
+                        record(sql, params);
                         if (sql.startsWith("INSERT") && failingInsertsRemaining > 0) {
                             failingInsertsRemaining--;
                             throw new SQLException("Code: 210. Connection refused (simulated)");
@@ -129,6 +144,7 @@ public class VersionHighWaterMarkTest {
                                 cursor[0]++;
                                 return cursor[0] < data.size();
                             case "getString": {
+                                beforeRowRead.accept(sql);
                                 Object v = data.get(cursor[0])[((Integer) args[0]) - 1];
                                 wasNull[0] = v == null;
                                 return v == null ? null : String.valueOf(v);
@@ -171,6 +187,25 @@ public class VersionHighWaterMarkTest {
             }
             return out;
         }
+    }
+
+    /**
+     * The horizon values the fake was asked to persist, in the order it saw them.
+     *
+     * <p>Reads both lists under the fake's own lock, so a test that ran covers from
+     * several threads sees aligned entries rather than a snapshot of one list taken
+     * between another thread's two appends.</p>
+     */
+    private static List<Long> persistedHorizons(FakeClickHouse fake) {
+        List<Long> values = new ArrayList<>();
+        synchronized (fake) {
+            for (int i = 0; i < fake.executed.size(); i++) {
+                if (fake.executed.get(i).startsWith("INSERT INTO")) {
+                    values.add((Long) fake.boundParameters.get(i).get(1));
+                }
+            }
+        }
+        return values;
     }
 
     private static VersionHighWaterMark mark(FakeClickHouse fake) {
@@ -333,7 +368,7 @@ public class VersionHighWaterMarkTest {
         Map<String, String> configMap = new HashMap<>();
         ClickHouseSinkConnectorConfig.setDefaultValues(configMap);
         configMap.put(ClickHouseSinkConnectorConfigVariables.CLICKHOUSE_DATABASE_OVERRIDE_MAP.toString(), "db1:target_db1");
-        ClickHouseSinkConnectorConfig config = new ClickHouseSinkConnectorConfig(configMap);
+        ClickHouseSinkConnectorConfig config = new ClickHouseSinkConnectorConfig(ZoneFixtures.withZones(configMap));
 
         assertEquals(Arrays.asList("target_db1", "db2"), VersionHighWaterMark.targetDatabases(props, config));
 
@@ -343,6 +378,197 @@ public class VersionHighWaterMarkTest {
                 "a pattern entry cannot be resolved to ClickHouse databases without guessing");
 
         assertTrue(VersionHighWaterMark.targetDatabases(new Properties(), config).isEmpty());
+    }
+
+    /**
+     * An unqualified offset table name must NEVER become database {@code system}.
+     *
+     * <p>{@code offset.storage.jdbc.table.name=replica_source_info} is a legal
+     * Debezium spelling, resolved against the connection's default database.
+     * Defaulting it to {@code system} put the CREATE in a read-only database, so
+     * the start was refused with a message that named neither the property nor
+     * the required form.</p>
+     */
+    @Test
+    @DisplayName("an unqualified offset table resolves to the connection's current database, never system")
+    public void unqualifiedOffsetTableResolvesAgainstTheConnection() throws Exception {
+        FakeClickHouse fake = new FakeClickHouse();
+        fake.answer("currentDatabase()", new Object[] {"altinity_sink_connector"});
+        VersionHighWaterMark mark = new VersionHighWaterMark(fake::connection, "replica_source_info",
+                () -> NOW, 2, 0L);
+
+        assertEquals("altinity_sink_connector", mark.database(),
+                "an unqualified name is resolved, not defaulted to system");
+        assertTrue(mark.qualifiedTableName().contains("`altinity_sink_connector`.`replica_version_high_water`"),
+                mark.qualifiedTableName());
+        assertFalse(mark.qualifiedTableName().contains("system"),
+                "the read-only system database must never be chosen: " + mark.qualifiedTableName());
+
+        // The qualifier of a qualified name is still taken as written, with no query.
+        FakeClickHouse qualified = new FakeClickHouse();
+        VersionHighWaterMark explicit = new VersionHighWaterMark(qualified::connection,
+                "offsets_db.replica_source_info", () -> NOW, 2, 0L);
+        assertEquals("offsets_db", explicit.database());
+        assertEquals(0, qualified.executed.size(), "a qualified name needs no resolution query");
+    }
+
+    /**
+     * When the current database cannot be resolved to something writable, the
+     * failure names the property and the required form -- rather than creating a
+     * table in {@code system} and failing later with a ClickHouse permissions
+     * error the operator cannot act on.
+     */
+    @Test
+    @DisplayName("an unresolvable unqualified offset table fails with a message naming the property")
+    public void unresolvableUnqualifiedOffsetTableIsLoud() {
+        FakeClickHouse system = new FakeClickHouse();
+        system.answer("currentDatabase()", new Object[] {"system"});
+        VersionHighWaterMark mark = new VersionHighWaterMark(system::connection, "replica_source_info",
+                () -> NOW, 2, 0L);
+        IllegalStateException failure = assertThrows(IllegalStateException.class, mark::database);
+        assertTrue(failure.getMessage().contains("offset.storage.jdbc.table.name"), failure.getMessage());
+        assertTrue(failure.getMessage().contains("database.table"), failure.getMessage());
+        assertTrue(failure.getMessage().contains("replica_source_info"), failure.getMessage());
+
+        // No connection answers at all: the same loud, actionable failure.
+        VersionHighWaterMark noConnection = new VersionHighWaterMark(() -> null, "replica_source_info",
+                () -> NOW, 2, 0L);
+        assertThrows(IllegalStateException.class, noConnection::database);
+    }
+
+    /**
+     * The retry delay must NOT be held under the monitor.
+     *
+     * <p>{@code cover} runs on the dispatch thread and sleeps between attempts (up
+     * to {@code writeAttempts * writeRetryMs}). Holding a monitor across that sleep
+     * blocked {@code horizon()}, {@code load()} and {@code seedFloor()} -- and so a
+     * re-setup after an engine retry -- for the whole budget. This asserts the
+     * property that matters: another thread can read the mark while {@code cover}
+     * is sleeping.</p>
+     */
+    @Test
+    @DisplayName("the horizon is readable while cover is sleeping between attempts")
+    public void horizonIsReadableWhileCoverRetries() throws Exception {
+        FakeClickHouse fake = new FakeClickHouse();
+        fake.failingInsertsRemaining = Integer.MAX_VALUE;
+        // Long enough that a monitor held across the sleep would be measurable, short
+        // enough that the test is not slow: 3 attempts, 200 ms apart.
+        VersionHighWaterMark mark = new VersionHighWaterMark(fake::connection,
+                "offsets_db.replica_source_info", () -> NOW, 3, 200L);
+        long v1 = T * M + 1_000_000_001L;
+
+        java.util.concurrent.atomic.AtomicLong readMillis = new java.util.concurrent.atomic.AtomicLong(-1);
+        Thread reader = new Thread(() -> {
+            long start = System.nanoTime();
+            mark.horizon();
+            mark.database();
+            readMillis.set((System.nanoTime() - start) / 1_000_000L);
+        });
+        Thread failing = new Thread(() -> assertThrows(IllegalStateException.class, () -> mark.cover(v1)));
+
+        failing.start();
+        // Let cover() get into its retry loop (first insert + first sleep).
+        Thread.sleep(60);
+        reader.start();
+        reader.join(5_000);
+        failing.join(10_000);
+
+        assertFalse(reader.isAlive(), "horizon() must not block for the whole retry budget");
+        assertTrue(readMillis.get() >= 0, "the reader completed");
+        assertTrue(readMillis.get() < 400,
+                "horizon() blocked for " + readMillis.get() + " ms: the retry sleep is held under the lock");
+
+        assertEquals(3, fake.statementsContaining("INSERT INTO").size(),
+                "every configured attempt was still made");
+        assertEquals(0L, mark.horizon(), "an unpersisted horizon is never in force");
+    }
+
+    /**
+     * Monotonicity survives the reworked retry loop: once a horizon is durable it
+     * never moves backwards, and a concurrent cover of a lower version does not
+     * replace it.
+     */
+    @Test
+    @DisplayName("concurrent cover calls never lower the horizon")
+    public void concurrentCoversNeverLowerTheHorizon() throws Exception {
+        FakeClickHouse fake = new FakeClickHouse();
+        VersionHighWaterMark mark = new VersionHighWaterMark(fake::connection,
+                "offsets_db.replica_source_info", () -> NOW, 2, 0L);
+
+        long base = T * M;
+        int threads = 8;
+        java.util.concurrent.ExecutorService pool = java.util.concurrent.Executors.newFixedThreadPool(threads);
+        try {
+            java.util.List<java.util.concurrent.Future<?>> futures = new ArrayList<>();
+            for (int t = 0; t < threads; t++) {
+                final int offset = t;
+                futures.add(pool.submit(() -> {
+                    for (int i = 0; i < 20; i++) {
+                        mark.cover(base + offset * 1_000_000L + i);
+                    }
+                }));
+            }
+            for (java.util.concurrent.Future<?> f : futures) {
+                f.get(20, java.util.concurrent.TimeUnit.SECONDS);
+            }
+        } finally {
+            pool.shutdownNow();
+        }
+
+        long highest = base + (threads - 1) * 1_000_000L + 19;
+        assertTrue(mark.horizon() >= highest,
+                "the horizon covers the highest version covered: " + mark.horizon() + " vs " + highest);
+        // The FIRST cover to move the horizon sets it to its own version + head-room, and a
+        // later one returns early while its version is at or below that value. Any thread
+        // whose version was already inside the first horizon (base + 5 s here) therefore
+        // leaves it where it is: the only true post-condition is "some horizon the run
+        // reached", not "the highest version + head-room".
+        assertTrue(persistedHorizons(fake).stream().anyMatch(v -> v == mark.horizon()),
+                "the horizon in force is one this run durably persisted: " + mark.horizon());
+        assertTrue(mark.horizon() >= base + VersionHighWaterMark.HORIZON_HEADROOM_MS * M,
+                "the first move still carries its head-room: " + mark.horizon());
+
+        // Every persisted value is one the horizon reached; none regressed.
+        List<Long> persisted = persistedHorizons(fake);
+        long previous = 0L;
+        for (Long value : persisted) {
+            assertTrue(value > previous, "persisted horizons only increase: " + persisted);
+            previous = value;
+        }
+    }
+
+    /**
+     * {@code load()} must not lower a horizon a concurrent {@code cover()} already made
+     * durable.
+     *
+     * <p>The window: {@code load()} reads {@code max(high_water_version)} outside the lock
+     * (deliberately -- the lock is never held across a round trip), so a {@code cover()}
+     * that persists a higher horizon between the read and the field update must not be
+     * overwritten by the stale value. The fake runs a cover between the ResultSet row
+     * read and load()'s assignment, which is exactly that interleaving.</p>
+     */
+    @Test
+    @DisplayName("load() cannot lower the horizon below a concurrent cover() update")
+    public void loadCannotLowerAPersistedCover() throws Exception {
+        FakeClickHouse fake = new FakeClickHouse();
+        long persistedBefore = T * M + 1_000L;
+        fake.answer("SELECT max(`high_water_version`)", new Object[]{persistedBefore});
+        VersionHighWaterMark mark = mark(fake);
+
+        long coverVersion = persistedBefore + VersionHighWaterMark.HORIZON_HEADROOM_MS * M;
+        boolean[] interleaved = {false};
+        fake.beforeRowRead = sql -> {
+            if (!interleaved[0] && sql.contains("SELECT max(`high_water_version`)")) {
+                interleaved[0] = true;
+                mark.cover(coverVersion);
+            }
+        };
+
+        mark.load();
+
+        assertTrue(interleaved[0], "the cover ran inside load()'s read window");
+        assertEquals(coverVersion + VersionHighWaterMark.HORIZON_HEADROOM_MS * M, mark.horizon(),
+                "load() overwrote the higher horizon cover() had already persisted");
     }
 
     /** Collects the horizon lines {@link VersionHighWaterMark} logs during one test. */

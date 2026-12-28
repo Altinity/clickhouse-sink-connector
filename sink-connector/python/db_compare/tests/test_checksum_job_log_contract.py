@@ -83,7 +83,7 @@ NON_PARTITIONED_RUN = ["--binary_encoding", "base64", "--source_timezone", "UTC"
                        "--exclude_tables_regex", "(temp|_p[0-9]|no_partition|heartbeat)"]
 
 CLEAN_NOTES = [
-    ("WARNING", "Not compared in table shop.orders: JSON columns ['doc'] (pass --include_json_columns for a best-effort text comparison)"),
+    ("WARNING", "Not compared in table shop.orders: 1 JSON column ['doc'] (pass --include_json_columns for a best-effort text comparison)"),
     ("WARNING", "Connection was closed, reconnecting."),
     ("WARNING", "first warning : WARNING-level server notice"),
 ]
@@ -175,7 +175,7 @@ class TestScheduledJobLogContract(unittest.TestCase):
             self.assertTrue(any(" - INFO - " in line and "EMPTY on both sides for shop.empty_t" in line for line in log), log)
             self.assertTrue(any(" - INFO - " in line and "EMPTY on both sides: 1 table(s) compared 0 rows" in line
                                 for line in log), log)
-            self.assertTrue(any(" - INFO - " in line and "side note" in line and "JSON columns ['doc']" in line
+            self.assertTrue(any(" - INFO - " in line and "side note" in line and "1 JSON column ['doc']" in line
                                 for line in log), log)
             self.assertTrue(any("Run summary: 3 table(s) verified: 2 MATCH, 0 DIFFERENT, 1 EMPTY, 0 ERROR" in line
                                 for line in log), log)
@@ -187,8 +187,12 @@ class TestScheduledJobLogContract(unittest.TestCase):
         sides = clean_sides()
         sides["shop.orders"]["clickhouse"] = [MD5_B, 5, CLEAN_NOTES, 0]
         (code, log) = self.run_job(sides, PARTITIONED_RUN)
+        # The job's grep prints exactly one line for the difference. The run summary adds a mixed-zone note
+        # for the DIFFERENT table at INFO, so it is not part of that scan.
         warnings = [line for line in log if "WARNING" in line]
         self.assertEqual(len(warnings), 1, "\n".join(log))
+        self.assertEqual(len([line for line in log if " - INFO - " in line and "Mixed-zone limit for shop.orders:" in line]),
+                         1, "\n".join(log))
         self.assertIn(" - WARNING - ", warnings[0])
         self.assertTrue(warnings[0].endswith(
             f" - Checksum difference : ('ch-host', 'shop.orders', '{MD5_B}', 5) to ('db1', 'shop.orders', '{MD5_A}', 5)"),
@@ -230,6 +234,85 @@ class TestScheduledJobLogContract(unittest.TestCase):
         self.assertEqual(code, 0, "\n".join(log))
         self.assertEqual([line for line in log if "WARNING" in line], [], "\n".join(log))
         self.assertTrue(any(" - INFO - " in line and "replica-only columns ['name'] tolerated" in line for line in log), log)
+
+
+CLAMP_NOTE = ("3 out-of-range date/datetime values clamped (datetime to [1900-01-01 00:00:00, 2299-12-31 23:59:59], "
+              "date to [1000-01-01, 9999-12-31]) in table shop.orders")
+
+
+def clamped_matching_sides():
+    """Both sides clamp the same rows and still hash the same: an open-ended
+    sentinel such as 9999-12-31 23:59:59, clamped by the connector on write."""
+    sides = clean_sides()
+    for side in ("mysql", "clickhouse"):
+        sides["shop.orders"][side] = [MD5_A, 5, CLEAN_NOTES + [("WARNING", CLAMP_NOTE)], 0]
+    return sides
+
+
+class TestClampedValuesInTheScheduledJobLog(unittest.TestCase):
+    """The job's `grep WARNING` must not fail a table whose only oddity is a
+    clamped sentinel (spec 11.02 section 3.4, spec 13.06 section 3.17).
+
+    A bounded value is clamped on both sides by design, so equal hashes and row
+    counts are still a MATCH: the clamp is one INFO line per side and the run
+    exits 0. --fail_on_clamped restores the strict verdict for a deployment
+    that wants it."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.run_job = JobRun(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_a_clamped_matching_table_logs_no_warning_and_exits_zero(self):
+        for flags in (PARTITIONED_RUN, NON_PARTITIONED_RUN):
+            with self.subTest(flags=flags[:2]):
+                (code, log) = self.run_job(clamped_matching_sides(), flags)
+                self.assertEqual([line for line in log if "WARNING" in line], [], "\n".join(log))
+                self.assertEqual(code, 0, "\n".join(log))
+                self.assertTrue(any(" - INFO - " in line and "No difference for shop.orders" in line for line in log), log)
+                notes = [line for line in log if " - INFO - " in line and "Clamped values on" in line]
+                self.assertEqual(len(notes), 2, "\n".join(log))
+                self.assertTrue(all("hashes compared on clamped values" in line for line in notes), notes)
+                self.assertFalse(any("verdict DIFFERENT" in line for line in notes), notes)
+
+    def test_the_run_summary_counts_the_table_as_a_match(self):
+        (code, log) = self.run_job(clamped_matching_sides(), PARTITIONED_RUN)
+        self.assertEqual(code, 0, "\n".join(log))
+        self.assertTrue(any("Run summary: 3 table(s) verified: 2 MATCH, 0 DIFFERENT, 1 EMPTY, 0 ERROR" in line
+                            for line in log), "\n".join(log))
+
+    def test_fail_on_clamped_logs_the_warning_and_keeps_the_exit_code(self):
+        (code, log) = self.run_job(clamped_matching_sides(), PARTITIONED_RUN + ["--fail_on_clamped"])
+        warnings = [line for line in log if "WARNING" in line]
+        self.assertEqual(len(warnings), 2, "\n".join(log))
+        self.assertTrue(all("Clamped values on" in line for line in warnings), warnings)
+        self.assertTrue(all(line.endswith("verdict DIFFERENT") for line in warnings), warnings)
+        self.assertEqual(code, 0, "a difference keeps exit 0 unless --fail_on_different is passed")
+        self.assertTrue(any("1 table(s) DIFFERENT" in line for line in log), log)
+
+    def test_fail_on_clamped_with_fail_on_different_exits_one(self):
+        (code, log) = self.run_job(clamped_matching_sides(),
+                                   PARTITIONED_RUN + ["--fail_on_clamped", "--fail_on_different"])
+        self.assertEqual(code, 1, "\n".join(log))
+        self.assertEqual(len([line for line in log if "WARNING" in line]), 2, "\n".join(log))
+
+    def test_a_difference_on_a_clamped_table_is_still_the_diff_warning(self):
+        sides = clamped_matching_sides()
+        sides["shop.orders"]["clickhouse"] = [MD5_B, 5, CLEAN_NOTES + [("WARNING", CLAMP_NOTE)], 0]
+        (code, log) = self.run_job(sides, PARTITIONED_RUN)
+        warnings = [line for line in log if "WARNING" in line]
+        self.assertEqual(len(warnings), 1, "\n".join(log))
+        self.assertIn(" - WARNING - ", warnings[0])
+        self.assertIn("Checksum difference : ", warnings[0])
+        self.assertEqual(code, 0, "\n".join(log))
+
+    def test_a_matching_table_without_a_clamp_is_unchanged(self):
+        (code, log) = self.run_job(clean_sides(), PARTITIONED_RUN)
+        self.assertEqual([line for line in log if "WARNING" in line], [], "\n".join(log))
+        self.assertEqual(code, 0, "\n".join(log))
+        self.assertFalse(any("Clamped values" in line for line in log), log)
 
 
 if __name__ == "__main__":

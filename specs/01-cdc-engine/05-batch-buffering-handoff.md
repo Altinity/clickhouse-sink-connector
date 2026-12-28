@@ -15,6 +15,8 @@ Specifies the asynchronous decoupling boundary between the single-threaded Debez
 - **Key Methods**:
   - `void appendToRecords(List<ClickHouseStruct> batch, ClickHouseSinkConnectorConfig config) throws InterruptedException`
   - `void appendToRecordsWithHashRouting(List<ClickHouseStruct> batch) throws InterruptedException`
+  - `<T> void enqueueWithWorkerLivenessCheck(LinkedBlockingQueue<T> queue, T item, String queueLabel, long pollIntervalMs) throws InterruptedException` — the enqueue BOTH handoff paths use (§3.7): the routed path through the `RoutedBatch`/`threadId` overload below, the legacy single-queue path with the whole batch. `ENQUEUE_POLL_INTERVAL_MS` (1000 ms) is the poll interval both are called with.
+  - `void enqueueWithWorkerLivenessCheck(LinkedBlockingQueue<RoutedBatch> queue, RoutedBatch routedBatch, int threadId, long pollIntervalMs) throws InterruptedException` — the routed path's overload; it labels the capacity warnings `Routed queue <threadId>` and delegates to the generic form.
 - **Registration**: `DebeziumOffsetManagement.registerHandoff(unit, groups)` (spec 09.01 §3.1).
 - **Hard cap**: `DebeziumOffsetManagement.awaitHandoffCapacity(maxOutstandingRecords, maxOutstandingBytes, timeoutMs, livenessCheck)`, `outstandingRecordCount()` and `outstandingByteCount()` (§3.4), called by `appendToRecords` before either enqueue path; the per-row estimate is `RecordSizeEstimator.estimateGroup` (§3.4 item 7), stamped on every row at `registerHandoff`.
 - **Debezium queue byte bound**: `DebeziumQueueBytesPreflight.apply(props)` (§3.4 item 8), run at `setup()` with the other preflights.
@@ -53,7 +55,11 @@ the shipped defaults.)
 ### 3.2 Legacy enqueue (`thread.pool.size == 1`)
 1. `registerHandoff(batch, [batch])` — the batch is one unit with one group; it
    receives the next handoff sequence and is outstanding from this instant.
-2. `records.put(batch)` — blocks when the queue is full (backpressure, §3.4).
+2. `enqueueWithWorkerLivenessCheck(records, batch, "Queue", ENQUEUE_POLL_INTERVAL_MS)`
+   — the same bounded offer with the dead-worker check between waits that the
+   routing path uses (§3.7), so the single consumer's death is reported rather
+   than waited on. The capacity warnings name the queue `Queue`, since there is
+   no per-worker index to name.
 
 ### 3.3 Routing enqueue (`appendToRecordsWithHashRouting`)
 1. Group the batch's records by routing key `database.table`
@@ -64,16 +70,21 @@ the shipped defaults.)
 3. For each group: `threadId = RoutedBatch.calculateThreadId(routingKey, threadPoolSize)`
    (`Math.floorMod`, so a key whose `hashCode()` is `Integer.MIN_VALUE` still
    maps into `[0, threadPoolSize)`); wrap it as
-   `RoutedBatch(group, threadId, tableName, sequence)`; `routedQueues.get(threadId).put(...)`.
+   `RoutedBatch(group, threadId, tableName, sequence)` and hand it to that
+   worker's queue through `enqueueWithWorkerLivenessCheck(queue, batch,
+   threadId, ENQUEUE_POLL_INTERVAL_MS)` (§3.7), never a bare `put`.
 4. The terminal marker is on the last row of the UNIT (set by
    `markTerminalRecord` before this method is entered). Groups carry no marker
    of their own; the unit is acknowledged as a whole, in binlog order, once
    every group is written (spec 09.01 §3.3).
 
 ### 3.4 Backpressure
-`put` on a full bounded queue blocks the Debezium thread, which stops binlog
-reading — natural backpressure on the source connection. Capacity warnings are
-logged at 90% and at full. Because routing uses per-thread queues, ONE slow or
+Blocking on a full bounded queue holds the Debezium thread, which stops binlog
+reading — natural backpressure on the source connection. BOTH enqueue paths wait in
+bounded slices (`enqueueWithWorkerLivenessCheck`, §3.7) so a dead worker is reported
+instead of waited on forever. Capacity
+warnings are logged at 90% and at full, once each, when the handoff reads the
+queue's capacity before entering its wait. Because routing uses per-thread queues, ONE slow or
 stalled worker fills ONE queue and then blocks the producer for every table;
 see spec 10.02 §3.4 (head-of-line blocking) and spec 03.01 §3.3 (a dead worker
 is detected and surfaced rather than allowed to fill its queue silently).
@@ -189,10 +200,12 @@ independently of batch size; size it so that many rows of the widest
 replicated tables fit the heap with room for the writers.
 
 ### 3.5 Handoff failure is loud
-`put` can only fail by `InterruptedException`. It is not caught: it propagates
-out of `handleChangeEventBatch`, the engine stops, and a restart redelivers
-from the last committed offset. The unit's registration is NOT released — the
-rows never reached a queue, so an offset must never pass them (spec 09.01 §3.7).
+The enqueue can only fail by `InterruptedException` (from the bounded `offer`
+inside `enqueueWithWorkerLivenessCheck`, §3.7, on either path). It is
+not caught: it propagates out of `handleChangeEventBatch`, the engine stops, and
+a restart redelivers from the last committed offset. The unit's registration is
+NOT released — the rows never reached a queue, so an offset must never pass them
+(spec 09.01 §3.7).
 
 ### 3.6 Memory footprint
 Each queued batch holds at most one Debezium batch's rows for one table (routing)
@@ -208,6 +221,40 @@ The single-threaded (legacy) queue is bounded whether or not the operator set
 queues get from the ConfigDef. It used to be constructed unbounded when the
 raw property was absent — `setup()` read the `Properties`, not the config, so
 the ConfigDef default never reached it.
+
+### 3.7 The enqueue looks at the worker that owns the queue (FM-01.05-4)
+`enqueueWithWorkerLivenessCheck` replaces the unbounded
+`LinkedBlockingQueue.put`, whose wait had no timeout and no liveness check. ONE
+generic method serves BOTH handoff paths — the routed one (§3.3, one group on a
+worker's queue, through the `RoutedBatch`/`threadId` overload) and the legacy
+single-queue one (§3.2, the whole batch) — because both have exactly one
+consumer whose scheduled task dies of the same classifications:
+
+1. A non-positive `pollIntervalMs` is refused with an
+   `IllegalArgumentException`: a zero timeout would make the bounded `offer`
+   return immediately without ever waiting, turning backpressure into a busy
+   spin.
+2. The 90%-full and full WARNs are logged once, BEFORE the wait loop is
+   entered, from the capacity read taken at that moment, and outside any
+   lock: `LinkedBlockingQueue` is thread-safe, so the capacity reads and the
+   enqueue need no external monitor. The routed path labels them
+   `Routed queue <threadId>`; the legacy path labels them `Queue`.
+3. `failIfWorkerDied()` runs BEFORE the first wait. A worker that died earlier
+   can never drain its queue, so waiting at all would be the permanent stall
+   this check exists to prevent — its queue may never free a slot, however long
+   the producer waits.
+4. `queue.offer(item, pollIntervalMs, MILLISECONDS)` replaces `put`: the wait
+   is bounded, so control returns at least once per poll interval
+   (`ENQUEUE_POLL_INTERVAL_MS`, 1000 ms — short enough that a dead worker is
+   reported promptly, long enough that a healthy busy queue costs one wakeup
+   per second per group).
+5. `failIfWorkerDied()` runs BETWEEN every wait. When the worker's scheduled
+   task has terminated it throws carrying that worker's OWN cause — the fatal
+   exception its task died of — so the handoff ends with the reason replication
+   stopped rather than with a generic timeout.
+6. The loop re-offers until a slot frees. The wait is the same backpressure as
+   before: a slow but live worker still pauses the producer until it has room.
+   `InterruptedException` propagates unchanged (§3.5).
 
 ---
 
@@ -292,11 +339,32 @@ the ConfigDef default never reached it.
   operator's value is kept, `0` included, a blank treated as absent
   (`operatorValueIsKept`); the real entry point yields a positive bound
   (`realEntryPointIsPositive`).
+- `EnqueueWorkerLivenessTest` — §3.7 / FM-01.05-4, the enqueue itself:
+  `deadWorkerWithAFullQueueFailsPromptly` (a group handed to a dead worker's
+  full queue throws at once, inside 1 s rather than after a long wait, carrying
+  that worker's own fatal cause, and the group is not enqueued on top of the
+  full queue); `deadWorkerWithRoomStillFails` (a dead worker's queue with room
+  is not accepted either — nothing is queued for a worker that can never drain
+  it); `liveWorkerThatDrainsTheSlotReceivesTheGroup` (a live worker whose slot
+  frees mid-wait gets the group cleanly, so the bounded wait did not become a
+  failure; the producer's entry into the bounded offer is observed at the call
+  itself, not guessed at with a sleep); `nonPositivePollIntervalIsRefused` (a
+  zero or negative interval is an `IllegalArgumentException`, and nothing is
+  queued); `deadWorkerOnTheLegacyQueueFails` (the generic form refuses a
+  whole-batch item for a dead consumer on the legacy queue, so the liveness
+  check does not depend on the element type).
+- `HandoffBlockedPutFailureModesTest` — §3.5 and FM-01.05-3/4:
+  `interruptedPutKeepsTheUnitOutstanding` (an interrupt leaves the unit
+  outstanding, so no offset may pass it);
+  `workerDeathWhileTheReaderIsBlockedInPutStopsTheEngine` (a reader blocked on a
+  full queue whose owning worker dies is ended by that worker's own fatal cause
+  inside 5 s instead of waiting forever — the behaviour FM-01.05-4 records as
+  fixed).
 
 ---
 
 ## 6. Failure Modes & Recovery
-The handoff's posture is backpressure first, then a loud stop: a stalled writer pauses the reader at the hard cap and, if it stays stalled for `sink.connector.handoff.wait.timeout.ms`, stops the engine for the retry path (spec 01.01 FM-01.01-1). Two things break that promise: the heap bound is only as good as a first-row size estimate, and the final `put` on a bounded queue waits forever without looking at the workers.
+The handoff's posture is backpressure first, then a loud stop: a stalled writer pauses the reader at the hard cap and, if it stays stalled for `sink.connector.handoff.wait.timeout.ms`, stops the engine for the retry path (spec 01.01 FM-01.01-1). Two things can break that promise: the heap bound is only as good as a first-row size estimate, and a bounded queue whose consumer has died would be waited on forever — the enqueue now looks at the workers between waits on both paths (§3.7), so the first of those two is the one that remains open.
 
 - **FM-01.05-1 Writers stalled (ClickHouse down, read-only, slow, TOO_MANY_PARTS)**
   - **Trigger**: workers stop acknowledging — every batch retried with backoff by `ClickHouseBatchRunnable.run` (`RetryBackoff`, 500 ms doubling to `batch.retry.backoff.max.ms` 30 s, without a retry limit).
@@ -318,7 +386,7 @@ The handoff's posture is backpressure first, then a loud stop: a stalled writer 
   - **DEFECT**: the heap bound samples one row per table per batch, so variable-width tables defeat it and the GC spiral it was built to prevent is reachable again.
 
 - **FM-01.05-3 Handoff interrupted**
-  - **Trigger**: the Debezium thread is interrupted while waiting at the cap or in `put` (engine shutdown).
+  - **Trigger**: the Debezium thread is interrupted while waiting at the cap or in the enqueue's bounded `offer` (engine shutdown).
   - **Behaviour**: `InterruptedException` propagates out of `appendToRecords` and `handleChangeEventBatch` (§3.5); the unit's registration is kept, so no offset can pass rows that never reached a queue; the engine stops and its handoffs are retired and redelivered (spec 09.01 §3.8).
   - **Detection**: the engine completion lines (spec 01.01 FM-01.01-1), at once.
   - **Blast radius**: none beyond the restart; no loss.
@@ -328,12 +396,11 @@ The handoff's posture is backpressure first, then a loud stop: a stalled writer 
 
 - **FM-01.05-4 A worker dies while the reader is blocked on its full queue**
   - **Trigger**: a worker's queue reaches `sink.connector.max.queue.size` batches before the row and byte caps are met — a routed group can hold one row, and the ansible template sets `sink.connector.max.queue.size: 100000` under the 500 000-row cap — and that worker then dies (FATAL ClickHouse code, `OutOfMemoryError`).
-  - **Behaviour**: `appendToRecordsWithHashRouting` (and the legacy path) call `LinkedBlockingQueue.put` with no timeout while holding the queue's monitor; the dead-worker check (`failIfWorkerDied`) runs only at the top of `handleChangeEventBatch` and between hard-cap slices, never during `put`. The Debezium thread waits forever on a queue nobody drains.
-  - **Detection**: only the worker's own ERROR `FATAL ClickHouse error (Code: <c>) -- this batch will never succeed. Stopping this worker; the engine is stopped on the next source batch ...`, which is then untrue; WARN `Routed queue <n> is full! ...` from the handoff before it blocked; no engine stop, no exit, `/status` running.
-  - **Blast radius**: all tables stop for good while the process stays up (spec 01.01 FM-01.01-4 class); no loss.
-  - **Recovery**: restart the service after fixing the FATAL cause.
-  - **RTO**: unbounded — nothing detects it.
-  - **Test**: `HandoffBlockedPutFailureModesTest.workerDeathWhileTheReaderIsBlockedInPutStopsTheEngine()` (disabled, fails on 2.11.0: the call is still blocked after 5 s).
-  - **DEFECT**: the enqueue `put` has neither a timeout nor a liveness check, so a worker death during it is a silent, permanent stall.
+  - **Behaviour**: since §3.7 BOTH enqueue paths hand off through `enqueueWithWorkerLivenessCheck` — `appendToRecordsWithHashRouting` hands each group to it (§3.3), and the legacy single-queue path hands it the whole batch (§3.2). `failIfWorkerDied()` runs before the first bounded `offer`, and again between every later one. A dead worker's own fatal exception therefore ends the handoff at once, carrying the reason replication stopped; an item is never queued for a worker that can no longer drain it. The pre-fix paths called `LinkedBlockingQueue.put` with no timeout while the dead-worker check ran only at the top of `handleChangeEventBatch` and between hard-cap slices, so the Debezium thread waited forever on a queue nobody drained — on the legacy path too, where the single consumer is the same kind of scheduled task and dies of the same classifications.
+  - **Detection**: ERROR `Sink worker <i> of <n> is dead: its scheduled task has terminated ... Stopping the engine so the failure is visible`, carrying the worker's own fatal cause, within one poll interval (1 s) of the death; before it, WARN `Routed queue <n> is full! ...` (`Queue is full! ...` on the legacy path) from the handoff. The engine then stops through the completion callback (spec 01.01 FM-01.01-1) instead of leaving `/status` reporting a running replica that will never write again.
+  - **Blast radius**: the tables hashed to that worker stop at once and the engine stops with them; nothing is acknowledged past the failing batch, so there is no partial-shard split-brain and no loss.
+  - **Recovery**: fix the FATAL cause (the missing column or table, the privilege), then restart; the batch replays from the last committed offset.
+  - **RTO**: detection <= the enqueue poll interval (1 s) + one completion callback; restart 30 s + engine start + redelivery after the fix; unmeasured.
+  - **Test**: `EnqueueWorkerLivenessTest.deadWorkerWithAFullQueueFailsPromptly()` (fails at once, carries the worker's own fatal cause, the full queue is left untouched), `EnqueueWorkerLivenessTest.deadWorkerWithRoomStillFails()` (nothing is queued for a worker that can never drain it), `EnqueueWorkerLivenessTest.liveWorkerThatDrainsTheSlotReceivesTheGroup()` (a live worker's backpressure is unchanged and the group lands when the consumer frees a slot), `EnqueueWorkerLivenessTest.nonPositivePollIntervalIsRefused()` (a non-positive poll interval is refused rather than turned into a busy spin), `EnqueueWorkerLivenessTest.deadWorkerOnTheLegacyQueueFails()` (the legacy single-queue path reports the dead consumer too); `HandoffBlockedPutFailureModesTest.workerDeathWhileTheReaderIsBlockedInPutStopsTheEngine()` (a reader blocked on a full queue whose worker dies is ended by that worker's own cause inside 5 s).
 
-Summary: 4 failure modes, 2 DEFECT, 0 GAP.
+Summary: 4 failure modes, 1 DEFECT (FM-01.05-2), 0 GAP.

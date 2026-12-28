@@ -1,0 +1,61 @@
+name: ClickHouse Version Compatibility
+
+on:
+  schedule:
+    - cron: '0 6 * * 1'
+  workflow_dispatch:
+    inputs:
+      clickhouse_versions:
+        description: "Optional comma-separated ClickHouse versions (minor lines or patch tags, e.g. 25.3,26.12)"
+        required: false
+        type: string
+  pull_request:
+    paths:
+      - 'sink-connector/pom.xml'
+      - 'sink-connector-lightweight/pom.xml'
+      - 'sink-connector/src/main/java/com/altinity/clickhouse/sink/connector/converters/DebeziumConverter.java'
+      - 'sink-connector/src/main/java/com/altinity/clickhouse/sink/connector/db/BaseDbWriter.java'
+      - 'sink-connector/src/test/java/com/altinity/clickhouse/sink/connector/db/ClickHouseVersionCompatibilityIT.java'
+      - 'scripts/clickhouse_compat_matrix.py'
+      - '.github/workflows/clickhouse-compatibility.yml'
+
+jobs:
+  resolve-matrix:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.resolve.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Resolve ClickHouse compatibility matrix
+        id: resolve
+        run: |
+          set -euo pipefail
+          ARGS=(--format github-matrix)
+          if [ -n "${{ inputs.clickhouse_versions }}" ]; then
+            ARGS+=(--versions "${{ inputs.clickhouse_versions }}")
+          fi
+          MATRIX=$(python3 scripts/clickhouse_compat_matrix.py "${ARGS[@]}")
+          echo "Resolved matrix: ${MATRIX}"
+          echo "matrix=${MATRIX}" >> "$GITHUB_OUTPUT"
+
+  compatibility:
+    needs: resolve-matrix
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.resolve-matrix.outputs.matrix) }}
+    name: ClickHouse ${{ matrix.minor }} (${{ matrix.tag }}, ${{ matrix.channel }})
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+          cache: maven
+      - name: Run ClickHouseVersionCompatibilityIT against clickhouse/clickhouse-server:${{ matrix.tag }}
+        working-directory: sink-connector
+        env:
+          CLICKHOUSE_DOCKER_IMAGE: clickhouse/clickhouse-server:${{ matrix.tag }}
+        run: |
+          mvn -B test -Dtest=ClickHouseVersionCompatibilityIT -DfailIfNoTests=true

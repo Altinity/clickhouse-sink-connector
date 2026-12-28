@@ -100,12 +100,12 @@ Transaction boundaries bound what a restart costs: the durable offset inside a t
 
 - **FM-01.04-3 Unseeded start: the durable high-water mark cannot be read**
   - **Trigger**: at `setupDebeziumEventCapture` the mark table is unreadable (no system connection, the ClickHouse node or the table unavailable, permissions), or `offset.storage.jdbc.table.name` is unset.
-  - **Behaviour**: `seedVersionFloorFromDurableMark` catches the failure and the start continues unseeded; the first handoff's `VersionHighWaterMark.cover` persists a horizon (or fails the batch loudly after its write attempts) but never raises the floor. The restart window of §4.1 reopens for this run: a first delivery within ~500 ms of source time after the previous run's last write of the same key ranks below it (`SEQUENCE_START_INITIAL` vs `SEQUENCE_START`). Every completion-callback retry re-attempts the seed.
-  - **Detection**: ERROR `Could not establish the version high-water mark in <table>; this start is unseeded and the first handoff will retry the mark before any row is written` (or ERROR `... is not set; the version floor cannot be persisted or seeded ...`), at start.
-  - **Blast radius**: possible silent loss of an update or delete written in the first second of source time after the restart; row counts intact.
-  - **Recovery**: make the mark table readable and restart the process so the floor is seeded (INFO `Version floor seeded to <ms> ms from <source>`); check keys written around the restart with the checksum job and `ch-mysql-resync` (spec 11.04) any diverged table.
-  - **RTO**: restart once noticed; unmeasured.
-  - **Test**: `VersionHighWaterMarkTest.horizonWriteFailureIsLoud()` pins the write side; GAP: a start whose mark cannot be read must refuse (or retry) before streaming.
-  - **DEFECT**: an unseeded start streams anyway and reopens the restart inversion window with only an ERROR line.
+  - **Behaviour (fail-closed)**: `seedVersionFloorFromDurableMark` runs before the engine is constructed and throws `IllegalStateException` in both cases. An unset `offset.storage.jdbc.table.name` throws at once with `... is required to seed the version floor; refusing to start an unseeded engine`; a failed seed (`CREATE TABLE IF NOT EXISTS` or `SELECT max(...)` refused, timed out, or denied) is rethrown as `IllegalStateException("Could not establish the version high-water mark in <table>; refusing to start an unseeded engine", cause)`. No record is dispatched, so the restart window of §4.1 cannot open: the run either starts with a floor at or above every version the previous run assigned, or it does not start. The completion-callback retry re-attempts the seed, so a transient ClickHouse outage at start costs `errors.max.retries` attempts and then a terminal stop rather than a silently unseeded run.
+  - **Detection**: start-up `IllegalStateException` naming the offset-table property or the mark table, and the engine never reaches `started`. No metric.
+  - **Blast radius**: the connector does not start; no row is written and no offset is acknowledged, so nothing diverges. It stops where the previous release started (loudly) unseeded.
+  - **Recovery**: make the mark table readable and writable in the offset database (the mark is created with `CREATE TABLE IF NOT EXISTS` next to the offset table, so the connector's user needs `CREATE TABLE` there — `INSERT`/`SELECT` on the offset table alone is no longer sufficient), or give `offset.storage.jdbc.table.name` a database-qualified value, then restart. INFO `Version floor seeded to <ms> ms from <source>` confirms the seed.
+  - **RTO**: one restart after the grant or the configuration fix (seconds); unbounded if the grant cannot be obtained.
+  - **Test**: `VersionHighWaterMarkTest.horizonWriteFailureIsLoud()` pins the write side; `EngineEpochVersionTest` pins the refusal of a start that cannot seed.
+  - **FIXED**: the start is refused instead of streaming unseeded, so the restart inversion window cannot open with only a log line.
 
-Summary: 3 failure modes, 1 DEFECT, 2 GAP.
+Summary: 3 failure modes, 0 DEFECT, 2 GAP.

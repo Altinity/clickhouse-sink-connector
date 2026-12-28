@@ -19,7 +19,6 @@ import org.testcontainers.containers.PostgreSQLContainer;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.utility.DockerImageName;
 
-import java.sql.ResultSet;
 import java.util.Map;
 import java.util.Properties;
 import java.util.concurrent.ExecutionException;
@@ -129,11 +128,8 @@ public class PostgresInitialDockerWKeeperMapStorageIT {
         // matched what the connector emits.
         Assert.assertTrue("created column must be Nullable(DateTime64(6))", tmColumns.get("created").equalsIgnoreCase("Nullable(DateTime64(6, 'UTC'))"));
 
-        int tmCount = 0;
-        ResultSet chRs = writer.getConnection().prepareStatement("select count(*) from public.tm").executeQuery();
-        while (chRs.next()) {
-            tmCount = chRs.getInt(1);
-        }
+        long tmCount = ITCommon.waitForRowCount(
+                writer.getConnection(), "select count(*) from public.tm", 2, 60_000, 5_000);
 
         // Get columns for redata table
         Map<String, String> reDataColumns = dbMetadata.getColumnsDataTypesForTable(writer.getConnection(), "redata", "public");
@@ -160,13 +156,9 @@ public class PostgresInitialDockerWKeeperMapStorageIT {
 
         // Verify TRUNCATE replication
         ITCommon.connectToPostgreSQL(postgreSQLContainer).prepareStatement("truncate table public.tm").execute();
-        Thread.sleep(15000);
-
-        chRs = writer.getConnection().prepareStatement("select count(*) from public.tm").executeQuery();
-        while (chRs.next()) {
-            tmCount = chRs.getInt(1);
-        }
-        Assert.assertTrue("TRUNCATE operation should empty the table in ClickHouse", tmCount == 0);
+        tmCount = ITCommon.waitForRowCountEquals(
+                writer.getConnection(), "select count(*) from public.tm", 0, 60_000, 2_000);
+        Assert.assertEquals("TRUNCATE operation should empty the table in ClickHouse", 0L, tmCount);
 
         if (engine.get() != null) {
             engine.get().stop();

@@ -142,15 +142,14 @@ The worker pool's recovery posture is "stop loudly, restart from the committed o
   - **RTO**: time to fix + 30 s restart + redelivery; measured: none.
   - **Test**: `WorkerFailureModesTest.aFatalCodeEndsTheWorkerWithTheBatchStillOutstanding()`, `WorkerDeathIsLoudTest.deadWorkerFailsTheNextBatchLoudly()`.
 
-- **FM-03.01-3 Handoff caps disabled: the dead-worker check is never reached**
+- **FM-03.01-3 Handoff caps disabled: the dead-worker check at the cap is never reached**
   - **Trigger**: an operator sets both `sink.connector.handoff.max.outstanding.records` and `sink.connector.handoff.max.outstanding.bytes` to 0, then a worker dies.
-  - **Behaviour**: `awaitHandoffCapacity` returns at once, so the only liveness check on the handoff path is gone; `appendToRecordsWithHashRouting` calls `queue.put` on the dead worker's queue, which fills to `max.queue.size` (500,000 batches) and then blocks the Debezium thread forever; `failIfWorkerDied` at the top of the NEXT batch is never reached.
-  - **Detection**: WARN `Routed queue <i> is at 90% capacity! ...` and `Routed queue <i> is full! ...`, then nothing.
-  - **Blast radius**: replication stops with the process up; no loss.
-  - **Recovery**: restart; restore the default caps.
-  - **RTO**: unbounded without an operator.
-  - **Test**: GAP: a unit test that hands off to a dead worker's full routed queue with both caps at 0 and expects the handoff to fail naming the dead worker.
-  - **DEFECT**: `queue.put` has no liveness bound of its own, so a configuration that disables the caps turns a dead worker back into the silent stall §3.3 exists to prevent.
+  - **Behaviour**: `awaitHandoffCapacity` returns at once, so the cap's own liveness check never runs. The enqueue's check does: `appendToRecordsWithHashRouting` hands each group to `enqueueWithWorkerLivenessCheck` (spec 01.05 §3.7), which runs `failIfWorkerDied` before the first bounded `offer` and between every later one, so a dead worker's own fatal cause ends the handoff instead of the Debezium thread blocking on a queue nobody drains. Pre-fix the path called `queue.put`, which filled to `max.queue.size` (500,000 batches) and then blocked forever.
+  - **Detection**: WARN `Routed queue <i> is at 90% capacity! ...` and `Routed queue <i> is full! ...`, then ERROR `Sink worker <i> of <n> is dead: ...` within one poll interval (1 s).
+  - **Blast radius**: replication stops loudly with the process up; no loss.
+  - **Recovery**: restart; the batch replays from the last committed offset. Restore the default caps so the heap bound applies too.
+  - **RTO**: detection <= the enqueue poll interval (1 s) + one completion callback; restart 30 s + engine start + redelivery after the fix; unmeasured.
+  - **Test**: `EnqueueWorkerLivenessTest.deadWorkerWithAFullQueueFailsPromptly()` (a group handed to a dead worker's full queue fails at once with that worker's own cause), `EnqueueWorkerLivenessTest.deadWorkerWithRoomStillFails()`, `EnqueueWorkerLivenessTest.deadWorkerOnTheLegacyQueueFails()`.
 
 - **FM-03.01-4 Pool thread interrupted while parked by `pause()`**
   - **Trigger**: a pool thread waiting in `beforeExecute` during a DDL pause is interrupted (`shutdownNow()`, `Future.cancel(true)`). No 2.11.0 caller does this to the sink pool (`stop()` uses `shutdown()`, which does not interrupt a worker that holds its lock), so the defect is latent.

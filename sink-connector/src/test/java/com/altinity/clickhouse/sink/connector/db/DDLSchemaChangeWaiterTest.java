@@ -3,6 +3,7 @@ package com.altinity.clickhouse.sink.connector.db;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;
+import java.util.Map;
 import java.util.regex.Pattern;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -90,5 +91,168 @@ class DDLSchemaChangeWaiterTest {
                 Pattern.compile("ADD\\s+COLUMN\\s+`?([^`\\s]+)`?", Pattern.CASE_INSENSITIVE));
         assertEquals(1, columns.size());
         assertEquals("MixedCase", columns.get(0));
+    }
+
+    // ------------------------------------------------------------------
+    // Literal- and comment-blind clause matching (the phantom-column defect)
+    //
+    // A clause keyword phrase inside a COMMENT / DEFAULT literal or inside a
+    // SQL comment used to be read as a real clause, so an ADD COLUMN carrying
+    // COMMENT 'add column for tracking' expected a column named `for`. No table
+    // can ever hold it, so satisfied() stayed false for the whole
+    // ddl.schema.change.timeout.ms and the DDL failed TERMINALLY on a change
+    // that had in fact been applied.
+    // ------------------------------------------------------------------
+
+    @Test
+    void singleQuotedCommentDoesNotProduceAPhantomColumn() {
+        Map<String, DDLSchemaChangeWaiter.ColumnExpectation> state =
+                DDLSchemaChangeWaiter.expectedColumnState(
+                        "ALTER TABLE `db1`.`t` ADD COLUMN IF NOT EXISTS c Nullable(String) "
+                                + "COMMENT 'add column for tracking'");
+
+        assertEquals(1, state.size(), "only the real column may be expected: " + state);
+        assertTrue(state.containsKey("c"), state.toString());
+        assertFalse(state.containsKey("for"), "the COMMENT literal is not a clause: " + state);
+    }
+
+    @Test
+    void singleQuotedCommentWithEscapedQuotesDoesNotProduceAPhantomColumn() {
+        // Doubled quote (MySQL '' escape) and backslash-escaped quote.
+        Map<String, DDLSchemaChangeWaiter.ColumnExpectation> doubled =
+                DDLSchemaChangeWaiter.expectedColumnState(
+                        "ALTER TABLE db.t ADD COLUMN x Int32 "
+                                + "COMMENT 'it''s fine: drop column ghost, add column phantom'");
+        assertEquals(1, doubled.size(), "only x may be expected: " + doubled);
+        assertTrue(doubled.containsKey("x"), doubled.toString());
+
+        Map<String, DDLSchemaChangeWaiter.ColumnExpectation> backslash =
+                DDLSchemaChangeWaiter.expectedColumnState(
+                        "ALTER TABLE db.t ADD COLUMN y Int32 "
+                                + "COMMENT 'a \\' drop column ghost'");
+        assertEquals(1, backslash.size(), "only y may be expected: " + backslash);
+        assertTrue(backslash.containsKey("y"), backslash.toString());
+    }
+
+    @Test
+    void doubleQuotedCommentDoesNotProduceAPhantomColumn() {
+        Map<String, DDLSchemaChangeWaiter.ColumnExpectation> state =
+                DDLSchemaChangeWaiter.expectedColumnState(
+                        "ALTER TABLE db.t ADD COLUMN x Int32 COMMENT \"drop column ghost\"");
+
+        assertEquals(1, state.size(), "only x may be expected: " + state);
+        assertTrue(state.containsKey("x"), state.toString());
+    }
+
+    @Test
+    void dashDashCommentDoesNotProduceAPhantomColumn() {
+        Map<String, DDLSchemaChangeWaiter.ColumnExpectation> state =
+                DDLSchemaChangeWaiter.expectedColumnState(
+                        "ALTER TABLE db.t ADD COLUMN x Int32 -- drop column ghost, add column phantom\n");
+
+        assertEquals(1, state.size(), "only x may be expected: " + state);
+        assertTrue(state.containsKey("x"), state.toString());
+        assertFalse(state.containsKey("ghost"), state.toString());
+        assertFalse(state.containsKey("phantom"), state.toString());
+    }
+
+    @Test
+    void hashCommentDoesNotProduceAPhantomColumn() {
+        Map<String, DDLSchemaChangeWaiter.ColumnExpectation> state =
+                DDLSchemaChangeWaiter.expectedColumnState(
+                        "ALTER TABLE db.t ADD COLUMN x Int32 # rename column a to b\n");
+
+        assertEquals(1, state.size(), "only x may be expected: " + state);
+        assertTrue(state.containsKey("x"), state.toString());
+        assertFalse(state.containsKey("a"), state.toString());
+    }
+
+    @Test
+    void blockCommentDoesNotProduceAPhantomColumn() {
+        Map<String, DDLSchemaChangeWaiter.ColumnExpectation> state =
+                DDLSchemaChangeWaiter.expectedColumnState(
+                        "ALTER TABLE db.t ADD COLUMN x Int32 /* drop column ghost */");
+
+        assertEquals(1, state.size(), "only x may be expected: " + state);
+        assertTrue(state.containsKey("x"), state.toString());
+        assertFalse(state.containsKey("ghost"), state.toString());
+    }
+
+    @Test
+    void realMultiActionAlterStillYieldsEveryClause() {
+        Map<String, DDLSchemaChangeWaiter.ColumnExpectation> state =
+                DDLSchemaChangeWaiter.expectedColumnState(
+                        "ALTER TABLE db.t ADD COLUMN a String, DROP COLUMN b, "
+                                + "RENAME COLUMN c TO d, MODIFY COLUMN e Nullable(Int64)");
+
+        assertEquals(5, state.size(), state.toString());
+        assertTrue(state.get("a").present);
+        assertFalse(state.get("b").present);
+        assertFalse(state.get("c").present);
+        assertTrue(state.get("d").present);
+        assertTrue(state.get("e").present);
+        assertEquals("Nullable(Int64)", state.get("e").type);
+    }
+
+    @Test
+    void multiActionAlterWithACommentOnEveryClauseYieldsOnlyTheRealColumns() {
+        Map<String, DDLSchemaChangeWaiter.ColumnExpectation> state =
+                DDLSchemaChangeWaiter.expectedColumnState(
+                        "ALTER TABLE db.t ADD COLUMN a String COMMENT 'add column fake1', "
+                                + "DROP COLUMN b /* drop column fake2 */, "
+                                + "MODIFY COLUMN e Nullable(Int64) COMMENT 'drop column fake3'");
+
+        assertEquals(3, state.size(), "only a, b and e: " + state);
+        assertTrue(state.containsKey("a"), state.toString());
+        // b is EXPECTED to disappear, so the DROP must be recorded as an
+        // "absent" expectation -- dropping the key would lose the check.
+        assertFalse(state.get("b").present, "b is dropped, so it must be expected absent: " + state);
+        assertTrue(state.containsKey("e"), state.toString());
+        assertEquals("Nullable(Int64)", state.get("e").type);
+    }
+
+    @Test
+    void modifyColumnTypeKeepsEnumLabelsQuotedInTheOriginalText() {
+        // The mask blanks the literal bodies, so the type must be sliced from
+        // the ORIGINAL statement or the Enum labels compared against
+        // system.columns would be lost.
+        Map<String, DDLSchemaChangeWaiter.ColumnExpectation> state =
+                DDLSchemaChangeWaiter.expectedColumnState(
+                        "ALTER TABLE db.t MODIFY COLUMN e Enum8('add column'=1, 'b'=2)");
+
+        assertEquals(1, state.size(), state.toString());
+        assertEquals("Enum8('add column'=1, 'b'=2)", state.get("e").type);
+    }
+
+    @Test
+    void quotedIdentifiersSurviveMasking() {
+        Map<String, DDLSchemaChangeWaiter.ColumnExpectation> state =
+                DDLSchemaChangeWaiter.expectedColumnState(
+                        "ALTER TABLE `db`.`t` ADD COLUMN `my col` Nullable(Int32), "
+                                + "ADD COLUMN \"dq\" String, ADD COLUMN `a--b` Int32");
+
+        assertTrue(state.containsKey("my col"), state.toString());
+        assertTrue(state.containsKey("dq"), "a double-quoted identifier is still a name: " + state);
+        assertTrue(state.containsKey("a--b"), "a `--` inside a name is not a comment: " + state);
+    }
+
+    @Test
+    void maskingPreservesLengthAndLeavesUnrelatedTextUntouched() {
+        String ddl = "ALTER TABLE t ADD COLUMN c String COMMENT 'x'";
+        String masked = DDLSchemaChangeWaiter.maskStringLiterals(ddl);
+
+        assertEquals(ddl.length(), masked.length(), "offsets must be preserved");
+        assertEquals(ddl.substring(0, ddl.indexOf('\'')), masked.substring(0, masked.indexOf('\'')));
+        assertEquals(-1, masked.indexOf('x'), "the literal body is blanked: " + masked);
+        assertNull(DDLSchemaChangeWaiter.maskStringLiterals(null));
+    }
+
+    @Test
+    void extractColumnNamesIgnoresClausePhrasesInsideLiterals() {
+        List<String> columns = DDLSchemaChangeWaiter.extractColumnNames(
+                "ALTER TABLE db.t ADD COLUMN real_col Int32 COMMENT 'add column fake'",
+                DDLSchemaChangeWaiter.ADD_COLUMN_PATTERN);
+
+        assertEquals(List.of("real_col"), columns);
     }
 }

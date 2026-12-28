@@ -8,6 +8,7 @@ import com.altinity.clickhouse.sink.connector.db.BaseDbWriter;
 
 import org.testcontainers.clickhouse.ClickHouseContainer;
 import org.testcontainers.containers.*;
+import org.testcontainers.utility.DockerImageName;
 
 import java.sql.Connection;
 import java.sql.DriverManager;
@@ -21,7 +22,28 @@ import static com.altinity.clickhouse.debezium.embedded.ITCommon.CLICKHOUSE_DOCK
 public class ITCommon {
     // Docker image constants
     public static final String MYSQL_DOCKER_IMAGE = "docker.io/mysql:8.0.36";
-    public static final String CLICKHOUSE_DOCKER_IMAGE = "clickhouse/clickhouse-server:24.8";
+    public static final String CLICKHOUSE_DOCKER_IMAGE = resolveClickHouseDockerImage();
+    public static final String CLICKHOUSE_TEST_PASSWORD = "test_password";
+
+    private static String resolveClickHouseDockerImage() {
+        String env = System.getenv("CLICKHOUSE_DOCKER_IMAGE");
+        if (env != null && !env.isBlank()) {
+            return env.trim();
+        }
+        return "clickhouse/clickhouse-server:24.8";
+    }
+
+    /**
+     * Builds a ClickHouseContainer for {@link #CLICKHOUSE_DOCKER_IMAGE} with an
+     * explicit password so ClickHouse 26.12+ accepts non-loopback connections.
+     */
+    public static ClickHouseContainer createClickHouseContainer() {
+        return new ClickHouseContainer(
+                DockerImageName.parse(CLICKHOUSE_DOCKER_IMAGE)
+                        .asCompatibleSubstituteFor("clickhouse/clickhouse-server"))
+                .withUsername("default")
+                .withPassword(CLICKHOUSE_TEST_PASSWORD);
+    }
 
     static public Connection connectToMySQL(MySQLContainer mySqlContainer) {
         Connection conn = null;
@@ -226,7 +248,7 @@ public class ITCommon {
          String jdbcUrl = BaseDbWriter.getConnectionString(clickHouseContainer.getHost(), clickHouseContainer.getFirstMappedPort(), 
          BaseDbWriter.SYSTEM_DB);
         Connection connection = BaseDbWriter.createConnection(jdbcUrl, BaseDbWriter.DATABASE_CLIENT_NAME, clickHouseContainer.getUsername(), 
-        clickHouseContainer.getPassword(), BaseDbWriter.SYSTEM_DB, new ClickHouseSinkConnectorConfig(new HashMap<>()));
+        clickHouseContainer.getPassword(), BaseDbWriter.SYSTEM_DB, new ClickHouseSinkConnectorConfig(ZoneFixtures.withZones(new HashMap<>())));
 
         BaseDbWriter writer = new BaseDbWriter(clickHouseContainer.getHost(), clickHouseContainer.getFirstMappedPort(),
                 "employees", clickHouseContainer.getUsername(), clickHouseContainer.getPassword(), null, connection);
@@ -241,7 +263,7 @@ public class ITCommon {
         String jdbcUrl = BaseDbWriter.getConnectionString(clickHouseContainer.getHost(), clickHouseContainer.getFirstMappedPort(),
                 BaseDbWriter.SYSTEM_DB);
         Connection connection = BaseDbWriter.createConnection(jdbcUrl, BaseDbWriter.DATABASE_CLIENT_NAME, clickHouseContainer.getUsername(),
-                clickHouseContainer.getPassword(), BaseDbWriter.SYSTEM_DB, new ClickHouseSinkConnectorConfig(new HashMap<>()));
+                clickHouseContainer.getPassword(), BaseDbWriter.SYSTEM_DB, new ClickHouseSinkConnectorConfig(ZoneFixtures.withZones(new HashMap<>())));
 
         BaseDbWriter writer = new BaseDbWriter(clickHouseContainer.getHost(), clickHouseContainer.getFirstMappedPort(),
                 databaseName, clickHouseContainer.getUsername(), clickHouseContainer.getPassword(), null, connection);

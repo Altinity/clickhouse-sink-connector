@@ -37,6 +37,8 @@ public class SinkRecordColumns {
      * Column representing the timestamp in milliseconds for the record.
      */
     public static final String TS_MS = "ts_ms";
+    /** Source timestamp in epoch seconds; published by some connectors next to {@link #TS_MS}. */
+    public static final String TS_SEC = "ts_sec";
 
     /**
      * Column indicating if the record is a snapshot.

@@ -23,7 +23,8 @@ the fast, no-container layer that runs on every commit.
 - **Loader**: `sink-connector/python/db_load/clickhouse_loader.py` —
   `parse_schema_path`, `parse_schema_path_mysqlshell`, `find_dump_timezone`,
   `find_create_table`, `find_primary_key`, `find_partitioning_options`,
-  `get_unix_timezone_from_mysql_timezone`, `convert_to_clickhouse_table`.
+  `convert_to_clickhouse_table`; `get_unix_timezone_from_mysql_timezone` is defined in
+  `sink-connector/python/ch_sink_tools/db/checksum_common.py` (FM-13.04-27).
 - **DDL translator**: `sink-connector/python/db_load/mysql_parser/mysql_parser.py`
   `convert_to_clickhouse_table_antlr` (the antlr path the loader uses).
 - **Postgres mapper/filter**: `sink-connector/python/ch_sink_tools/db_load/postgres_type_mapper.py`
@@ -52,9 +53,27 @@ schema-only dump, and `threads`/`bytesPerChunk` carried through.
 `parse_schema_path` (mydumper `db.table-schema.sql.gz`) and
 `parse_schema_path_mysqlshell` (mysqlsh `db@table.sql`) return `(db, table)`;
 `find_dump_timezone` extracts the dump's `SET TIME_ZONE='...'` (case
-insensitive) or `None`; `get_unix_timezone_from_mysql_timezone` maps a numeric
-offset to an IANA zone at that offset and falls back to `UTC` for an
-unmatched offset.
+insensitive) or `None`; `get_unix_timezone_from_mysql_timezone` maps a recorded
+offset to a fixed-offset zone, a named zone to itself, and `+00:00` to `UTC`; it refuses an
+unmatched offset and never falls back to `UTC` (FM-13.04-27). A dump that records no zone needs
+`--source_timezone`, and a flag that differs from the recorded zone is refused.
+
+The two zones are distinct. `--source_timezone` is the CONNECTOR's zone (its
+`database.connectionTimeZone`); a MySQL Shell dump with `tzUtc: true` (the
+default) always records `+00:00` because MySQL Shell forces
+`SET TIME_ZONE = '+00:00'` on its dump sessions. A non-UTC connector against
+such a dump is the normal case, not a contradiction: the recorded `+00:00`
+decides how the dump's TIMESTAMP text is read, and the flag decides the zone
+of the load session (`export TZ` + `--use_client_time_zone 1`, the zone a
+zone-less `DateTime64` target parses its DATETIME text in) and the target
+column's zone. It never decides the zone `input()` parses TIMESTAMP text in:
+`timestamp_input_datatype` replaces any zone the translator stamped on the
+declaration with the dump's own (spec 13.04 D-13.04-43). Only a dump that merely
+RECORDS a zone (mydumper's `SET TIME_ZONE`) still refuses a disagreeing flag,
+and a `tzUtc: false` dump records nothing, so there the flag is the only
+evidence. The `tzUtc` helpers must not call each other, and a dump without a
+readable `@.json` logs a WARNING naming the missing file before the refusal
+(`test_timezone_and_resync_fixes.py`).
 
 ### 3.4 MySQL→ClickHouse DDL translation preserves the shape
 `convert_to_clickhouse_table_antlr` maps `DATETIME(p)`/`TIMESTAMP` to
@@ -144,7 +163,7 @@ The component here is the offline test layer and the logic it pins. A failure of
   - **Blast radius**: every `TIMESTAMP` column of the loaded tables can be shifted by the offset difference.
   - **Recovery**: the spec 11.04 canary (`CANARY_FAILED`) or the spec 11.02 checksum exposes it. Reload with the zone given explicitly.
   - **RTO**: a reload of the affected tables (proportional to size).
-  - **Test**: `sink-connector/python/db_load/tests/test_clickhouse_loader_unit.py::TestUnixTimezoneFromMysqlTimezone::test_unknown_offset_falls_back_to_utc` pins the silent fallback.
+  - **Test**: `sink-connector/python/db_load/tests/test_clickhouse_loader_unit.py::TestUnixTimezoneFromMysqlTimezone::test_unknown_offset_is_refused` pins the refusal (it asserted the silent UTC fallback before FM-13.04-27).
   - **DEFECT**: an unmatched or date-dependent offset is resolved without a warning.
 
 - **FM-11.05-5 The ANTLR translator fails and the regexp translator is used silently**

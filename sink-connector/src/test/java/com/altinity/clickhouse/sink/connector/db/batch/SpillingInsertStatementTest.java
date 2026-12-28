@@ -66,6 +66,9 @@ public class SpillingInsertStatementTest {
     static void connect() throws SQLException {
         Properties p = new Properties();
         p.setProperty("user", "default");
+        // jdbc-v2 0.11.x no longer hardcodes async_insert=0 in defaultQuerySettings;
+        // set it explicitly so sendsTableColumnsAndSettings proves settings forwarding.
+        p.setProperty("clickhouse_setting_async_insert", "0");
         conn = new ConnectionImpl("jdbc:clickhouse://127.0.0.1:1/default", p);
     }
 

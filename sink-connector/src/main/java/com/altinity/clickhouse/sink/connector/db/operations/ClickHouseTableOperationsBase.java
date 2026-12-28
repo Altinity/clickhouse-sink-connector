@@ -1,12 +1,14 @@
 package com.altinity.clickhouse.sink.connector.db.operations;
 
 import com.altinity.clickhouse.sink.connector.ClickHouseSinkConnectorConfig;
+import com.altinity.clickhouse.sink.connector.common.TimeZoneResolver;
 import com.altinity.clickhouse.sink.connector.config.ColumnTypeOverrideConfig;
 import com.altinity.clickhouse.sink.connector.converters.ClickHouseDataTypeMapper;
 import com.clickhouse.data.ClickHouseDataType;
 import io.debezium.data.VariableScaleDecimal;
 import io.debezium.data.geometry.Geometry;
 import io.debezium.time.MicroTimestamp;
+import io.debezium.time.NanoTimestamp;
 import io.debezium.time.Timestamp;
 import io.debezium.time.ZonedTimestamp;
 import org.apache.kafka.connect.data.Field;
@@ -50,19 +52,28 @@ public class ClickHouseTableOperationsBase {
     private static final String DECIMAL_64_18 = "Decimal(64,18)";
 
     /**
-     * The zone every auto-created DateTime64 column declares. A zone-less
-     * DATETIME's digits survive only in a zone without DST transitions (a
-     * spring-forward gap wall time cannot be stored in a DST zone), and the
-     * writer renders instants in the column's declared zone (Spec 07.03
-     * section 3.1.3).
+     * The zone an auto-created DateTime64 column declares: the configured clickhouse.datetime.timezone, which is
+     * mandatory and has no default. The connector writes instants, so the declared zone sets how the column
+     * displays them. Existing columns keep the zone they declare; the startup cross-check logs a WARN for each one
+     * that differs from the configured zone and never refuses startup for them.
      */
-    private static final String DATETIME64_ZONE = "'UTC'";
+    static String declaredDateTime64Zone(ClickHouseSinkConnectorConfig config) {
+        return TimeZoneResolver.clickHouseZone(config.getString(TimeZoneResolver.CLICKHOUSE_DATETIME_TIMEZONE)).getId();
+    }
 
     /** DateTime64 precision declared for io.debezium.time.Timestamp without a propagated source type. */
     private static final int TIMESTAMP_DEFAULT_PRECISION = 3;
 
     /** DateTime64 precision declared for MicroTimestamp / ZonedTimestamp without a propagated source type. */
     private static final int MICRO_TIMESTAMP_DEFAULT_PRECISION = 6;
+
+    /**
+     * DateTime64 precision declared for NanoTimestamp without a propagated source type. The bind
+     * renders nine fraction digits (Spec 07.10) and the DDL path declares
+     * {@code DateTime64(9, ...)}, so a bare {@code DateTime64} (scale 3) here would drop six digits
+     * silently -- and the range policy would then believe the column accepts scale 6.
+     */
+    private static final int NANO_TIMESTAMP_DEFAULT_PRECISION = 9;
 
     /**
      * Logger for this class.
@@ -187,7 +198,8 @@ public class ClickHouseTableOperationsBase {
                 // The Debezium Geometry logical type covers every spatial type
                 // except POINT, but ClickHouse Polygon holds only a polygon. A
                 // LINESTRING / MULTI* / GEOMETRY column is typed String and
-                // stored as WKB hex (Spec 07.06 section 3.1).
+                // stored as WKB hex (Spec 07.06 section 3.1). Constant first, so an
+                // unnamed schema does not dereference a null name.
                 if (Geometry.LOGICAL_NAME.equalsIgnoreCase(fieldSchemaName)
                         && ClickHouseDataTypeMapper.isNonPolygonSpatialType(sourceColumnType)) {
                     columnToDataTypesMap.put(colName, isOptional
@@ -223,26 +235,29 @@ public class ClickHouseTableOperationsBase {
                     // source type is propagated, else the widest the logical
                     // type carries (Spec 08.05 section 3.1.1).
                     int defaultPrecision = -1;
+                    // Constant.equalsIgnoreCase(schema name), never the reverse: an
+                    // INT64 field whose schema carries no logical name would throw NPE
+                    // on the dereference.
                     if (f.schema().type() == Schema.INT64_SCHEMA.type()
-                            && f.schema().name().equalsIgnoreCase(
-                            Timestamp.SCHEMA_NAME)) {
+                            && Timestamp.SCHEMA_NAME.equalsIgnoreCase(f.schema().name())) {
                         defaultPrecision = TIMESTAMP_DEFAULT_PRECISION;
                     } else if (
                             (f.schema().type() == Schema.INT64_SCHEMA.type()
-                                    && f.schema().name().equalsIgnoreCase(
-                                    MicroTimestamp.SCHEMA_NAME))
+                                    && MicroTimestamp.SCHEMA_NAME.equalsIgnoreCase(f.schema().name()))
                                     || (f.schema().type() == Schema.STRING_SCHEMA.type()
-                                    && f.schema().name().equalsIgnoreCase(
-                                    ZonedTimestamp.SCHEMA_NAME))
+                                    && ZonedTimestamp.SCHEMA_NAME.equalsIgnoreCase(f.schema().name()))
                     ) {
                         defaultPrecision = MICRO_TIMESTAMP_DEFAULT_PRECISION;
+                    } else if (f.schema().type() == Schema.INT64_SCHEMA.type()
+                            && NanoTimestamp.SCHEMA_NAME.equalsIgnoreCase(f.schema().name())) {
+                        defaultPrecision = NANO_TIMESTAMP_DEFAULT_PRECISION;
                     }
                     if (defaultPrecision < 0) {
                         chType = dataType.name();
                     } else {
                         int precision = ClickHouseDataTypeMapper.temporalPrecision(
                                 f.schema().parameters(), defaultPrecision);
-                        chType = "DateTime64(" + precision + ", " + DATETIME64_ZONE + ")";
+                        chType = "DateTime64(" + precision + ", '" + declaredDateTime64Zone(config) + "')";
                     }
                 } else {
                     chType = dataType.name();

@@ -154,6 +154,11 @@ public class VersionHistoryInitialIT {
             assertTrue("After initial snapshot, _valid_to should be year 2100", validTo.startsWith("2100"));
             // _valid_from should be set (not null) for the snapshotted record
             assertTrue("After initial snapshot, _valid_from should be set", validFrom != null);
+            // Spec 12.03 sections 3.1, 3.7: a snapshot row stores 'r'. The CDC
+            // operation is CREATE for both op=c and op=r (after-image
+            // selection depends on it), so binding it directly wrote 'C' here.
+            assertTrue("After initial snapshot, _operation should be 'r' but was " + operation,
+                "r".equals(operation));
         }
         assertTrue("Should have exactly 1 record for emp_no 10001 after initial snapshot", snapshotRecordCount == 1);
         assertTrue("Original first_name should be 'Georgi'", "Georgi".equals(originalFirstName));

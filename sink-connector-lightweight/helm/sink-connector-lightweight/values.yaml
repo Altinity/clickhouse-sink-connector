@@ -93,6 +93,10 @@ debezium:
 connector:
   snapshotMode: "schema_only"
   disableDropTruncate: "true"
+  # Both zones are mandatory (spec 07.03 sections 3.1.2 and 3.1.5) and have no
+  # in-code default: the connector refuses to start when either is unset.
+  connectionTimeZone: "UTC"
+  clickhouseDatetimeTimezone: "UTC"
 
 #### Postgres connector
 postgres: true
