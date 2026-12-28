@@ -156,9 +156,9 @@ public class PostgresInitialDockerWKeeperMapStorageIT {
 
         // Verify TRUNCATE replication
         ITCommon.connectToPostgreSQL(postgreSQLContainer).prepareStatement("truncate table public.tm").execute();
-        tmCount = ITCommon.waitForRowCount(
-                writer.getConnection(), "select count(*) from public.tm", 0, 30_000, 2_000);
-        Assert.assertTrue("TRUNCATE operation should empty the table in ClickHouse", tmCount == 0);
+        tmCount = ITCommon.waitForRowCountEquals(
+                writer.getConnection(), "select count(*) from public.tm", 0, 60_000, 2_000);
+        Assert.assertEquals("TRUNCATE operation should empty the table in ClickHouse", 0L, tmCount);
 
         if (engine.get() != null) {
             engine.get().stop();

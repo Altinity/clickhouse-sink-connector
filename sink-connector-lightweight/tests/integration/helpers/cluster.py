@@ -1022,6 +1022,31 @@ class SinkConnector(DatabaseNode):
                 timeout=timeout,
             )
 
+        with And("I wait for the ClickHouse Sink Connector REST API to be ready"):
+            for attempt in retries(timeout=min(timeout, 60), delay=1):
+                with attempt:
+                    if (
+                        self.command(
+                            f"ps {sink_connector_pid}",
+                            steps=False,
+                            no_checks=True,
+                        ).exitcode
+                        != 0
+                    ):
+                        fail(
+                            f"ClickHouse Sink Connector process {sink_connector_pid} exited during startup"
+                        )
+                    r = self.command(
+                        command=f"{self.sink_connector_cli} show_replica_status",
+                        timeout=30,
+                        steps=False,
+                        no_checks=True,
+                    )
+                    if r.exitcode != 0:
+                        fail(
+                            f"ClickHouse Sink Connector REST API not ready: {r.output}"
+                        )
+
     def sink_connector_pid(self):
         """Return ClickHouse Sink Connector pid if present
         otherwise return None.
