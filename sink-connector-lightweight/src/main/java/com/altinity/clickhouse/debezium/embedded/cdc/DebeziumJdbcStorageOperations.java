@@ -3,6 +3,7 @@ package com.altinity.clickhouse.debezium.embedded.cdc;
 import com.altinity.clickhouse.sink.connector.ClickHouseSinkConnectorConfig;
 import com.altinity.clickhouse.sink.connector.ClickHouseSinkConnectorConfigVariables;
 import com.altinity.clickhouse.sink.connector.db.DBMetadata;
+import com.altinity.clickhouse.sink.connector.db.ErrorLogger;
 import com.altinity.clickhouse.sink.connector.model.DBCredentials;
 import io.debezium.config.CommonConnectorConfig;
 import io.debezium.relational.history.SchemaHistory;
@@ -15,7 +16,9 @@ import org.json.simple.JSONArray;
 import org.json.simple.JSONObject;
 import org.json.simple.parser.ParseException;
 
+import java.math.BigInteger;
 import java.sql.Connection;
+import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.ResultSetMetaData;
 import java.sql.SQLException;
@@ -224,54 +227,66 @@ public class DebeziumJdbcStorageOperations {
      */
     public String getErrorTableStatus(Connection conn, Properties props)
             throws SQLException {
-        String response = "";
-
-        String errorTableName = props.getProperty(
-                ClickHouseSinkConnectorConfigVariables.ERROR_TABLE_NAME.toString());
-        if (errorTableName == null || errorTableName.isEmpty() == true) {
-            log.warn("Skipping getting error table status as the query " +
-                    "was not provided in configuration");
-            return response;
+        if (conn == null) {
+            return "";
         }
-        String errorTableStatusQuery = String.format("select * from %s limit 1", errorTableName);
-        DBMetadata metadata = new DBMetadata(props);
-        ResultSet resultSet = metadata.executeQueryWithResultSet(
-                errorTableStatusQuery, conn);
-        if (resultSet != null) {
+        String configured = props != null
+                ? props.getProperty(ClickHouseSinkConnectorConfigVariables.ERROR_TABLE_NAME.toString())
+                : null;
+        String qualifiedTable = ErrorLogger.qualifiedErrorTable(configured);
+        String errorTableStatusQuery =
+                "SELECT * FROM " + qualifiedTable + " ORDER BY error_timestamp DESC LIMIT 1";
+        JSONArray result = new JSONArray();
+        try (PreparedStatement stmt = conn.prepareStatement(errorTableStatusQuery);
+             ResultSet resultSet = stmt.executeQuery()) {
             ResultSetMetaData md = resultSet.getMetaData();
             int numCols = md.getColumnCount();
-            List<String> colNames = IntStream.range(0, numCols)
-                    .mapToObj(i -> {
-                        try {
-                            return md.getColumnName(i + 1);
-                        } catch (SQLException e) {
-                            e.printStackTrace();
-                            return "?";
-                        }
-                    })
-                    .collect(Collectors.toList());
-            JSONArray result = new JSONArray();
-            // convert the result set to a json array.
+            String[] colNames = new String[numCols + 1];
+            for (int i = 1; i <= numCols; i++) {
+                colNames[i] = md.getColumnName(i);
+            }
             while (resultSet.next()) {
                 JSONObject row = new JSONObject();
-                colNames.forEach(cn -> {
-                    try {
-                        Object v = resultSet.getObject(cn);
-                        row.put(cn, v);
-                    } catch (SQLException e) {
-                        e.printStackTrace();
-                    }
-                });
+                for (int i = 1; i <= numCols; i++) {
+                    row.put(colNames[i], toJsonValue(resultSet.getObject(colNames[i])));
+                }
                 result.add(row);
             }
-            response = result.toString();
         }
+        return result.toString();
+    }
 
-
-        return response;
-
-        // TODO: Return the status of the error table.
-
+    /**
+     * Converts a column value read from the error table into a JSON-safe
+     * value: non-finite floating point values become strings ("NaN",
+     * "Infinity") because JSON has no representation for them, and all other
+     * non-primitive types (e.g. timestamps) become their string form.
+     */
+    private static Object toJsonValue(Object value) {
+        if (value == null || value instanceof Boolean || value instanceof String) {
+            return value;
+        }
+        if (value instanceof Double || value instanceof Float) {
+            if (Double.isFinite(((Number) value).doubleValue())) {
+                return value;
+            }
+            return value.toString();
+        }
+        if (value instanceof BigInteger) {
+            // json-simple's parser reads a bare JSON number only as Long or
+            // Double; a BigInteger outside the signed 64-bit range would
+            // serialize as a number that cannot be parsed back, so emit it
+            // as a string instead.
+            BigInteger big = (BigInteger) value;
+            if (big.bitLength() <= 63) {
+                return value;
+            }
+            return value.toString();
+        }
+        if (value instanceof Number) {
+            return value;
+        }
+        return value.toString();
     }
 
     /**
