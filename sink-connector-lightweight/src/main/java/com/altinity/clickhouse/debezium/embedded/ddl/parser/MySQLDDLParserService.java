@@ -168,8 +168,6 @@ public class MySQLDDLParserService implements DDLParserService {
     @Override
     public String parseSql(String sql, String tableName, StringBuffer parsedQuery) {
 
-        String clickHouseResult = null;
-
         // The bundled grammar is a compiled artifact, so a construct it lacks
         // is bridged here rather than in a grammar file; the statement as the
         // source wrote it still reaches the listener for its regex fallbacks
@@ -198,7 +196,7 @@ public class MySQLDDLParserService implements DDLParserService {
         this.primaryKeyRebuildPlan = listener.primaryKeyRebuildPlan();
         this.historyBulkCloses = listener.historyBulkCloses();
 
-        return clickHouseResult;
+        return parsedQuery != null ? parsedQuery.toString() : null;
     }
 
     /**
@@ -258,8 +256,6 @@ public class MySQLDDLParserService implements DDLParserService {
      */
     @Override
     public String parseSql(String sql, String tableName,  StringBuffer parsedQuery, AtomicBoolean isDropOrTruncate) {
-        String clickHouseResult = null;
-
         // Same bridging as the three-argument overload; the statement as the
         // source wrote it still reaches the listener.
         MySqlLexer lexer = new MySqlLexer(new CaseChangingCharStream(CharStreams.fromString(MySqlDdlNormalizer.normalize(sql)), true));
@@ -293,7 +289,7 @@ public class MySQLDDLParserService implements DDLParserService {
         // DESTRUCTIVE: statement text is only parsed/classified/logged here; nothing is executed against any database.
         isDropOrTruncate.set(listener.isDropOrTruncateStatement());
 
-        return clickHouseResult;
+        return parsedQuery != null ? parsedQuery.toString() : null;
     }
 
     /**
