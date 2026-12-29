@@ -13,6 +13,7 @@ installed. Run from sink-connector/python:  python -m pytest db_load/tests/test_
 import importlib
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -78,7 +79,8 @@ def load_and_read(loader, tmp_path):
             mock.patch.object(loader, "target_column_types", return_value=types):
         loader.load_data_mysqlshell(loader_args(tmp_path), "UTC", {"db1.t1": columns}, "loader", None)
     assert len(commands) == 1, commands
-    query = re.search(r'--query="(.*?)" -u', commands[0], re.S).group(1).replace("\\`", "`")
+    tokens = shlex.split(commands[0])
+    query = next(t[len("--query="):] for t in tokens if t.startswith("--query="))
     data = "\n".join("\t".join(row) for row in ROWS) + "\n"
     query = re.sub(r"FROM input\('(.*?)'\) FORMAT TSV", lambda m: f"FROM format(TSV, '{m.group(1)}', $${data}$$)",
                    query, flags=re.S)

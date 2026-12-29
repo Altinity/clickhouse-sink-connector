@@ -355,17 +355,17 @@ def generate_mysqlsh_command(dump_dir,
                              consistent=True):
     mysql_user_clause = ""
     if mysql_user is not None:
-        mysql_user_clause = f" --user {mysql_user}"
+        mysql_user_clause = f" --user {shlex.quote(str(mysql_user))}"
     mysql_password_clause = ""
     if mysql_password is not None:
         register_secret(mysql_password)
         mysql_password_clause = f" --password {shlex.quote(mysql_password)} "
     mysql_port_clause = ""
     if mysql_port is not None:
-        mysql_port_clause = f" --port {mysql_port}"
+        mysql_port_clause = f" --port {shlex.quote(str(mysql_port))}"
     defaults_file_clause = ""
     if defaults_file is not None:
-        defaults_file_clause = f" --defaults-file={defaults_file}"
+        defaults_file_clause = f" --defaults-file={shlex.quote(str(defaults_file))}"
     
     dump_clause = generate_mysqlsh_dump_tables_clause(dump_dir,
                                                       dry_run,
@@ -380,7 +380,7 @@ def generate_mysqlsh_command(dump_dir,
                                                       consistent)
     temp_file.write(dump_clause)
     temp_file.flush()
-    cmd = f"""mysqlsh {defaults_file_clause} -h {mysql_host} {mysql_user_clause} {mysql_password_clause} {mysql_port_clause} -f {temp_file.name} """
+    cmd = f"""mysqlsh {defaults_file_clause} -h {shlex.quote(str(mysql_host))} {mysql_user_clause} {mysql_password_clause} {mysql_port_clause} -f {shlex.quote(temp_file.name)} """
     return cmd
     
     

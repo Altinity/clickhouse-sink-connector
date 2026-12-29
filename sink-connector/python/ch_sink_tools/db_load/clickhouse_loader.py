@@ -700,7 +700,7 @@ def load_data(args, timezone,schema_map, clickhouse_user=None, clickhouse_passwo
     password = clickhouse_password
     password_option = shell_password_arg(password)
     config_file_option = shell_config_file_arg(args.clickhouse_config_file)
-    session_zone = load_timezone(args, timezone)
+    session_zone = shlex.quote(str(load_timezone(args, timezone)))
     schema_file = args.dump_dir + '/*-schema.sql.gz'
     for files in glob.glob(schema_file):
         (schema, table_name) = parse_schema_path(files)
@@ -718,7 +718,18 @@ def load_data(args, timezone,schema_map, clickhouse_user=None, clickhouse_passwo
             structure = columns.replace(
                 ",", " Nullable(String),")+" Nullable(String)"
             secure_option = "--secure" if clickhouse_secure else ""
-            cmd = f"""export TZ={session_zone}; gunzip --stdout {data_file}  | {mydumper_csv_unescape_filter()} | clickhouse-client {config_file_option} --use_client_time_zone 1 -h {clickhouse_host} --port {clickhouse_port} {secure_option} --query="INSERT INTO {ch_schema}.{table_name}({columns})  SELECT {transformed_columns} FROM input('{structure}') FORMAT CSV" -u{clickhouse_user} {password_option} -mn """
+            query_sql = (
+                f"INSERT INTO {ch_schema}.{table_name}({columns})  "
+                f"SELECT {transformed_columns} FROM input('{structure}') FORMAT CSV"
+            ).replace("\\`", "`")
+            cmd = (
+                f"export TZ={session_zone}; gunzip --stdout {shlex.quote(str(data_file))}  | "
+                f"{mydumper_csv_unescape_filter()} | clickhouse-client {config_file_option} "
+                f"--use_client_time_zone 1 -h {shlex.quote(str(clickhouse_host))} "
+                f"--port {shlex.quote(str(clickhouse_port))} {secure_option} "
+                f"--query={shlex.quote(query_sql)} -u{shlex.quote(str(clickhouse_user))} "
+                f"{password_option} -mn "
+            )
             execute_load(cmd)
 
 
@@ -844,7 +855,7 @@ def load_data_mysqlshell(args, timezone, schema_map, clickhouse_user=None, click
     password = clickhouse_password
     password_option = shell_password_arg(password)
     config_file_option = shell_config_file_arg(args.clickhouse_config_file)
-    session_zone = load_timezone(args, timezone)
+    session_zone = shlex.quote(str(load_timezone(args, timezone)))
     with concurrent.futures.ThreadPoolExecutor(max_workers=args.threads) as executor:
         futures = []
         for file in glob.glob(schema_files):
@@ -910,7 +921,19 @@ def load_data_mysqlshell(args, timezone, schema_map, clickhouse_user=None, click
                             structure += " String"
 
                 secure_option = "--secure" if clickhouse_secure else ""
-                cmd = f"""export TZ={session_zone}; zstd -d --stdout {data_file}  | clickhouse-client {config_file_option} --use_client_time_zone 1 --throw_if_no_data_to_insert=0  --max_partitions_per_insert_block=1000 -h {clickhouse_host} --port {clickhouse_port} {secure_option} --query="INSERT INTO {ch_schema}.{table_name}({columns})  SELECT {transformed_columns} FROM input('{structure}') FORMAT TSV" -u{clickhouse_user} {password_option} -mn """
+                query_sql = (
+                    f"INSERT INTO {ch_schema}.{table_name}({columns})  "
+                    f"SELECT {transformed_columns} FROM input('{structure}') FORMAT TSV"
+                ).replace("\\`", "`")
+                cmd = (
+                    f"export TZ={session_zone}; zstd -d --stdout {shlex.quote(str(data_file))}  | "
+                    f"clickhouse-client {config_file_option} --use_client_time_zone 1 "
+                    f"--throw_if_no_data_to_insert=0  --max_partitions_per_insert_block=1000 "
+                    f"-h {shlex.quote(str(clickhouse_host))} "
+                    f"--port {shlex.quote(str(clickhouse_port))} {secure_option} "
+                    f"--query={shlex.quote(query_sql)} -u{shlex.quote(str(clickhouse_user))} "
+                    f"{password_option} -mn "
+                )
                 futures.append(executor.submit(execute_load, cmd))
 
         wait_for_loads(futures)

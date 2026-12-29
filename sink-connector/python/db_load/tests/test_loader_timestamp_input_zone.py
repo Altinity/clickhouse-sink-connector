@@ -21,6 +21,7 @@ Run from sink-connector/python:  python -m pytest db_load/tests/test_loader_time
 import importlib
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -71,18 +72,24 @@ def emitted_command(dump_dir, resolved_zone, datetime_timezone=None, ddl=DUMP_DD
     return commands[0]
 
 
+def emitted_query(command):
+    """The --query text after shell word decoding."""
+    tokens = shlex.split(command)
+    return next(t[len("--query="):] for t in tokens if t.startswith("--query="))
+
+
 def emitted_structure(command):
     """The input() declaration exactly as it stands in the --query text of the pipeline."""
-    start = command.index("input('") + len("input('")
-    return command[start:command.index("') FORMAT TSV", start)]
+    query = emitted_query(command)
+    start = query.index("input('") + len("input('")
+    return query[start:query.index("') FORMAT TSV", start)]
 
 
 def received_structure(command):
     """The declaration as clickhouse-client parses it.
 
-    The pipeline puts the declaration inside a shell double-quoted ``--query="..."``: the shell removes the backslash
-    of an escaped backtick (``\\``` -> backtick) and leaves the backslash of ``\\'`` for clickhouse's string-literal
-    parsing to remove.
+    The query is a single shell-quoted word, so the shell changes nothing; the backslash of ``\\'`` is left for
+    clickhouse's string-literal parsing to remove.
     """
     return emitted_structure(command).replace("\\`", "`")
 

@@ -40,6 +40,7 @@ import traceback
 import sys
 import os
 import re
+import shlex
 import time
 import datetime
 import subprocess
@@ -135,6 +136,43 @@ def record_factory(*args, **kwargs):
 
 logging.setLogRecordFactory(record_factory)
 
+# Secret literals registered at the point they enter a command line, so they can
+# be masked exactly rather than by guessing at shell quoting.
+_REGISTERED_SECRETS = set()
+
+def register_secret(secret):
+    """Register a secret so redact_password() can mask it by exact value.
+
+    Redacting by parsing shell syntax is not reliable: shlex.quote() renders a
+    password containing a single quote as a CONCATENATION of quoted segments
+    (my'secret -> 'my'"'"'secret'), and a password containing whitespace splits
+    across tokens. Masking the known literal value is exact regardless of how
+    the shell chose to quote it.
+    """
+    if secret:
+        _REGISTERED_SECRETS.add(str(secret))
+
+def redact_password(cmd):
+    """Return cmd with any registered secret and any --password/PGPASSWORD value masked."""
+    redacted = cmd
+    # Longest first, so a secret that contains another is masked whole.
+    for secret in sorted(_REGISTERED_SECRETS, key=len, reverse=True):
+        redacted = redacted.replace(secret, "****")
+        redacted = redacted.replace(shlex.quote(secret), "****")
+    # Fallback for values never registered: consume the whole shell word, which
+    # may be several adjacent quoted/bare segments emitted by shlex.quote().
+    redacted = re.sub(
+        r"""(--password[=\s]+)((?:'[^']*'|"[^"]*"|[^\s'"]+)+)""",
+        r"\1'****'",
+        redacted,
+    )
+    redacted = re.sub(
+        r"""((?:^|[\s;])PGPASSWORD=)((?:'[^']*'|"[^"]*"|[^\s'"]+)+)""",
+        r"\1'****'",
+        redacted,
+    )
+    return redacted
+
 
 # ---------------------------------------------------------------------------
 # Subprocess helpers  (identical pattern to mysql_dumper.py / clickhouse_loader.py)
@@ -154,7 +192,7 @@ def run_command(cmd):
     # -- prepend it to detect failures in pipe left-hand sides.
     # -- ======================================================================
     """
-    logging.debug("cmd " + cmd)
+    logging.debug("cmd " + redact_password(cmd))
     process = subprocess.Popen(cmd,
                                stdout=subprocess.PIPE,
                                stderr=subprocess.STDOUT,
@@ -170,7 +208,7 @@ def run_command(cmd):
 
 
 def run_quick_command(cmd):
-    logging.debug("cmd " + cmd)
+    logging.debug("cmd " + redact_password(cmd))
     process = subprocess.Popen(cmd,
                                stdout=subprocess.PIPE,
                                stderr=subprocess.STDOUT,
@@ -368,13 +406,14 @@ def build_psql_base_cmd(pg_host, pg_port, pg_user, pg_password, pg_database):
     """
     # PGTZ=UTC ensures that timestamptz values are output in UTC,
     # matching what Debezium CDC sends to ClickHouse.
+    register_secret(pg_password)
     return (
-        f"PGPASSWORD='{pg_password}' PGTZ=UTC {pg_bin('psql')}"
+        f"PGPASSWORD={shlex.quote(str(pg_password))} PGTZ=UTC {shlex.quote(pg_bin('psql'))}"
         f" -X -q -v ON_ERROR_STOP=1"
-        f" -h {pg_host}"
-        f" -p {pg_port}"
-        f" -U {pg_user}"
-        f" -d \"{pg_database}\""
+        f" -h {shlex.quote(str(pg_host))}"
+        f" -p {shlex.quote(str(pg_port))}"
+        f" -U {shlex.quote(str(pg_user))}"
+        f" -d {shlex.quote(str(pg_database))}"
     )
 
 
@@ -429,7 +468,7 @@ def build_psql_copy_cmd(pg_host, pg_port, pg_user, pg_password,
 
     cmd = (
         build_psql_base_cmd(pg_host, pg_port, pg_user, pg_password, pg_database)
-        + f" -f {qfile.name}"
+        + f" -f {shlex.quote(qfile.name)}"
     )
     return cmd, qfile.name
 
@@ -458,8 +497,10 @@ def build_ch_insert_cmd(ch_host, ch_port, ch_user, ch_password,
     # double-quote, but double-quotes survive shell expansion safely.
     col_list = ", ".join(f'"{c}"' for c in column_names)
 
-    password_opt = f"--password '{ch_password}'" if ch_password else ""
-    config_opt = f"--config-file '{ch_config_file}'" if ch_config_file else ""
+    if ch_password:
+        register_secret(ch_password)
+    password_opt = f"--password {shlex.quote(str(ch_password))}" if ch_password else ""
+    config_opt = f"--config-file {shlex.quote(str(ch_config_file))}" if ch_config_file else ""
     secure_opt = "--secure" if ch_secure else ""
 
     query = (
@@ -486,15 +527,15 @@ def build_ch_insert_cmd(ch_host, ch_port, ch_user, ch_password,
     cmd = (
         f"clickhouse-client"
         f" {config_opt}"
-        f" -h {ch_host}"
-        f" --port {ch_port}"
-        f" -u {ch_user}"
+        f" -h {shlex.quote(str(ch_host))}"
+        f" --port {shlex.quote(str(ch_port))}"
+        f" -u {shlex.quote(str(ch_user))}"
         f" {password_opt}"
         f" {secure_opt}"
         f" --session_timezone=UTC"
         f" --throw_if_no_data_to_insert=0"
         f" --max_partitions_per_insert_block=1000"
-        f" --queries-file {qfile.name}"
+        f" --queries-file {shlex.quote(qfile.name)}"
     )
     return cmd, qfile.name
 
@@ -598,7 +639,7 @@ def load_table(
             logging.info(f"[{label}] Starting load (~{approx_rows:,} rows)")
         else:
             logging.info(f"[{label}] Starting segment load")
-        logging.debug(f"[{label}] pipe cmd: {pipe_cmd}")
+        logging.debug(f"[{label}] pipe cmd: {redact_password(pipe_cmd)}")
 
         if not dry_run:
             rc = run_command(pipe_cmd)
@@ -752,13 +793,13 @@ def psqlcopy_dump_table(table_name, column_names, pg_host, pg_port, pg_user,
     cmd = (
         "set -o pipefail; "
         + build_psql_base_cmd(pg_host, pg_port, pg_user, pg_password, pg_database)
-        + f" -f {qfile.name}"
-        + f" | gzip -1 > {csv_file}"
+        + f" -f {shlex.quote(qfile.name)}"
+        + f" | gzip -1 > {shlex.quote(str(csv_file))}"
     )
 
     t0 = time.time()
     logging.info(f"[{table_name}] psql-copy Phase 1: dumping to {csv_file}")
-    logging.debug(f"[{table_name}] dump cmd: {cmd}")
+    logging.debug(f"[{table_name}] dump cmd: {redact_password(cmd)}")
 
     process = subprocess.Popen(
         cmd, shell=True, executable='/bin/bash',
@@ -812,10 +853,10 @@ def psqlcopy_load_table(table_name, csv_file, ch_host, ch_port, ch_user,
         # skip it when input_format_csv_detect_header=1 (the default).
         # However our build_ch_insert_cmd() uses FORMAT CSV without header
         # awareness, so strip the header with tail.
-        load_cmd = f"set -o pipefail; gunzip -c {csv_file} | tail -n +2 | {ch_cmd}"
+        load_cmd = f"set -o pipefail; gunzip -c {shlex.quote(str(csv_file))} | tail -n +2 | {ch_cmd}"
 
         logging.info(f"[{label}] psql-copy Phase 2: loading from {csv_file}")
-        logging.debug(f"[{label}] load cmd: {load_cmd}")
+        logging.debug(f"[{label}] load cmd: {redact_password(load_cmd)}")
 
         if not dry_run:
             rc = run_command(load_cmd)
