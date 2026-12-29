@@ -55,6 +55,17 @@ public class ClickHouseCreateDatabase extends ClickHouseTableOperationsBase {
     }
 
     /**
+     * Quotes a ClickHouse identifier with backticks, escaping backslashes and
+     * embedded backticks to match {@code MySqlDDLParserListenerImpl.quoteIdentifier}.
+     *
+     * @param identifier the raw database or table identifier
+     * @return the backtick-quoted identifier
+     */
+    public static String quoteIdentifier(String identifier) {
+        return "`" + identifier.replace("\\", "\\\\").replace("`", "``") + "`";
+    }
+
+    /**
      * The statement both callers issue, so the lenient and the strict path can
      * never drift apart.
      *
@@ -64,6 +75,6 @@ public class ClickHouseCreateDatabase extends ClickHouseTableOperationsBase {
      */
     static String createDatabaseStatement(String dbName, Boolean useOnCluster) {
         String onCluster = useOnCluster != null && useOnCluster ? " ON CLUSTER `{cluster}`" : "";
-        return String.format("CREATE DATABASE IF NOT EXISTS `%s`%s", dbName, onCluster);
+        return String.format("CREATE DATABASE IF NOT EXISTS %s%s", quoteIdentifier(dbName), onCluster);
     }
 }

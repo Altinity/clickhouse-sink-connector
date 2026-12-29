@@ -545,7 +545,7 @@ public class ClickHouseAutoCreateTable
     }
     
     public void createHistoryDatabase(String databaseName, Connection connection, ClickHouseSinkConnectorConfig config) throws SQLException {
-        String sql = "CREATE DATABASE IF NOT EXISTS `" + databaseName + "`";
+        String sql = "CREATE DATABASE IF NOT EXISTS " + ClickHouseCreateDatabase.quoteIdentifier(databaseName);
         log.info(String.format(
                 "**** AUTO CREATE HISTORY DATABASE for database(%s), Query :%s)",
                 databaseName, sql));

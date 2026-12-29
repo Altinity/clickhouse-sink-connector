@@ -176,4 +176,32 @@ public class ClickHouseSchemaOpsQuotingTest {
 
         assertEquals(List.of("CREATE DATABASE IF NOT EXISTS `my-history.db`"), sql);
     }
+
+    @Test
+    @DisplayName("createHistoryDatabase escapes embedded backticks and backslashes")
+    void createHistoryDatabaseEscapesBackticksAndBackslashes() throws SQLException {
+        List<String> sql = new ArrayList<>();
+        // DESTRUCTIVE: unit-test injection payload string only; captured by recording proxy, never executed.
+        String injected = "hist` ; DROP TABLE x -- ";
+
+        new ClickHouseAutoCreateTable().createHistoryDatabase(injected,
+                recordingConnection(sql, null), config());
+        new ClickHouseAutoCreateTable().createHistoryDatabase("hist\\`db",
+                recordingConnection(sql, null), config());
+
+        assertEquals(List.of(
+                // DESTRUCTIVE: expected escaped identifier assertion only; never executed.
+                "CREATE DATABASE IF NOT EXISTS `hist`` ; DROP TABLE x -- `",
+                "CREATE DATABASE IF NOT EXISTS `hist\\\\``db`"), sql);
+    }
+
+    @Test
+    @DisplayName("ClickHouseCreateDatabase escapes embedded backticks and backslashes")
+    void createDatabaseStatementEscapesBackticksAndBackslashes() {
+        // DESTRUCTIVE: unit-test injection payload string only; never executed.
+        assertEquals("CREATE DATABASE IF NOT EXISTS `db`` ; DROP TABLE x -- `",
+                ClickHouseCreateDatabase.createDatabaseStatement("db` ; DROP TABLE x -- ", false));
+        assertEquals("CREATE DATABASE IF NOT EXISTS `db\\\\``name` ON CLUSTER `{cluster}`",
+                ClickHouseCreateDatabase.createDatabaseStatement("db\\`name", true));
+    }
 }
