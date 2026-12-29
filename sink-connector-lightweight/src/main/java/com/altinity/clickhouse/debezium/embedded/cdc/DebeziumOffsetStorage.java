@@ -68,12 +68,12 @@ public class DebeziumOffsetStorage {
     /**
      * Deletes the row with the specified offsetKey from the offset storage.
      *
-     * <p>STRICT form: this is the first half of the delete-then-insert pair that
-     * rewrites the connector's offset
-     * ({@code DebeziumJdbcStorageOperations.updateDebeziumStorageStatus}), so a
-     * failure that is reported as success would leave TWO rows for the key and a
-     * stale one that may win under {@code FINAL}. The lenient form returns
-     * normally after exhausting its retries (spec 08.01 FM-08.01-6).</p>
+     * <p>STRICT form: the caller
+     * ({@code DebeziumJdbcStorageOperations.deleteOffsets}) reports the row as
+     * deleted, and the lenient form returns normally after exhausting its
+     * retries (spec 08.01 FM-08.01-6). REST position edits
+     * ({@code updateDebeziumStorageStatus}) are insert-only and no longer call
+     * this method.</p>
      *
      * @param offsetKey The offset key.
      * @param props     Startup properties.

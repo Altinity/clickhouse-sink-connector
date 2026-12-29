@@ -146,13 +146,13 @@ The offset store is Debezium's `JdbcOffsetBackingStore` writing into a ClickHous
 
 - **FM-09.03-4 REST position edit deletes the offset and inserts elsewhere**
   - **Trigger**: `POST /binlog` or `POST /lsn` — `sink-connector-client change_replication_source` / `lsn` (`sink-connector-client/main.go`), or the REST call directly — with a database-qualified `offset.storage.jdbc.table.name`, which every shipped configuration uses.
-  - **Behaviour**: `DebeziumJdbcStorageOperations.updateDebeziumStorageStatus` reads the base row, runs `DebeziumOffsetStorage.deleteOffsetStorageRow` (`delete from <db>.<table> where offset_key='<key>'`), then `updateDebeziumStorageRow` with the table name WITHOUT its database (`splitTableName`) on the REST connection, whose default database is `system` (`DebeziumEmbeddedRestApi.getDatabaseConnection`). The INSERT targets `system.<table>` and fails after the DELETE succeeded; even when it resolves, a failure between the two statements leaves the key with no row.
-  - **Detection**: the handler catches only `IllegalArgumentException`; the `SQLException` becomes an HTTP 500. The client treats only 400 as failure (`handleUpdateBinLogAction` prints the body and returns success). The next start shows FM-09.03-3's `No previous offset found`.
-  - **Blast radius**: the connector's offset row is gone: FM-09.03-3 at the next start.
-  - **Recovery**: do not use `change_replication_source` / `lsn` on 2.11.0; write offsets with the insert-only statement of FM-09.03-3 (the spec 11.04 `rewind-sql` form) while the process is stopped. If the edit already ran, insert the intended position the same way before starting.
-  - **RTO**: manual insert ~5 min + restart ~20 s; unmeasured.
-  - **Test**: `OffsetPositionEditTargetTableTest.binlogEditDeletesFromTheQualifiedOffsetTable()`; `OffsetPositionEditTargetTableTest.binlogEditInsertsIntoTheTableItDeletedFrom()`, `OffsetPositionEditTargetTableTest.lsnEditInsertsIntoTheTableItDeletedFrom()`, `OffsetPositionEditTargetTableTest.failedEditLeavesTheStoredOffsetInPlace()` (disabled; fail on 2.11.0).
-  - **DEFECT**: the documented re-positioning command destroys the offset it is meant to change.
+  - **Behaviour**: **FIXED.** Before this fix, `DebeziumJdbcStorageOperations.updateDebeziumStorageStatus` read the base row, ran `DebeziumOffsetStorage.deleteOffsetStorageRow` (`delete from <db>.<table> where offset_key='<key>'`), then `updateDebeziumStorageRow` with the table name WITHOUT its database (`splitTableName`) on the REST connection, whose default database is `system` (`DebeziumEmbeddedRestApi.getDatabaseConnection`). Both overloads now validate `offset.storage.jdbc.table.name` via `getDebeziumOffsetStorageDatabaseName(props)`, pass the full qualified `offset.storage.jdbc.table.name` directly to `updateDebeziumStorageRow`, and no longer call `deleteOffsetStorageRow`. Both shipped offset engines (`ReplacingMergeTree(_version) ORDER BY offset_key` with `now64(9)` `_version` and `KeeperMap PRIMARY KEY offset_key`) overwrite atomically on insert; a failed insert leaves the previous row intact.
+  - **Detection**: if the insert fails, the handler catches only `IllegalArgumentException`; the `SQLException` becomes an HTTP 500 while the stored offset row remains untouched.
+  - **Blast radius**: none for the edit itself; if the insert fails, the existing stored offset remains in place.
+  - **Recovery**: verify the error, fix the ClickHouse condition, and retry `POST /binlog` or `POST /lsn`. (The insert-only SQL form in FM-09.03-3 also works while the process is stopped.)
+  - **RTO**: retry after resolving the insert error; unmeasured.
+  - **Test**: `OffsetPositionEditTargetTableTest.binlogEditInsertsIntoTheTableItDeletedFrom()`, `OffsetPositionEditTargetTableTest.lsnEditInsertsIntoTheTableItDeletedFrom()`, `OffsetPositionEditTargetTableTest.failedEditLeavesTheStoredOffsetInPlace()`, `OffsetPositionEditTargetTableTest.failedLsnEditLeavesTheStoredOffsetInPlace()`.
+  - **FIXED**: REST position edits now perform a single atomic insert into the qualified offset table without deleting the stored row first.
 
 - **FM-09.03-5 `delete_offsets` while replication is running**
   - **Trigger**: `DELETE /offsets` (`sink-connector-client delete_offsets`) without stopping replication first.
@@ -184,4 +184,4 @@ The offset store is Debezium's `JdbcOffsetBackingStore` writing into a ClickHous
   - **Test**: GAP: a start-up validation test that refuses a JDBC offset store without an explicit, non-destructive `offset.storage.jdbc.table.delete`.
   - **DEFECT**: an unsafe default of the library is accepted silently.
 
-Summary: 7 failure modes, 7 DEFECT, 6 GAP.
+Summary: 7 failure modes, 6 DEFECT, 1 FIXED (FM-09.03-4), 6 GAP.
