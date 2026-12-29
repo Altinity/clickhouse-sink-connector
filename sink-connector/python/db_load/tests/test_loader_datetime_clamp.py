@@ -15,6 +15,7 @@ America/Chicago; skipped when it is not installed. Run from sink-connector/pytho
 import importlib
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -95,7 +96,8 @@ def schema_and_insert(loader, tmp_path, datetime_timezone, target_types=None):
         loader.load_data_mysqlshell(loader_args(tmp_path), "UTC", {"db1.t1": columns}, "loader", None)
     assert len(commands) == 1, commands
     assert lookup.call_args.args[3:] == ("db1_ch", "t1"), lookup.call_args
-    query = re.search(r'--query="(.*?)" -u', commands[0], re.S).group(1).replace("\\`", "`")
+    tokens = shlex.split(commands[0])
+    query = next(t[len("--query="):] for t in tokens if t.startswith("--query="))
     return ddl, query
 
 
