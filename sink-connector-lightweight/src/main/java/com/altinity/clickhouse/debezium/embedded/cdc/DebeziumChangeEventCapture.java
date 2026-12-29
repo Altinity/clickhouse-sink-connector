@@ -1146,6 +1146,24 @@ public class DebeziumChangeEventCapture {
             deferWorkerConnectionClose(pool, workers);
         }
 
+        // 4a'. Single-threaded mode has no pool: the writer lives in
+        //      singleThreadedWriter and is used only by the Debezium event
+        //      thread. Close it once that thread has stopped; while it is
+        //      still running its connections stay open and a daemon thread
+        //      closes them once the event executor terminates.
+        ClickHouseBatchWriter singleWriter = this.singleThreadedWriter;
+        if (singleWriter != null) {
+            if (eventThreadStopped) {
+                closeSingleThreadedWriter(singleWriter);
+                this.singleThreadedWriter = null;
+            } else {
+                log.error("stop(): the Debezium event thread did not terminate within {} ms; the "
+                        + "single-threaded writer's connections stay open until it terminates.",
+                        stopEventTerminationTimeoutMs);
+                deferSingleThreadedWriterConnectionClose(this.singleThreadDebeziumEventExecutor, singleWriter);
+            }
+        }
+
         // 4b. The online primary-key backfill thread: interrupted and waited
         //     for a few seconds at most; an interrupted copy re-runs at the
         //     next start (idempotent, Spec 06.09 §3.3.2 step 6).
@@ -1232,6 +1250,43 @@ public class DebeziumChangeEventCapture {
             }
             closeWorkerConnections(workers);
         }, "debezium-stop-connection-close");
+        closer.setDaemon(true);
+        closer.start();
+    }
+
+    /**
+     * Closes the single-threaded writer's connections. A failure is logged
+     * and never rethrown.
+     */
+    private static void closeSingleThreadedWriter(ClickHouseBatchWriter writer) {
+        try {
+            writer.closeConnections();
+        } catch (Exception e) {
+            log.error("Error closing the single-threaded writer's connections", e);
+        }
+    }
+
+    /**
+     * Closes the single-threaded writer's connections once the Debezium event
+     * executor has terminated. A daemon thread waits for termination, so a
+     * timed-out stop does not leak them and the event thread keeps using its
+     * writer undisturbed until it stops.
+     */
+    private static void deferSingleThreadedWriterConnectionClose(ExecutorService eventExecutor,
+                                                                 ClickHouseBatchWriter writer) {
+        Thread closer = new Thread(() -> {
+            try {
+                while (!eventExecutor.awaitTermination(1, TimeUnit.MINUTES)) {
+                    // Still running; keep waiting for termination.
+                }
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+                log.warn("stop(): interrupted while waiting to close the single-threaded writer's "
+                        + "connections; they stay open.");
+                return;
+            }
+            closeSingleThreadedWriter(writer);
+        }, "debezium-stop-single-writer-close");
         closer.setDaemon(true);
         closer.start();
     }
