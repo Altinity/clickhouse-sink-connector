@@ -711,7 +711,7 @@ public class DDLSchemaChangeWaiter {
     }
 
     /** Escapes a value for a single-quoted ClickHouse string literal. */
-    static String escapeSqlLiteral(String value) {
+    public static String escapeSqlLiteral(String value) {
         return value.replace("\\", "\\\\").replace("'", "''");
     }
 
