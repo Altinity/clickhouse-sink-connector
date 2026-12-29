@@ -17,6 +17,7 @@ import com.altinity.clickhouse.sink.connector.history.BinLogHistory;
 import com.altinity.clickhouse.sink.connector.model.BlockMetaData;
 import com.altinity.clickhouse.sink.connector.model.ClickHouseStruct;
 import com.altinity.clickhouse.sink.connector.model.DBCredentials;
+import com.google.common.annotations.VisibleForTesting;
 import org.apache.commons.lang3.tuple.MutablePair;
 import org.apache.kafka.common.TopicPartition;
 import org.apache.logging.log4j.LogManager;
@@ -38,7 +39,7 @@ import java.util.concurrent.ConcurrentHashMap;
  * tables, and processes record batches, including grouping records
  * by topic, flushing them to ClickHouse, and handling Kafka offsets.
  */
-public class ClickHouseBatchWriter {
+public class ClickHouseBatchWriter implements AutoCloseable {
 
     /**
      * Connector configuration.
@@ -129,8 +130,24 @@ public class ClickHouseBatchWriter {
         String jdbcUrl = BaseDbWriter.getConnectionString(
                 this.dbCredentials.getHostName(),
                 this.dbCredentials.getPort(), "system");
+        return openConnection(jdbcUrl, "Sink Connector Lightweight", database);
+    }
+
+    /**
+     * The single place this writer obtains a JDBC connection. Every
+     * connection the writer uses -- system and per-database -- comes through
+     * here, so a test can substitute recording connections without a
+     * ClickHouse server.
+     *
+     * @param jdbcUrl    the server URL to connect to
+     * @param clientName the client name reported to the server
+     * @param database   the database the connection is for
+     * @return a connection
+     */
+    @VisibleForTesting
+    Connection openConnection(String jdbcUrl, String clientName, String database) {
         return BaseDbWriter.createConnection(jdbcUrl,
-                "Sink Connector Lightweight",
+                clientName,
                 this.dbCredentials.getUserName(),
                 this.dbCredentials.getPassword(),
                 database, config);
@@ -144,20 +161,74 @@ public class ClickHouseBatchWriter {
      * @param databaseName the target database name
      * @return a Connection to the specified database
      */
-    private Connection getClickHouseConnection(String databaseName) {
+    Connection getClickHouseConnection(String databaseName) {
         if (this.databaseToConnectionMap.containsKey(databaseName)) {
             return this.databaseToConnectionMap.get(databaseName);
         }
         String jdbcUrl = BaseDbWriter.getConnectionString(
                 this.dbCredentials.getHostName(),
                 this.dbCredentials.getPort(), databaseName);
-        Connection conn = BaseDbWriter.createConnection(jdbcUrl,
-                BaseDbWriter.DATABASE_CLIENT_NAME,
-                this.dbCredentials.getUserName(),
-                this.dbCredentials.getPassword(),
-                databaseName, config);
+        Connection conn = openConnection(jdbcUrl,
+                BaseDbWriter.DATABASE_CLIENT_NAME, databaseName);
         this.databaseToConnectionMap.put(databaseName, conn);
         return conn;
+    }
+
+    /**
+     * Closes every connection this writer holds -- the per-database
+     * connections, the system connection, and the connection each cached
+     * table writer holds -- and forgets them. Called when the engine stops
+     * (the writer is discarded with its engine); without this its
+     * connections were never closed. Mirrors
+     * {@link ClickHouseBatchRunnable#closeConnections()}. Safe to call more
+     * than once; a connection that fails to close is logged and skipped,
+     * never rethrown.
+     */
+    public synchronized void closeConnections() {
+        for (Map.Entry<String, Connection> entry : this.databaseToConnectionMap.entrySet()) {
+            closeQuietly(entry.getValue(), entry.getKey());
+        }
+        if (this.topicToDbWriterMap != null) {
+            for (Map.Entry<String, DbWriter> entry : this.topicToDbWriterMap.entrySet()) {
+                DbWriter writer = entry.getValue();
+                if (writer == null) {
+                    continue;
+                }
+                Connection held = writer.heldConnection();
+                // Already closed above when it is one of the per-database
+                // connections; only a re-acquired handle is new here.
+                if (held != null && !this.databaseToConnectionMap.containsValue(held)) {
+                    closeQuietly(held, entry.getKey());
+                }
+            }
+            this.topicToDbWriterMap.clear();
+        }
+        this.databaseToConnectionMap.clear();
+        closeQuietly(this.systemConnection, BaseDbWriter.SYSTEM_DB);
+        this.systemConnection = null;
+    }
+
+    /** Number of per-database connections currently held. Package-private for the test. */
+    int openDatabaseConnections() {
+        return this.databaseToConnectionMap.size();
+    }
+
+    private void closeQuietly(Connection conn, String databaseName) {
+        if (conn == null) {
+            return;
+        }
+        try {
+            if (!conn.isClosed()) {
+                conn.close();
+            }
+        } catch (SQLException e) {
+            log.warn("Could not close the connection to `{}`: {}", databaseName, e.toString());
+        }
+    }
+
+    @Override
+    public void close() {
+        closeConnections();
     }
 
     /**
@@ -593,6 +664,7 @@ public class ClickHouseBatchWriter {
      */
     private Connection systemConnection() {
         if (BaseDbWriter.isUnusable(this.systemConnection)) {
+            closeQuietly(this.systemConnection, BaseDbWriter.SYSTEM_DB);
             this.systemConnection = createConnection(BaseDbWriter.SYSTEM_DB);
         }
         return this.systemConnection;
