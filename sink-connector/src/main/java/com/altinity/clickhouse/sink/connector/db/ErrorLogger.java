@@ -10,6 +10,7 @@ import org.apache.logging.log4j.Logger;
 
 import java.sql.Connection;
 import java.sql.SQLException;
+import java.sql.Statement;
 import java.util.Map;
 
 /**
@@ -20,7 +21,7 @@ public class ErrorLogger {
     private static final Logger log = LogManager.getLogger(ErrorLogger.class);
 
     // Default table name if not specified in config
-    static final String DEFAULT_ERROR_TABLE = "replica_source_error";
+    public static final String DEFAULT_ERROR_TABLE = "replica_source_error";
 
     /**
      * Resolves the error table name, falling back to {@link #DEFAULT_ERROR_TABLE}
@@ -38,12 +39,29 @@ public class ErrorLogger {
      * @param errorTableName the configured error table name, possibly null.
      * @return a non-empty error table name.
      */
-    static String resolveErrorTableName(String errorTableName) {
+    public static String resolveErrorTableName(String errorTableName) {
+        if (errorTableName != null) {
+            errorTableName = errorTableName.trim();
+        }
         if (errorTableName == null || errorTableName.isEmpty()
                 || errorTableName.equalsIgnoreCase("null")) {
             return DEFAULT_ERROR_TABLE;
         }
         return errorTableName;
+    }
+
+    /**
+     * Returns the fully qualified, backtick-escaped error table name in the
+     * {@code system} database so callers outside this package (e.g. the
+     * {@code /show-slave-status} endpoint) read the same table
+     * {@link #createErrorTable} and {@link #logError} write to.
+     *
+     * @param errorTableName the configured error table name, possibly null.
+     * @return a qualified, escaped table name.
+     */
+    public static String qualifiedErrorTable(String errorTableName) {
+        String resolved = resolveErrorTableName(errorTableName);
+        return "`" + BaseDbWriter.SYSTEM_DB + "`.`" + resolved.replace("`", "``") + "`";
     }
 
     /**
@@ -62,11 +80,11 @@ public class ErrorLogger {
             throw new SQLException("Config cannot be null");
         }
         // Read error table name from config
-        String errorTableName = resolveErrorTableName(
-            config.getString(ClickHouseSinkConnectorConfigVariables.ERROR_TABLE_NAME.toString()));
+        String errorTableName = config.getString(
+            ClickHouseSinkConnectorConfigVariables.ERROR_TABLE_NAME.toString());
 
         String createTableQuery = String.format(
-            "CREATE TABLE IF NOT EXISTS `%s`.`%s` (" +
+            "CREATE TABLE IF NOT EXISTS %s (" +
                 "error_timestamp DateTime64(3) DEFAULT now()," +
                 "error String," +
                 "offset_key String," +
@@ -78,12 +96,12 @@ public class ErrorLogger {
                 "database_query String" +
             ") ENGINE = MergeTree() " +
             "ORDER BY (error_timestamp, server)",
-            BaseDbWriter.SYSTEM_DB,
-            errorTableName
+            qualifiedErrorTable(errorTableName)
         );
 
-        DBMetadata dbMetadata = new DBMetadata(config);
-        dbMetadata.executeSystemQuery(connection, createTableQuery);
+        try (Statement statement = connection.createStatement()) {
+            statement.execute(createTableQuery);
+        }
     }
 
     /**
@@ -118,7 +136,7 @@ public class ErrorLogger {
         errorTableName = resolveErrorTableName(errorTableName);
 
         String insertQuery = String.format(
-            "INSERT INTO `%s`.`%s` (" +
+            "INSERT INTO %s (" +
                 "error, " +
                 "offset_key, " +
                 "binlog_file, " +
@@ -128,8 +146,7 @@ public class ErrorLogger {
                 "source_database, " +
                 "database_query" +
             ") VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            BaseDbWriter.SYSTEM_DB,
-            errorTableName
+            qualifiedErrorTable(errorTableName)
         );
 
         try (var statement = connection.prepareStatement(insertQuery)) {

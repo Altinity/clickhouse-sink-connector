@@ -677,6 +677,8 @@ public class DebeziumChangeEventCapture {
             // would read the same event and stop at it again, so the stop is terminal, not retried.
             log.error("Engine stopped at a binlog event the connector cannot replicate; not retrying: a "
                     + "recreated engine would read the same event and stop at it again.");
+            logEngineErrorToClickHouse(stop, "Engine stopped at a binlog event the connector cannot replicate",
+                    props);
             onTerminalFailure(stop, props);
             return;
         }
@@ -690,6 +692,7 @@ public class DebeziumChangeEventCapture {
             log.error("Engine stopped with an error: cause: "
                     + throwable.getCause().getLocalizedMessage());
         }
+        logEngineErrorToClickHouse(throwable, message, props);
         // A purged binlog (error 1236, "Could not find first log file name ..."): one ERROR per attempt naming
         // the stored file, the lost range and the resync (spec 01.07 FM-01.07-5). The retry decision is unchanged.
         noteBinlogPurge(throwable, props);
@@ -765,6 +768,9 @@ public class DebeziumChangeEventCapture {
             } catch (IllegalStateException refused) {
                 // Refused: the same verdict on every attempt, so terminal.
                 log.error("Engine not restarted: the source's row format is refused: {}", refused.getMessage());
+                logEngineErrorToClickHouse(refused,
+                        "Engine not restarted: the source's row format is refused: " + refused.getMessage(),
+                        props);
                 onTerminalFailure(refused, props);
                 return;
             }
@@ -773,11 +779,59 @@ public class DebeziumChangeEventCapture {
             } catch (RuntimeException failure) {
                 // A refused seed is a stopped replica, not a successful retry.
                 log.error("Engine recreation failed before startup completed", failure);
+                logEngineErrorToClickHouse(failure, "Engine recreation failed before startup completed",
+                        props);
                 onTerminalFailure(failure, props);
             }
             return;
         }
         onTerminalFailure(throwable, props);
+    }
+
+    /**
+     * Best-effort recording of an engine-level failure in the ClickHouse
+     * error table when {@code error.logging.enable} is true and the system
+     * database connection is available. Never throws: a failure inside the
+     * logger must not mask the engine failure or prevent terminal handling.
+     */
+    void logEngineErrorToClickHouse(Throwable throwable, String message, Properties props) {
+        if (props == null || systemDbConnection == null) {
+            return;
+        }
+        String enabled = props.getProperty(
+                ClickHouseSinkConnectorConfigVariables.ERROR_LOGGING_ENABLE.toString());
+        if (enabled == null || !enabled.trim().equalsIgnoreCase("true")) {
+            return;
+        }
+        try {
+            ClickHouseSinkConnectorConfig config =
+                    new ClickHouseSinkConnectorConfig(PropertiesHelper.toMap(props));
+            String errorTableName = resolveErrorTableName(config);
+            String formattedError = formatEngineError(throwable, message);
+            String offsetKey = props.getProperty("name");
+            ErrorLogger.createErrorTable(systemDbConnection, config);
+            ErrorLogger.logError(systemDbConnection, formattedError, null, "", "", offsetKey, errorTableName);
+        } catch (SQLException | RuntimeException ex) {
+            log.warn("Failed to log engine error to the ClickHouse error table", ex);
+        }
+    }
+
+    /**
+     * Formats an engine failure for the error table: the throwable's string
+     * form plus the engine's completion message when present.
+     */
+    static String formatEngineError(Throwable throwable, String message) {
+        StringBuilder sb = new StringBuilder();
+        if (throwable != null) {
+            sb.append(throwable);
+        }
+        if (message != null && !message.trim().isEmpty()) {
+            if (sb.length() > 0) {
+                sb.append(" Message: ");
+            }
+            sb.append(message);
+        }
+        return sb.length() > 0 ? sb.toString() : "Unknown error";
     }
 
     /**
@@ -1897,14 +1951,11 @@ public class DebeziumChangeEventCapture {
      */
     static String resolveErrorTableName(ClickHouseSinkConnectorConfig config) {
         String configured = config.getString(ClickHouseSinkConnectorConfigVariables.ERROR_TABLE_NAME.toString());
-        if (configured == null || configured.trim().isEmpty() || configured.equalsIgnoreCase("null")) {
-            return DEFAULT_ERROR_TABLE_NAME;
-        }
-        return configured;
+        return ErrorLogger.resolveErrorTableName(configured);
     }
 
     /** The table the error path falls back to when none is configured. */
-    static final String DEFAULT_ERROR_TABLE_NAME = "replica_source_error";
+    static final String DEFAULT_ERROR_TABLE_NAME = ErrorLogger.DEFAULT_ERROR_TABLE;
 
     /**
      * @return true when the DDL was applied and acknowledged; false when it
