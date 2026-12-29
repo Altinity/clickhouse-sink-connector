@@ -411,14 +411,14 @@ public class DebeziumJdbcStorageOperations {
                                             String binLogPosition,
                                             String gtid)
             throws SQLException, ParseException {
-        Pair<String, String> tableNameDatabaseName =
-                getDebeziumOffsetStorageDatabaseName(props);
-        String tableName = tableNameDatabaseName.getLeft();
+        getDebeziumOffsetStorageDatabaseName(props);
+        String tableName = props.getProperty(
+                JdbcOffsetBackingStoreConfig.OFFSET_STORAGE_PREFIX
+                        + JdbcOffsetBackingStoreConfig.PROP_TABLE_NAME.name());
         String offsetValue = this.debeziumOffsetStorage.getDebeziumStorageStatusQuery(props, conn);
         String offsetKey = this.debeziumOffsetStorage.getOffsetKey(props);
         String updateOffsetValue = this.debeziumOffsetStorage.updateBinLogInformation(
                 offsetValue, binlogFile, binLogPosition, gtid);
-        this.debeziumOffsetStorage.deleteOffsetStorageRow(offsetKey, props, conn);
         this.debeziumOffsetStorage.updateDebeziumStorageRow(conn, tableName, offsetKey,
                 updateOffsetValue, System.currentTimeMillis());
     }
@@ -458,14 +458,14 @@ public class DebeziumJdbcStorageOperations {
                                             Properties props,
                                             String lsn)
             throws SQLException, ParseException {
-        Pair<String, String> tableNameDatabaseName =
-                getDebeziumOffsetStorageDatabaseName(props);
-        String tableName = tableNameDatabaseName.getLeft();
+        getDebeziumOffsetStorageDatabaseName(props);
+        String tableName = props.getProperty(
+                JdbcOffsetBackingStoreConfig.OFFSET_STORAGE_PREFIX
+                        + JdbcOffsetBackingStoreConfig.PROP_TABLE_NAME.name());
         String offsetValue = this.debeziumOffsetStorage.getDebeziumStorageStatusQuery(props, conn);
         String offsetKey = this.debeziumOffsetStorage.getOffsetKey(props);
         String updateOffsetValue = this.debeziumOffsetStorage.updateLsnInformation(
                 offsetValue, lsn);
-        this.debeziumOffsetStorage.deleteOffsetStorageRow(offsetKey, props, conn);
         this.debeziumOffsetStorage.updateDebeziumStorageRow(conn, tableName, offsetKey,
                 updateOffsetValue, System.currentTimeMillis());
     }
