@@ -14,7 +14,7 @@ Specifies the JDBC connection lifecycle and HikariCP connection pool management 
   - `public static Connection initiateNewConnectionIfClosed(String databaseName, String jdbcUrl)` (and the name-only overload)
   - `static String poolKey(String jdbcUrl, String databaseName)`; `static boolean isReachable(String endpoint)`
   - `public static void close()`, `public static void closeDatabaseConnection(String databaseName)`
-- **Configuration** (`ClickHouseSinkConnectorConfigVariables`): `connection.pool.disable`, `connection.pool.max.size`, `connection.pool.timeout`, `connection.pool.min.idle` (read but not applied — `setMinimumIdle` is commented out), `connection.pool.max.lifetime`
+- **Configuration** (`ClickHouseSinkConnectorConfigVariables`): `connection.pool.disable`, `connection.pool.max.size`, `connection.pool.timeout`, `connection.pool.min.idle`, `connection.pool.max.lifetime`
 - **Worker database bootstrap**: `sink-connector/src/main/java/com/altinity/clickhouse/sink/connector/executor/ClickHouseBatchRunnable.java`
   — `getClickHouseConnection(String)`, `ensureDatabaseExists(String)`,
   `openConnection(String, String)` (the single call site of
@@ -176,15 +176,14 @@ The pool layer's posture is "a failed connection fails the batch, the worker ret
   - **RTO**: restart (~1 min); no self-healing while the connections stay checked out.
   - **Test**: `ClickHouseBatchRunnableDatabaseBootstrapTest.unreachableServerLogsErrorNamingTheDatabase()` (the null-connection path), `ClickHouseBatchRunnableCloseConnectionsTest`; GAP: a pool of size 1 held by one caller, asserting the second caller's ERROR and retry.
 
-- **FM-03.05-5 The static pool registry is not thread-safe**
+- **FM-03.05-5 The static pool registry is not thread-safe (fixed)**
   - **Trigger**: several workers (and the Debezium thread) create, look up or retire pools at the same time — at start, after a retirement.
-  - **Behaviour**: `instance`, `currentKey`, `liveEndpoints`, `deadEndpoints` are plain `HashMap` / `HashSet` read and written without a lock by `getInstance`, `initiateNewConnectionIfClosed`, `retireIfServerGone` and `dropPool`; `printConnectionInfo`, called by every `BaseDbWriter.getConnection`, iterates `instance.values()` (its DEBUG string is built eagerly). Two first-time `getInstance` calls for one key can both build a `HikariDataSource`, and the loser is never closed; an iteration concurrent with a put throws `ConcurrentModificationException` out of `getConnection`, outside its `try`.
-  - **Detection**: CME: the FM-03.03-1 retry lines with `ConcurrentModificationException`. Leaked pool: none.
-  - **Blast radius**: CME: one delayed batch. Leak: one pool (and its HikariCP housekeeping thread) per lost race, for the life of the process.
-  - **Recovery**: CME self-heals on retry; the leak only by restart.
-  - **RTO**: one backoff for the CME; n/a for the leak.
-  - **Test**: GAP: concurrent `getInstance` for one key from N threads, asserting exactly one pool is created.
-  - **DEFECT**: the registry is shared mutable state without synchronisation; a lost race leaks a pool silently.
+  - **Behaviour**: `REGISTRY_LOCK` guards all reads, writes and snapshots of `instance`, `currentKey`, `liveEndpoints` and `deadEndpoints`, and `disabled` is `volatile`. Concurrent first-time `getInstance` calls for one key serialize pool creation so only one `HikariDataSource` is built and installed; displaced, dropped, retired and closed pools are removed under the lock and closed outside it; `isReachable` and `dbSource.getConnection()` run outside the lock; `printConnectionInfo` iterates a snapshot and skips null/closed pools and null `HikariPoolMXBean` references.
+  - **Detection**: previously CME retry lines and silent pool leaks; no longer triggered by concurrent registry access.
+  - **Blast radius**: contention is limited to pool creation and short registry lookups/snapshots.
+  - **Recovery**: none needed.
+  - **RTO**: n/a.
+  - **Test**: `HikariDbSourcePoolConfigAndConcurrencyTest.concurrentGetInstanceCreatesOnePool()`, `HikariDbSourcePoolConfigAndConcurrencyTest.concurrentRegistryAccessDoesNotThrowConcurrentModificationException()`, `HikariDbSourcePoolConfigAndConcurrencyTest.concurrentGetInstanceAndPrintConnectionInfoDoesNotThrow()`, `HikariDbSourcePoolConfigAndConcurrencyTest.dropPoolClosesAndRemovesPool()`, `HikariDbSourcePoolConfigAndConcurrencyTest.closeClosesAllPoolsAndClearsRegistry()`, `HikariDbSourcePoolConfigAndConcurrencyTest.closeConcurrentWithGetInstanceDoesNotThrow()`.
 
 - **FM-03.05-6 Credentials rejected**
   - **Trigger**: the ClickHouse password is rotated, the user is dropped or loses its grants.
@@ -195,14 +194,13 @@ The pool layer's posture is "a failed connection fails the batch, the worker ret
   - **RTO**: time to fix + restart.
   - **Test**: `ClickHouseErrorClassifierTest.testClassifyFatal()`.
 
-- **FM-03.05-7 `connection.pool.min.idle` is ignored**
+- **FM-03.05-7 `connection.pool.min.idle` is ignored (fixed)**
   - **Trigger**: every pool the connector creates.
-  - **Behaviour**: `HikariDbSource.createConnectionPool` reads `connection.pool.min.idle` but never calls `setMinimumIdle`; HikariCP 6.0.0 `HikariConfig.validateNumerics` then sets `minimumIdle = maximumPoolSize` (500), so each `host:port|database` pool's housekeeper keeps up to 500 idle connections and replaces them every `connection.pool.max.lifetime` (300,000 ms). What a V2 connection object costs to create and hold (heap, a request at open) is not measured here.
-  - **Detection**: none (heap, connection counts on the server).
-  - **Blast radius**: heap and server connection load grow with the number of destination databases — unmeasured.
-  - **Recovery**: none by configuration in 2.11.0; lower `connection.pool.max.size` bounds the fill.
+  - **Behaviour**: `HikariDbSource.createConnectionPool` passes non-negative `connection.pool.min.idle` values (default 10) to `HikariConfig.setMinimumIdle`; negative values log a warning and fall back to HikariCP's default instead of aborting pool creation. HikariCP 6.0.0 clamps `minIdle > maximumPoolSize` down to `maximumPoolSize`. Previously `setMinimumIdle` was commented out, so HikariCP defaulted `minimumIdle = maximumPoolSize` (500) and cycled up to 500 idle connections per pool every `connection.pool.max.lifetime` (300,000 ms).
+  - **Detection**: none (inspect `pool.getMinimumIdle()` or HikariCP pool metrics).
+  - **Blast radius**: idle pool retention now follows `connection.pool.min.idle` (default 10) instead of `connection.pool.max.size` (default 500).
+  - **Recovery**: adjust `connection.pool.min.idle` if a larger warm pool is required.
   - **RTO**: n/a.
-  - **Test**: GAP: a pool built by `createConnectionPool` with `connection.pool.min.idle=2`, asserting `getMinimumIdle() == 2`.
-  - **DEFECT**: a documented setting is silently ignored and the pool library's fallback fills every pool to its maximum.
+  - **Test**: `HikariDbSourcePoolConfigAndConcurrencyTest.configuredMinIdleIsApplied()`, `HikariDbSourcePoolConfigAndConcurrencyTest.defaultMinIdleIsTenNotMaxPoolSize()`, `HikariDbSourcePoolConfigAndConcurrencyTest.minIdleAboveMaxPoolSizeIsClamped()`, `HikariDbSourcePoolConfigAndConcurrencyTest.zeroMinIdleIsApplied()`, `HikariDbSourcePoolConfigAndConcurrencyTest.negativeMinIdleDoesNotBreakPoolCreation()`.
 
-Summary: 7 failure modes, 3 DEFECT, 5 GAP.
+Summary: 7 failure modes, 1 DEFECT, 3 GAP.

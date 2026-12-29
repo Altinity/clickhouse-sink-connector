@@ -6,13 +6,16 @@ import com.altinity.clickhouse.sink.connector.common.Metrics;
 import com.clickhouse.jdbc.ClickHouseDataSource;
 import com.zaxxer.hikari.HikariConfig;
 import com.zaxxer.hikari.HikariDataSource;
+import com.zaxxer.hikari.HikariPoolMXBean;
 import io.micrometer.prometheus.PrometheusMeterRegistry;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
 import java.sql.Connection;
 import java.sql.SQLException;
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 
 // Singleton class(one per database)
@@ -55,9 +58,17 @@ public class HikariDbSource {
     // private static HikariDbSource instance;
 
     /**
+     * Guards reads, writes, and snapshots of {@link #instance},
+     * {@link #currentKey}, {@link #liveEndpoints}, and {@link #deadEndpoints}.
+     * Pool close, socket probes, and {@code getConnection()} run outside this
+     * lock to avoid blocking registry access on network or shutdown I/O.
+     */
+    private static final Object REGISTRY_LOCK = new Object();
+
+    /**
      * Flag to disable connection pooling.
      */
-    private static boolean disabled = false;
+    private static volatile boolean disabled = false;
 
     /**
      * Logger instance for logging events in HikariDbSource.
@@ -122,41 +133,55 @@ public class HikariDbSource {
         if (disabled) {
             return null;
         }
-        String key = resolveKey(databaseName, jdbcUrl);
-        String endpoint = endpointOfKey(key);
-        if (endpoint != null && deadEndpoints.contains(endpoint)) {
-            // This server was reachable and is not any more. Rebuilding a pool
-            // for it cannot help, and retrying at full speed is what turned a
-            // torn-down container into a permanent hot loop. Fail terminally.
-            throw new SQLException(
-                    "ClickHouse server " + endpoint + " is no longer reachable; "
-                            + "not retrying for database: " + databaseName);
-        }
-        HikariDataSource dbSource = key == null ? null : instance.get(key);
-        if (dbSource == null) {
-            // No pool for this database; fall back to the system pool on the
-            // SAME server, which BaseDbWriter.createConnection always seeds
-            // first. Falling back to a system pool on a different server would
-            // reintroduce the cross-over this method exists to prevent.
-            key = resolveKey(BaseDbWriter.SYSTEM_DB, jdbcUrl);
+        String key;
+        HikariDataSource dbSource;
+        HikariDataSource closedToClose = null;
+        boolean wasClosed;
+        synchronized (REGISTRY_LOCK) {
+            key = resolveKeyLocked(databaseName, jdbcUrl);
+            String endpoint = endpointOfKey(key);
+            if (endpoint != null && deadEndpoints.contains(endpoint)) {
+                // This server was reachable and is not any more. Rebuilding a pool
+                // for it cannot help, and retrying at full speed is what turned a
+                // torn-down container into a permanent hot loop. Fail terminally.
+                throw new SQLException(
+                        "ClickHouse server " + endpoint + " is no longer reachable; "
+                                + "not retrying for database: " + databaseName);
+            }
             dbSource = key == null ? null : instance.get(key);
             if (dbSource == null) {
-                // Neither a dedicated pool nor the system fallback exists. This
-                // happens when the initial connection to ClickHouse failed, so no
-                // pool was ever created. Surface it as a SQLException (message
-                // includes the database name) so callers' retry logic runs instead
-                // of hitting a NullPointerException.
-                throw new SQLException(
-                        "No connection pool exists for database: " + databaseName);
+                // No pool for this database; fall back to the system pool on the
+                // SAME server, which BaseDbWriter.createConnection always seeds
+                // first. Falling back to a system pool on a different server would
+                // reintroduce the cross-over this method exists to prevent.
+                key = resolveKeyLocked(BaseDbWriter.SYSTEM_DB, jdbcUrl);
+                dbSource = key == null ? null : instance.get(key);
+                if (dbSource == null) {
+                    // Neither a dedicated pool nor the system fallback exists. This
+                    // happens when the initial connection to ClickHouse failed, so no
+                    // pool was ever created. Surface it as a SQLException (message
+                    // includes the database name) so callers' retry logic runs instead
+                    // of hitting a NullPointerException.
+                    throw new SQLException(
+                            "No connection pool exists for database: " + databaseName);
+                }
+                log.debug("No pool for database '{}', using '{}' fallback pool.",
+                        databaseName, BaseDbWriter.SYSTEM_DB);
             }
-            log.debug("No pool for database '{}', using '{}' fallback pool.",
-                    databaseName, BaseDbWriter.SYSTEM_DB);
+            wasClosed = dbSource.isClosed();
+            if (wasClosed && instance.get(key) == dbSource) {
+                // A pool that has been shut down can never hand out a usable
+                // connection again; every getConnection() on it throws. Drop it so
+                // the caller's retry can rebuild one instead of failing forever.
+                // Guard on identity so a racing replacement pool is never dropped.
+                closedToClose = dropPoolLocked(key);
+            }
         }
-        if (dbSource.isClosed()) {
-            // A pool that has been shut down can never hand out a usable
-            // connection again; every getConnection() on it throws. Drop it so
-            // the caller's retry can rebuild one instead of failing forever.
-            dropPool(key);
+        if (wasClosed) {
+            if (closedToClose != null) {
+                closeQuietly(closedToClose,
+                        "Error closing the dropped pool '" + key + "'");
+            }
             throw new SQLException(
                     "Connection pool is closed for database: " + databaseName);
         }
@@ -220,25 +245,41 @@ public class HikariDbSource {
      */
     private static void retireIfServerGone(String key) {
         String endpoint = endpointOfKey(key);
-        if (endpoint == null || !liveEndpoints.contains(endpoint)
-                || isReachable(endpoint)) {
+        if (endpoint == null) {
             return;
+        }
+        synchronized (REGISTRY_LOCK) {
+            if (!liveEndpoints.contains(endpoint)) {
+                return;
+            }
+        }
+        if (isReachable(endpoint)) {
+            return;
+        }
+        List<String> retiredKeys = new ArrayList<>();
+        List<HikariDataSource> retiredPools = new ArrayList<>();
+        synchronized (REGISTRY_LOCK) {
+            if (!liveEndpoints.contains(endpoint)) {
+                return;
+            }
+            liveEndpoints.remove(endpoint);
+            deadEndpoints.add(endpoint);
+            for (String pooled : new ArrayList<>(instance.keySet())) {
+                if (endpoint.equals(endpointOfKey(pooled))) {
+                    HikariDataSource pool = dropPoolLocked(pooled);
+                    if (pool != null) {
+                        retiredKeys.add(pooled);
+                        retiredPools.add(pool);
+                    }
+                }
+            }
         }
         log.warn("Retiring connection pools for '{}': the server is no longer "
                 + "reachable. Further requests fail fast until it is "
                 + "registered again.", endpoint);
-        liveEndpoints.remove(endpoint);
-        deadEndpoints.add(endpoint);
-        for (String pooled : new java.util.ArrayList<>(instance.keySet())) {
-            if (endpoint.equals(endpointOfKey(pooled))) {
-                HikariDataSource pool = instance.get(pooled);
-                try {
-                    pool.close();
-                } catch (Exception ce) {
-                    log.warn("Error closing the retired pool '{}'", pooled, ce);
-                }
-                dropPool(pooled);
-            }
+        for (int i = 0; i < retiredPools.size(); i++) {
+            closeQuietly(retiredPools.get(i),
+                    "Error closing the retired pool '" + retiredKeys.get(i) + "'");
         }
     }
 
@@ -250,7 +291,12 @@ public class HikariDbSource {
      */
     private static boolean isRetired(String key) {
         String endpoint = endpointOfKey(key);
-        return endpoint != null && deadEndpoints.contains(endpoint);
+        if (endpoint == null) {
+            return false;
+        }
+        synchronized (REGISTRY_LOCK) {
+            return deadEndpoints.contains(endpoint);
+        }
     }
 
     /**
@@ -313,7 +359,7 @@ public class HikariDbSource {
      * @param jdbcUrl      the caller's target URL; may be null or unparseable.
      * @return the cache key, or null when nothing is known for this database.
      */
-    private static String resolveKey(String databaseName, String jdbcUrl) {
+    private static String resolveKeyLocked(String databaseName, String jdbcUrl) {
         if (serverEndpoint(jdbcUrl) != null) {
             return poolKey(jdbcUrl, databaseName);
         }
@@ -370,26 +416,34 @@ public class HikariDbSource {
         // most recently resolved to, for the retry path that only gets a name.
         String key = poolKey(
                 dataSource == null ? null : dataSource.getJdbcUrl(), databaseName);
-        currentKey.put(databaseName, key);
-        // Registering a server is the caller's statement that it is expected
-        // to work. That makes it eligible for retirement if it later stops
-        // answering, and clears any previous retirement -- which is how a
-        // restarted container or a failed-back host recovers, and why the
-        // startup retry loop, which re-registers on every attempt, still
-        // waits for a server that has not come up yet.
         String registered = endpointOfKey(key);
-        if (registered != null) {
-            liveEndpoints.add(registered);
-            deadEndpoints.remove(registered);
-        }
+        HikariDataSource displaced;
+        HikariDataSource hikariDataSource;
+        synchronized (REGISTRY_LOCK) {
+            currentKey.put(databaseName, key);
+            // Registering a server is the caller's statement that it is expected
+            // to work. That makes it eligible for retirement if it later stops
+            // answering, and clears any previous retirement -- which is how a
+            // restarted container or a failed-back host recovers, and why the
+            // startup retry loop, which re-registers on every attempt, still
+            // waits for a server that has not come up yet.
+            if (registered != null) {
+                liveEndpoints.add(registered);
+                deadEndpoints.remove(registered);
+            }
 
-        HikariDataSource cached = instance.get(key);
-        if (cached != null && !cached.isClosed()) {
-            return cached;
+            HikariDataSource cached = instance.get(key);
+            if (cached != null && !cached.isClosed()) {
+                return cached;
+            }
+            displaced = cached;
+            hikariDataSource = createConnectionPool(
+                    dataSource, databaseName, config, userName, password);
+            instance.put(key, hikariDataSource);
         }
-        HikariDataSource hikariDataSource = createConnectionPool(
-                dataSource, databaseName, config, userName, password);
-        instance.put(key, hikariDataSource);
+        if (displaced != null) {
+            closeQuietly(displaced, "Error closing replaced pool '" + key + "'");
+        }
         return hikariDataSource;
     }
 
@@ -425,8 +479,27 @@ public class HikariDbSource {
      * @param key the cache key to forget.
      */
     private static void dropPool(String key) {
-        instance.remove(key);
+        HikariDataSource removed;
+        synchronized (REGISTRY_LOCK) {
+            removed = dropPoolLocked(key);
+        }
+        if (removed != null) {
+            closeQuietly(removed, "Error closing dropped pool '" + key + "'");
+        }
+    }
+
+    private static HikariDataSource dropPoolLocked(String key) {
+        HikariDataSource removed = instance.remove(key);
         currentKey.values().removeIf(k -> k.equals(key));
+        return removed;
+    }
+
+    private static void closeQuietly(HikariDataSource pool, String message) {
+        try {
+            pool.close();
+        } catch (Exception e) {
+            log.warn(message, e);
+        }
     }
 
     /**
@@ -530,8 +603,10 @@ public class HikariDbSource {
      * @return the HikariDataSource instance, or null.
      */
     public static HikariDataSource getInstance(String databaseName) {
-        String key = currentKey.get(databaseName);
-        return key == null ? null : instance.get(key);
+        synchronized (REGISTRY_LOCK) {
+            String key = currentKey.get(databaseName);
+            return key == null ? null : instance.get(key);
+        }
     }
 
     /**
@@ -576,7 +651,12 @@ public class HikariDbSource {
         // connections to fall back to localhost:8123.
         poolConfig.setConnectionTimeout(poolConnectionTimeout);
         poolConfig.setMaximumPoolSize(maxPoolSize);
-        // poolConfig.setMinimumIdle(minIdle);
+        if (minIdle >= 0) {
+            poolConfig.setMinimumIdle(minIdle);
+        } else {
+            log.warn("Ignoring negative connection.pool.min.idle={}; "
+                    + "using HikariCP default", minIdle);
+        }
         // poolConfig.setIdleTimeout(2_000L);
         poolConfig.setMaxLifetime(maxLifetime);
         poolConfig.setDataSource(chDataSource);
@@ -601,23 +681,20 @@ public class HikariDbSource {
      * Closes all HikariDataSource instances and clears the pool.
      */
     public static void close() {
-
-        if (instance != null) {
-            for (HikariDataSource hikariDataSource : instance.values()) {
-                try {
-                    hikariDataSource.close();
-                } catch (Exception e) {
-                    e.printStackTrace();
-                }
-            }
+        List<HikariDataSource> toClose;
+        synchronized (REGISTRY_LOCK) {
+            toClose = new ArrayList<>(instance.values());
             instance.clear();
+            // These point at pools that no longer exist.
+            currentKey.clear();
+            // Reachability is a property of the pools just discarded, not of the
+            // next set: a fresh start must not inherit a retirement.
+            liveEndpoints.clear();
+            deadEndpoints.clear();
         }
-        // These point at pools that no longer exist.
-        currentKey.clear();
-        // Reachability is a property of the pools just discarded, not of the
-        // next set: a fresh start must not inherit a retirement.
-        liveEndpoints.clear();
-        deadEndpoints.clear();
+        for (HikariDataSource hikariDataSource : toClose) {
+            closeQuietly(hikariDataSource, "Error closing connection pool");
+        }
     }
 
     /**
@@ -645,14 +722,24 @@ public class HikariDbSource {
      * </p>
      */
     public static void printConnectionInfo() {
-        for (HikariDataSource hikariDataSource : instance.values()) {
+        List<HikariDataSource> snapshot;
+        synchronized (REGISTRY_LOCK) {
+            snapshot = new ArrayList<>(instance.values());
+        }
+        for (HikariDataSource hikariDataSource : snapshot) {
+            if (hikariDataSource == null || hikariDataSource.isClosed()) {
+                continue;
+            }
+            HikariPoolMXBean poolMXBean = hikariDataSource.getHikariPoolMXBean();
+            if (poolMXBean == null) {
+                continue;
+            }
             log.debug("Connection Pool Info: " +
                     hikariDataSource.getPoolName() +
                     " Max Size: " +
                     hikariDataSource.getMaximumPoolSize() +
                     " Active Connections: " +
-                    hikariDataSource.getHikariPoolMXBean()
-                            .getActiveConnections());
+                    poolMXBean.getActiveConnections());
         }
     }
 }
