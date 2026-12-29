@@ -1,6 +1,7 @@
 package com.altinity.clickhouse.debezium.embedded.cdc;
 
 import com.altinity.clickhouse.sink.connector.db.DBMetadata;
+import com.altinity.clickhouse.sink.connector.db.DDLSchemaChangeWaiter;
 import com.clickhouse.logging.Logger;
 import com.clickhouse.logging.LoggerFactory;
 import io.debezium.storage.jdbc.offset.JdbcOffsetBackingStoreConfig;
@@ -13,6 +14,7 @@ import java.sql.PreparedStatement;
 import java.sql.SQLException;
 import java.util.Properties;
 import java.util.UUID;
+import java.util.regex.Pattern;
 
 /**
  * Utility class for managing Debezium offset storage and schema history.
@@ -43,8 +45,64 @@ public class DebeziumOffsetStorage {
      */
     public static final int DEFAULT_RECORD_INSERT_SEQ = 1;
 
+    private static final Pattern SIMPLE_IDENTIFIER =
+            Pattern.compile("[A-Za-z_][A-Za-z0-9_]*");
+    private static final Pattern ALLOWED_IDENTIFIER =
+            Pattern.compile("[A-Za-z0-9_-]+");
+
     private static final Logger log =
             LoggerFactory.getLogger(DebeziumOffsetStorage.class);
+
+    /**
+     * Validates and formats an offset or schema-history table identifier
+     * ({@code table} or {@code database.table}). Segments matching plain ASCII
+     * identifiers are left unquoted; hyphenated or digit-prefixed segments are
+     * wrapped in backticks; anything else fails loudly with
+     * {@link IllegalArgumentException}.
+     */
+    static String formatTableIdentifier(String tableName) {
+        if (tableName == null || tableName.trim().isEmpty()) {
+            throw new IllegalArgumentException(
+                    "Offset or schema-history table name must not be null or empty");
+        }
+        if (tableName.indexOf('\0') >= 0 || tableName.indexOf('\n') >= 0 || tableName.indexOf('\r') >= 0) {
+            throw new IllegalArgumentException(
+                    "Offset or schema-history table name contains illegal control character: " + tableName);
+        }
+        String[] parts = tableName.split("\\.", -1);
+        if (parts.length < 1 || parts.length > 2) {
+            throw new IllegalArgumentException(
+                    "Invalid offset or schema-history table identifier (expected table or db.table): " + tableName);
+        }
+        StringBuilder formatted = new StringBuilder();
+        for (int i = 0; i < parts.length; i++) {
+            String part = parts[i];
+            if (part.isEmpty()) {
+                throw new IllegalArgumentException(
+                        "Invalid offset or schema-history table identifier (empty segment): " + tableName);
+            }
+            if (part.startsWith("`") || part.endsWith("`")) {
+                if (part.length() < 3 || !part.startsWith("`") || !part.endsWith("`")) {
+                    throw new IllegalArgumentException(
+                            "Invalid offset or schema-history table identifier (unbalanced backtick): " + tableName);
+                }
+                part = part.substring(1, part.length() - 1);
+            }
+            if (!ALLOWED_IDENTIFIER.matcher(part).matches()) {
+                throw new IllegalArgumentException(
+                        "Invalid offset or schema-history table identifier segment: " + tableName);
+            }
+            if (i > 0) {
+                formatted.append('.');
+            }
+            if (SIMPLE_IDENTIFIER.matcher(part).matches()) {
+                formatted.append(part);
+            } else {
+                formatted.append('`').append(part).append('`');
+            }
+        }
+        return formatted.toString();
+    }
 
     /**
      * Generates an offset key based on the provided properties.
@@ -88,10 +146,11 @@ public class DebeziumOffsetStorage {
                 JdbcOffsetBackingStoreConfig.OFFSET_STORAGE_PREFIX +
                         JdbcOffsetBackingStoreConfig.PROP_TABLE_NAME.name());
 
-        String query = String.format(
-                "delete from %s where offset_key='%s'", tableName, offsetKey);
+        // DESTRUCTIVE: deletes offset rows for a single connector key only;
+        // tableName is validated by formatTableIdentifier and offsetKey is bound via PreparedStatement.
+        String query = "delete from " + formatTableIdentifier(tableName) + " where offset_key=?";
         DBMetadata dbMetadata = new DBMetadata(props);
-        dbMetadata.executeSystemQueryOrThrow(connection, query);
+        dbMetadata.executeSystemQueryOrThrow(connection, query, offsetKey);
     }
 
     /**
@@ -112,13 +171,13 @@ public class DebeziumOffsetStorage {
                                          Connection connection, Properties props)
             throws SQLException {
 
-        String query = String.format(
-                "delete from `%s` where JSONExtractRaw(JSONExtractRaw(history_data,"
-                        + "'source'), 'server')='%s'",
-                tableName, offsetKey);
+        // DESTRUCTIVE: deletes schema-history rows matching one source server key only;
+        // tableName is validated by formatTableIdentifier and offsetKey is bound via PreparedStatement.
+        String query = "delete from " + formatTableIdentifier(tableName)
+                + " where JSONExtractRaw(JSONExtractRaw(history_data,'source'), 'server')=?";
         log.info("Deleting schema history table query: " + query);
         DBMetadata dbMetadata = new DBMetadata(props);
-        dbMetadata.executeSystemQueryOrThrow(connection, query);
+        dbMetadata.executeSystemQueryOrThrow(connection, query, offsetKey);
     }
 
     /**
@@ -142,8 +201,8 @@ public class DebeziumOffsetStorage {
         // Epoch seconds, not the column's text: record_insert_ts is a zone-less DateTime, so its text is wall-clock
         // digits in the server zone. toUnixTimestamp returns the instant, whatever zone the connector's JVM runs in
         // (Spec 07.03 section 3.1.10).
-        String query = String.format(
-                "select toUnixTimestamp(max(record_insert_ts)) from %s", tableName);
+        String query = "select toUnixTimestamp(max(record_insert_ts)) from "
+                + formatTableIdentifier(tableName);
         DBMetadata dbMetadata = new DBMetadata(props);
         return dbMetadata.executeSystemQuery(connection, query);
     }
@@ -160,8 +219,23 @@ public class DebeziumOffsetStorage {
                                                 Connection connection)
             throws SQLException {
 
+        String query = offsetValueQueryTemplate(props);
         DBMetadata dbMetadata = new DBMetadata(props);
-        return dbMetadata.executeSystemQuery(connection, offsetValueQuery(props));
+        return dbMetadata.executeSystemQuery(connection, query, getOffsetKey(props));
+    }
+
+    /**
+     * The parameterized SQL template that reads the newest stored offset row
+     * for this connector (spec 09.03 §3.2).
+     */
+    String offsetValueQueryTemplate(Properties props) {
+        String tableName = props.getProperty(
+                JdbcOffsetBackingStoreConfig.OFFSET_STORAGE_PREFIX +
+                        JdbcOffsetBackingStoreConfig.PROP_TABLE_NAME.name());
+        return "select offset_val from " + formatTableIdentifier(tableName)
+                + (isKeeperMapOffsetTable(props) ? "" : " FINAL")
+                + " where offset_key=?"
+                + " order by record_insert_ts desc, record_insert_seq desc limit 1";
     }
 
     /**
@@ -182,14 +256,10 @@ public class DebeziumOffsetStorage {
      * @return the query text.
      */
     String offsetValueQuery(Properties props) {
-        String tableName = props.getProperty(
-                JdbcOffsetBackingStoreConfig.OFFSET_STORAGE_PREFIX +
-                        JdbcOffsetBackingStoreConfig.PROP_TABLE_NAME.name());
         String offsetKey = getOffsetKey(props);
-        return String.format(
-                "select offset_val from %s%s where offset_key='%s' "
-                        + "order by record_insert_ts desc, record_insert_seq desc limit 1",
-                tableName, isKeeperMapOffsetTable(props) ? "" : " FINAL", offsetKey);
+        return offsetValueQueryTemplate(props).replace(
+                "where offset_key=?",
+                "where offset_key='" + DDLSchemaChangeWaiter.escapeSqlLiteral(offsetKey) + "'");
     }
 
     /**
@@ -408,7 +478,8 @@ public class DebeziumOffsetStorage {
             throws SQLException {
 
         String insertQuery = String.format(
-                JdbcOffsetBackingStoreConfig.DEFAULT_TABLE_INSERT, tableName);
+                JdbcOffsetBackingStoreConfig.DEFAULT_TABLE_INSERT,
+                formatTableIdentifier(tableName));
         // Use a deterministic UUID derived from the offsetKey so that all
         // updates for the same connector produce the same `id` value.
         // This allows ReplacingMergeTree (ORDER BY id) to collapse

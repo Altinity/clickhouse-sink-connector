@@ -1341,7 +1341,16 @@ public class DBMetadata {
             java.util.regex.Pattern.compile("^[^:]{0,64}?\\bCode:\\s*(\\d+)");
 
     public String executeSystemQuery(Connection conn, String sql) throws SQLException {
-        return executeSystemQuery(conn, sql, false);
+        return executeSystemQuery(conn, sql, false, (String[]) null);
+    }
+
+    /**
+     * Executes a parameterized statement using the class's shared retry policy.
+     * Parameters are bound as strings via {@link PreparedStatement#setString} on
+     * every attempt.
+     */
+    public String executeSystemQuery(Connection conn, String sql, String... params) throws SQLException {
+        return executeSystemQuery(conn, sql, false, params);
     }
 
     /**
@@ -1367,7 +1376,15 @@ public class DBMetadata {
      *         one. The last driver failure is the cause.
      */
     public String executeSystemQueryOrThrow(Connection conn, String sql) throws SQLException {
-        return executeSystemQuery(conn, sql, true);
+        return executeSystemQuery(conn, sql, true, (String[]) null);
+    }
+
+    /**
+     * Strict form of {@link #executeSystemQuery(Connection, String, String...)}:
+     * binds {@code params} on every attempt and throws if all attempts fail.
+     */
+    public String executeSystemQueryOrThrow(Connection conn, String sql, String... params) throws SQLException {
+        return executeSystemQuery(conn, sql, true, params);
     }
 
     /**
@@ -1378,12 +1395,15 @@ public class DBMetadata {
      * @param throwOnExhaustion whether a retry-exhausted failure is thrown
      *                          (strict) or swallowed (the historical
      *                          behaviour of {@link #executeSystemQuery}).
+     * @param params            optional string parameters bound via
+     *                          {@link PreparedStatement#setString} on each attempt.
      * @return the first column of the first row, or null.
      * @throws SQLException when the statement failed and the caller asked to
      *         hear about it.
      */
     private String executeSystemQuery(Connection conn, String sql,
-                                      boolean throwOnExhaustion) throws SQLException {
+                                      boolean throwOnExhaustion,
+                                      String... params) throws SQLException {
         // A budget of zero (or below) means "do not retry", never "never
         // execute": a strict caller whose next step depends on whether the
         // statement ran must still make one attempt, or every CREATE, ALTER
@@ -1409,6 +1429,11 @@ public class DBMetadata {
                                     + sql);
                 }
                 PreparedStatement ps = conn.prepareStatement(sql);
+                if (params != null) {
+                    for (int i = 0; i < params.length; i++) {
+                        ps.setString(i + 1, params[i]);
+                    }
+                }
                 // Use execute() so DDL/DML statements (e.g. CREATE DATABASE, CREATE TABLE,
                 // INSERT, SYSTEM ...) that do not produce a ResultSet are supported by
                 // strict JDBC drivers (clickhouse-jdbc >= 0.9.x, which rejects executeQuery()
