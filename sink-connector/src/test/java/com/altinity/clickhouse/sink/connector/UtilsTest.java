@@ -2,6 +2,7 @@ package com.altinity.clickhouse.sink.connector;
 
 import com.altinity.clickhouse.sink.connector.common.Utils;
 import org.junit.Assert;
+import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
 import java.util.HashMap;
@@ -21,6 +22,39 @@ public class UtilsTest {
 
         Assert.assertEquals(result, expectedHashMap);
 
+    }
+
+    @Test
+    public void testParseTopicToTableMapWithDotsAndSpecialChars() throws Exception {
+        // Kafka allows [a-zA-Z0-9._-]; verify multi-dot, hyphenated, underscored, and non-delimiter chars
+        // are preserved verbatim as topic keys.
+        String topicsToTable =
+                "prod.us-east.db_1.orders_v2:orders_v2, "
+                        + "srv-1.app.item$1:item_1, "
+                        + "a.b.c.d:table_d";
+
+        Map<String, String> result = Utils.parseTopicToTableMap(topicsToTable);
+
+        Map<String, String> expectedHashMap = new HashMap<String, String>();
+        expectedHashMap.put("prod.us-east.db_1.orders_v2", "orders_v2");
+        expectedHashMap.put("srv-1.app.item$1", "item_1");
+        expectedHashMap.put("a.b.c.d", "table_d");
+
+        Assert.assertEquals(expectedHashMap, result);
+    }
+
+    @Test
+    public void testParseTopicToTableMapRejectsMalformedAndDuplicates() throws Exception {
+        Assert.assertNull(Utils.parseTopicToTableMap("cluster1.topic1"));
+        Assert.assertNull(Utils.parseTopicToTableMap("cluster1.topic1:"));
+        Assert.assertNull(Utils.parseTopicToTableMap(":table1"));
+        Assert.assertNull(Utils.parseTopicToTableMap("cluster1:topic1:table1"));
+        Assert.assertNull(Utils.parseTopicToTableMap("   "));
+
+        Assertions.assertThrows(Exception.class, () ->
+                Utils.parseTopicToTableMap("cluster1.topic1:table1, cluster1.topic1:table2"));
+        Assertions.assertThrows(Exception.class, () ->
+                Utils.parseTopicToTableMap("cluster1.topic1:table1, cluster2.topic2:table1"));
     }
 
     @Test
