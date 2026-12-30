@@ -193,7 +193,11 @@ public enum ClickHouseSinkConnectorConfigVariables {
      * Used to differentiate when multiple sink-connectors write to the
      * same ClickHouse instance.  Empty string (default) disables this feature.
      */
-    CLICKHOUSE_COMMON_DATABASE_PREFIX("clickhouse.common.database.prefix");
+    CLICKHOUSE_COMMON_DATABASE_PREFIX("clickhouse.common.database.prefix"),
+
+    // When true, replicated DROP/TRUNCATE statements and CDC TRUNCATE events are
+    // skipped and logged at ERROR (ClickHouse keeps rows MySQL truncated until resynced).
+    DISABLE_DROP_TRUNCATE("disable.drop.truncate");
 
 
 

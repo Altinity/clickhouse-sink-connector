@@ -11,12 +11,20 @@ import org.apache.commons.lang3.tuple.MutablePair;
 import org.apache.kafka.connect.data.Schema;
 import org.apache.kafka.connect.data.SchemaBuilder;
 import org.apache.kafka.connect.data.Struct;
+import org.apache.logging.log4j.Level;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.core.LogEvent;
+import org.apache.logging.log4j.core.Logger;
+import org.apache.logging.log4j.core.appender.AbstractAppender;
+import org.apache.logging.log4j.core.config.Configurator;
+import org.apache.logging.log4j.core.config.Property;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
 import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -50,6 +58,54 @@ public class PreparedStatementExecutorTruncateTest {
 
     private static final String SOURCE_DB = "db1";
     private static final String TARGET_DB = "db1_replica";
+    /** Raw key, so the pre-fix config (which does not define it yet) still compiles and fails behaviourally. */
+    private static final String DISABLE_DROP_TRUNCATE = "disable.drop.truncate";
+
+    /** Collects the executor's ERROR lines and restores the logger on close. */
+    private static final class ExecutorLogCapture extends AbstractAppender implements AutoCloseable {
+        private final List<LogEvent> events = Collections.synchronizedList(new ArrayList<>());
+        private final Logger logger;
+        private final Level savedLevel;
+
+        ExecutorLogCapture() {
+            super("capture-truncate-skip-log", null, null, true, Property.EMPTY_ARRAY);
+            this.logger = (Logger) LogManager.getLogger(PreparedStatementExecutor.class);
+            this.savedLevel = logger.getLevel();
+            start();
+            logger.addAppender(this);
+            Configurator.setLevel(logger.getName(), Level.ERROR);
+        }
+
+        @Override
+        public void append(LogEvent event) {
+            events.add(event.toImmutable());
+        }
+
+        List<LogEvent> errors() {
+            List<LogEvent> out = new ArrayList<>();
+            for (LogEvent e : events) {
+                if (e.getLevel().isMoreSpecificThan(Level.WARN)) {
+                    out.add(e);
+                }
+            }
+            return out;
+        }
+
+        List<String> errorMessages() {
+            List<String> out = new ArrayList<>();
+            for (LogEvent e : errors()) {
+                out.add(e.getMessage().getFormattedMessage());
+            }
+            return out;
+        }
+
+        @Override
+        public void close() {
+            logger.removeAppender(this);
+            stop();
+            Configurator.setLevel(logger.getName(), savedLevel);
+        }
+    }
 
     private static final Schema ROW_SCHEMA = SchemaBuilder.struct()
             .field("id", Schema.INT32_SCHEMA)
@@ -62,8 +118,13 @@ public class PreparedStatementExecutorTruncateTest {
     }
 
     private static ClickHouseSinkConnectorConfig config() {
+        return config(new HashMap<>());
+    }
+
+    private static ClickHouseSinkConnectorConfig config(Map<String, String> overrides) {
         Map<String, String> props = new HashMap<>();
         props.put(ClickHouseSinkConnectorConfigVariables.CONNECTION_POOL_DISABLE.toString(), "true");
+        props.putAll(overrides);
         return new ClickHouseSinkConnectorConfig(ZoneFixtures.withZones(props));
     }
 
@@ -91,7 +152,11 @@ public class PreparedStatementExecutorTruncateTest {
     /** Groups {@code records} for {@code table} and executes them against {@code jdbc}. */
     private static boolean run(String table, List<ClickHouseStruct> records, RecordingJdbc jdbc)
             throws Exception {
-        ClickHouseSinkConnectorConfig config = config();
+        return run(table, records, jdbc, config());
+    }
+
+    private static boolean run(String table, List<ClickHouseStruct> records, RecordingJdbc jdbc,
+                               ClickHouseSinkConnectorConfig config) throws Exception {
         List<Map<MutablePair<String, Map<String, Integer>>, List<ClickHouseStruct>>> segments =
                 new ArrayList<>();
         new GroupInsertQueryWithBatchRecords().groupQueryWithRecords(
@@ -309,5 +374,162 @@ public class PreparedStatementExecutorTruncateTest {
         assertEquals(Arrays.asList("INSERT(1)", "FLUSH"), trace(attempt2),
                 "the retry sends only the still-unapplied insert, never the TRUNCATE again");
         assertTrue(records.get(1).isAppliedToClickHouse(), "the insert is now marked applied too");
+    }
+
+    // ---- disable.drop.truncate on the CDC row path (Spec 04.05 section 3.3) ----
+
+    @Test
+    @DisplayName("disable.drop.truncate=true skips the replicated TRUNCATE on the CDC row path and logs ERROR")
+    public void truncateEventIsSkippedWhenDisableDropTruncateIsTrue() throws Exception {
+        Map<String, String> overrides = new HashMap<>();
+        overrides.put(DISABLE_DROP_TRUNCATE, "true");
+        ClickHouseSinkConnectorConfig config = config(overrides);
+        RecordingJdbc jdbc = new RecordingJdbc();
+        List<ClickHouseStruct> records = new ArrayList<>(Arrays.asList(
+                insert(1, 1), truncateEvent(2), insert(2, 3)));
+
+        boolean result;
+        List<String> errors;
+        try (ExecutorLogCapture logs = new ExecutorLogCapture()) {
+            result = run("orders", records, jdbc, config);
+            errors = logs.errorMessages();
+        }
+
+        assertTrue(result, "the batch is still written: the rows around the skipped truncation are kept");
+        // DESTRUCTIVE: expected-trace text over a recording JDBC proxy; no TRUNCATE statement is executed anywhere.
+        assertEquals(Arrays.asList("INSERT(1)", "FLUSH", "INSERT(2)", "FLUSH"), trace(jdbc),
+                "the truncate is skipped, so only the rows around it are staged: " + jdbc.events);
+        assertEquals(0, jdbc.ofKind(RecordingJdbc.EXECUTE).size(),
+                "no TRUNCATE statement reaches ClickHouse: " + jdbc.events);
+        assertTrue(records.get(1).isAppliedToClickHouse(),
+                "the skipped truncate is marked applied so a batch retry does not re-log or re-skip it");
+
+        assertTrue(errors.stream().anyMatch(m -> m.contains(DISABLE_DROP_TRUNCATE + "=true")),
+                "an ERROR names the setting: " + errors);
+        assertTrue(errors.stream().anyMatch(m -> m.contains("orders")),
+                "an ERROR names the table (database.table): " + errors);
+        // DESTRUCTIVE: message text only; asserts a field is named when the event carries binlog coordinates.
+        assertTrue(errors.stream().anyMatch(m -> m.contains("Binlog position: not available")),
+                "an ERROR says the binlog position is not available when the event carries none: " + errors);
+    }
+
+    @Test
+    @DisplayName("disable.drop.truncate=true logs the binlog file:pos when the truncate event carries one")
+    public void skippedTruncateLogsBinlogPositionWhenPresent() throws Exception {
+        Map<String, String> overrides = new HashMap<>();
+        overrides.put(DISABLE_DROP_TRUNCATE, "true");
+        ClickHouseSinkConnectorConfig config = config(overrides);
+        RecordingJdbc jdbc = new RecordingJdbc();
+        ClickHouseStruct truncate = truncateEvent(2);
+        truncate.setFile("mysql-bin.000042");
+        truncate.setPos(4096L);
+
+        List<String> errors;
+        try (ExecutorLogCapture logs = new ExecutorLogCapture()) {
+            run("orders", new ArrayList<>(Arrays.asList(insert(1, 1), truncate)), jdbc, config);
+            errors = logs.errorMessages();
+        }
+
+        assertTrue(errors.stream().anyMatch(m -> m.contains("mysql-bin.000042:4096")),
+                "an ERROR names the binlog position file:pos: " + errors);
+    }
+
+    @Test
+    @DisplayName("disable.drop.truncate=false still applies the replicated TRUNCATE at its binlog position")
+    public void truncateIsStillAppliedWhenDisableDropTruncateIsFalse() throws Exception {
+        Map<String, String> overrides = new HashMap<>();
+        overrides.put(DISABLE_DROP_TRUNCATE, "false");
+        RecordingJdbc jdbc = new RecordingJdbc();
+
+        boolean result = run("orders", new ArrayList<>(Arrays.asList(
+                insert(1, 1), truncateEvent(2), insert(2, 3))), jdbc, config(overrides));
+
+        assertTrue(result, "the batch is written");
+        // DESTRUCTIVE: expected-trace text over a recording JDBC proxy; asserts the TRUNCATE runs as before.
+        assertEquals(Arrays.asList(
+                        "INSERT(1)", "FLUSH",
+                        "EXECUTE TRUNCATE TABLE `" + TARGET_DB + "`.`orders`",
+                        "INSERT(2)", "FLUSH"),
+                trace(jdbc), "with the flag off the replicated truncate is applied at its position: " + jdbc.events);
+    }
+
+    @Test
+    @DisplayName("An unset disable.drop.truncate defaults to false and applies the replicated TRUNCATE")
+    public void unsetDisableDropTruncateDefaultsToFalseAndAppliesTruncate() throws Exception {
+        RecordingJdbc jdbc = new RecordingJdbc();
+
+        boolean result = run("orders", new ArrayList<>(Arrays.asList(insert(1, 1), truncateEvent(2))), jdbc);
+
+        assertTrue(result, "the batch is written");
+        List<RecordingJdbc.Event> executed = jdbc.ofKind(RecordingJdbc.EXECUTE);
+        assertEquals(1, executed.size(), "the replicated truncate runs by default: " + jdbc.events);
+        // DESTRUCTIVE: expected statement text over a recording JDBC proxy; nothing executes against a database.
+        assertEquals("TRUNCATE TABLE `" + TARGET_DB + "`.`orders`", executed.get(0).sql);
+    }
+
+    @Test
+    @DisplayName("disable.drop.truncate defaults to false in ClickHouseSinkConnectorConfig and honours an override")
+    public void configDefinesDisableDropTruncateWithFalseDefault() {
+        assertFalse(config().getBoolean(DISABLE_DROP_TRUNCATE),
+                "the connector config defaults disable.drop.truncate to false");
+        Map<String, String> overrides = new HashMap<>();
+        overrides.put(DISABLE_DROP_TRUNCATE, "true");
+        assertTrue(config(overrides).getBoolean(DISABLE_DROP_TRUNCATE),
+                "the connector config honours disable.drop.truncate=true");
+    }
+
+    @Test
+    @DisplayName("History mode: disable.drop.truncate=true skips the bulk close too, matching the DDL path")
+    public void disableDropTruncateSkipsTheHistoryBulkCloseLikeTheDdlPath() throws Exception {
+        Map<String, String> overrides = new HashMap<>();
+        overrides.put(DISABLE_DROP_TRUNCATE, "true");
+        overrides.put(ClickHouseSinkConnectorConfigVariables.REPLICATION_HISTORY_ENABLE.toString(), "true");
+        ClickHouseSinkConnectorConfig config = config(overrides);
+        RecordingJdbc jdbc = new RecordingJdbc();
+        ClickHouseStruct truncate = truncateEvent(2);
+        truncate.setTs_ms(1709290200000L);
+        truncate.setGtid(777L);
+
+        boolean result;
+        List<String> errors;
+        try (ExecutorLogCapture logs = new ExecutorLogCapture()) {
+            result = run("orders", new ArrayList<>(Collections.singletonList(truncate)), jdbc, config);
+            errors = logs.errorMessages();
+        }
+
+        assertTrue(result, "the batch is acknowledged: the skipped truncate is applied as a no-op");
+        assertEquals(0, jdbc.ofKind(RecordingJdbc.PREPARE).size(),
+                "no bulk-close statement is prepared: " + jdbc.events);
+        assertEquals(0, jdbc.ofKind(RecordingJdbc.EXECUTE).size(),
+                "no statement is executed: " + jdbc.events);
+        assertTrue(truncate.isAppliedToClickHouse(), "the skipped event is marked applied");
+        assertTrue(errors.stream().anyMatch(m -> m.contains(DISABLE_DROP_TRUNCATE + "=true")),
+                "the skip is logged at ERROR: " + errors);
+    }
+
+    @Test
+    @DisplayName("History mode: with disable.drop.truncate off the INSERT-only bulk close still runs")
+    public void historyBulkCloseStillRunsWhenDisableDropTruncateIsOff() throws Exception {
+        Map<String, String> overrides = new HashMap<>();
+        overrides.put(DISABLE_DROP_TRUNCATE, "false");
+        overrides.put(ClickHouseSinkConnectorConfigVariables.REPLICATION_HISTORY_ENABLE.toString(), "true");
+        ClickHouseSinkConnectorConfig config = config(overrides);
+        RecordingJdbc jdbc = new RecordingJdbc();
+        ClickHouseStruct truncate = truncateEvent(2);
+        truncate.setTs_ms(1709290200000L);
+        truncate.setGtid(777L);
+
+        boolean result = run("orders", new ArrayList<>(Collections.singletonList(truncate)), jdbc, config);
+
+        assertTrue(result, "the batch is written");
+        assertEquals(1, jdbc.ofKind(RecordingJdbc.PREPARE).size(),
+                "the history bulk close prepares one INSERT-only statement: " + jdbc.events);
+        String sql = jdbc.ofKind(RecordingJdbc.PREPARE).get(0).sql;
+        assertTrue(sql.startsWith("INSERT INTO `" + TARGET_DB + "`.`orders`"),
+                "the bulk close only INSERTs: " + sql);
+        assertTrue(sql.contains("UNION ALL"), "the SCD2 bulk close shape: " + sql);
+        assertTrue(jdbc.ofKind(RecordingJdbc.EXECUTE).isEmpty(),
+                "nothing is truncated; the history bulk close inserts only: " + jdbc.events);
+        assertTrue(truncate.isAppliedToClickHouse(), "the bulk close is marked applied");
     }
 }
