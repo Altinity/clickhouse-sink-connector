@@ -16,7 +16,6 @@ import org.apache.logging.log4j.Logger;
 import java.sql.*;
 import java.time.ZoneId;
 import java.util.*;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Supplier;
 
 import static com.altinity.clickhouse.sink.connector.db.batch.CdcOperation.getCdcSectionBasedOnOperation;
@@ -329,7 +328,7 @@ public class PreparedStatementExecutor {
                                              Connection conn, String tableName, Map<String, String> columnToDataTypeMap,
                                              DBMetadata.TABLE_ENGINE engine) throws Exception {
 
-        AtomicBoolean result = new AtomicBoolean(false);
+        boolean result = false;
         long maxRecordsInBatch = config.getLong(ClickHouseSinkConnectorConfigVariables.BUFFER_MAX_RECORDS.toString());
         // Chunks close on rows OR on estimated bytes (spec 03.06 section 3.1):
         // the driver renders a whole chunk as SQL text in memory before it is
@@ -341,9 +340,8 @@ public class PreparedStatementExecutor {
         // costs disk, not an OutOfMemoryError and a crash loop (FM-03.06-5).
         long spillThreshold = config.getLong(ClickHouseSinkConnectorConfigVariables.INSERT_SPILL_THRESHOLD_BYTES.toString());
         String spillDirectory = config.getString(ClickHouseSinkConnectorConfigVariables.INSERT_SPILL_DIRECTORY.toString());
-        List<ClickHouseStruct> failedRecords = new ArrayList<>();
 
-        BatchChunker.chunk(entry.getValue(), maxRecordsInBatch, maxBytesInBatch).forEach(batch -> {
+        for (List<ClickHouseStruct> batch : BatchChunker.chunk(entry.getValue(), maxRecordsInBatch, maxBytesInBatch)) {
 
             String databaseName = null;
 
@@ -575,19 +573,19 @@ public class PreparedStatementExecutor {
                         + (SpillingInsertStatement.isSpilling(ps) ? " (sent from a spill file)" : "")
                         + " Database: "
                         + databaseName + " Table: " + tableName);
-                result.set(true);
+                result = true;
 
             } catch (Exception e) {
+                result = false;
                 Metrics.updateErrorCounters(topicName, entry.getValue().size());
                 log.error(String.format("******* ERROR inserting Batch Database(%s), Table(%s) *****************",
                         databaseName, tableName), e);
-                failedRecords.addAll(batch);
                 throw new RuntimeException(e);
             }
 
-        });
+        }
 
-        return result.get();
+        return result;
     }
 
     /**
