@@ -51,9 +51,11 @@ public class TopicToTableValidator implements ConfigDef.Validator {
                 throw new ConfigException(name, value,
                         "Format: <topic-1>:<table-1>,<topic-2>:<table-2>,...");
             }
+        } catch (ConfigException e) {
+            throw e;
         } catch (Exception e) {
-            // Log the stack trace if an error occurs during validation
-            e.printStackTrace();
+            throw new ConfigException(name, value,
+                    "Format: <topic-1>:<table-1>,<topic-2>:<table-2>,... (" + e.getMessage() + ")");
         }
     }
 
