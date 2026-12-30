@@ -28,8 +28,11 @@ import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
@@ -140,6 +143,13 @@ public class ClickHouseBatchRunnable implements Runnable {
      * Map of topic names to table names.
      */
     private final Map<String, String> topic2TableMap;
+
+    /**
+     * Topic names explicitly configured via clickhouse.topic2table.map at
+     * construction time. Kept separate because getTableFromTopic() caches
+     * derived names inside topic2TableMap.
+     */
+    private final Set<String> userTopicOverrides;
 
     /**
      * Map of topic name to DbWriter instance.
@@ -286,8 +296,10 @@ public class ClickHouseBatchRunnable implements Runnable {
         this.durablyInsertedOffsets = durablyInsertedOffsets;
         if (topic2TableMap == null) {
             this.topic2TableMap = new HashMap();
+            this.userTopicOverrides = Collections.emptySet();
         } else {
             this.topic2TableMap = topic2TableMap;
+            this.userTopicOverrides = new HashSet<>(topic2TableMap.keySet());
         }
         //this.queryToRecordsMap = new HashMap<>();
         // A ConcurrentHashMap: this task runs on every thread of the batch pool
@@ -1100,16 +1112,24 @@ public class ClickHouseBatchRunnable implements Runnable {
         DbWriter writer = this.topicToDbWriterMap.get(topicName);
         boolean invalidated = false;
         if (writer != null) {
-            if (writer.getCacheInvalidationVersion() == currentVersion) {
+            boolean sameTarget = Objects.equals(databaseName, writer.getDatabaseName())
+                    && Objects.equals(tableName, writer.getTableName());
+            if (sameTarget && writer.getCacheInvalidationVersion() == currentVersion) {
                 return writer;
             }
-            log.info("Invalidating cached DbWriter for {} after DDL (version {} -> {})",
-                    topicName, writer.getCacheInvalidationVersion(), currentVersion);
+            if (sameTarget) {
+                log.info("Invalidating cached DbWriter for {} after DDL (version {} -> {})",
+                        topicName, writer.getCacheInvalidationVersion(), currentVersion);
+            } else {
+                log.info("Replacing cached DbWriter for {} because target changed ({}.{} -> {}.{})",
+                        topicName, writer.getDatabaseName(), writer.getTableName(),
+                        databaseName, tableName);
+            }
             // Conditional remove: only the stale writer is evicted. A worker that
             // rebuilt this topic concurrently has already put a current writer
             // here, and an unconditional remove would evict THAT one.
             this.topicToDbWriterMap.remove(topicName, writer);
-            invalidated = true;
+            invalidated = sameTarget;
         }
         writer = new DbWriter(this.dbCredentials.getHostName(),
                 this.dbCredentials.getPort(), databaseName, tableName,
@@ -1299,19 +1319,65 @@ public class ClickHouseBatchRunnable implements Runnable {
             mergeDurablyInsertedOffsets(records);
             return true;
         }
-        //The user parameter will override the topic mapping to table.
-        String tableName = getTableFromTopic(topicName);
-        // Note: getting records.get(0) is safe as the topic name is same
-        // for all records.
-        ClickHouseStruct firstRecord = records.get(0);
-        String databaseName = resolveDatabaseName(topicName, firstRecord);
-
-        return processBatchRecords(records, topicName, tableName, databaseName, firstRecord);
+        // Explicit user topic-to-table mappings override source metadata;
+        // otherwise prefer source.table so Debezium topic sanitization (e.g.
+        // spaces replaced with underscores) does not target the wrong table.
+        if (records.isEmpty()) {
+            return true;
+        }
+        int runStart = 0;
+        ClickHouseStruct runFirst = records.get(0);
+        String runDb = resolveDatabaseName(topicName, runFirst);
+        String runTable = resolveTableName(topicName, runFirst);
+        for (int i = 1; i <= records.size(); i++) {
+            boolean atEnd = i == records.size();
+            ClickHouseStruct next = atEnd ? null : records.get(i);
+            String nextDb = atEnd ? null : resolveDatabaseName(topicName, next);
+            String nextTable = atEnd ? null : resolveTableName(topicName, next);
+            if (atEnd || !Objects.equals(runDb, nextDb) || !Objects.equals(runTable, nextTable)) {
+                List<ClickHouseStruct> run = (runStart == 0 && atEnd)
+                        ? records
+                        : records.subList(runStart, i);
+                if (run.stream().allMatch(ClickHouseStruct::isAppliedToClickHouse)) {
+                    mergeDurablyInsertedOffsets(run);
+                } else if (!processBatchRecords(run, topicName, runTable, runDb, runFirst)) {
+                    return false;
+                }
+                if (!atEnd) {
+                    runStart = i;
+                    runFirst = next;
+                    runDb = nextDb;
+                    runTable = nextTable;
+                }
+            }
+        }
+        return true;
     }
 
-    private boolean processBatchRecords(List<ClickHouseStruct> records, String topicName,
-                                      String tableName, String databaseName,
-                                      ClickHouseStruct firstRecord) throws Exception {
+    String resolveTableName(String topicName, ClickHouseStruct firstRecord) {
+        if (this.userTopicOverrides.contains(topicName)) {
+            return this.topic2TableMap.get(topicName);
+        }
+        String sourceTable = firstRecord != null ? firstRecord.getTable() : null;
+        if (sourceTable != null && !sourceTable.isEmpty()) {
+            boolean schemaPrefix = this.config != null &&
+                    this.config.getBoolean(
+                            ClickHouseSinkConnectorConfigVariables
+                                    .CLICKHOUSE_TABLE_SCHEMA_PREFIX.toString());
+            String schemaTemplate = this.config != null
+                    ? this.config.getString(
+                            ClickHouseSinkConnectorConfigVariables
+                                    .CLICKHOUSE_COMMON_SCHEMA_TEMPLATE.toString())
+                    : null;
+            return Utils.getTableNameForSchemaPrefix(
+                    sourceTable, topicName, schemaPrefix, schemaTemplate);
+        }
+        return getTableFromTopic(topicName);
+    }
+
+    boolean processBatchRecords(List<ClickHouseStruct> records, String topicName,
+                                String tableName, String databaseName,
+                                ClickHouseStruct firstRecord) throws Exception {
         boolean result = false;
 
         Connection databaseConn = getClickHouseConnection(databaseName);

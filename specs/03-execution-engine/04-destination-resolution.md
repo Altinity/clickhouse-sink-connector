@@ -9,7 +9,9 @@ Specifies the transformation pipeline resolving raw MySQL source database and ta
 - **Primary Sources**:
   - `sink-connector/src/main/java/com/altinity/clickhouse/sink/connector/executor/ClickHouseBatchRunnable.java`
   - `sink-connector/src/main/java/com/altinity/clickhouse/sink/connector/executor/ClickHouseBatchWriter.java`
-- **Method**: `getDbWriterForTable()`
+  - `sink-connector/src/main/java/com/altinity/clickhouse/sink/connector/model/ClickHouseStruct.java`
+  - `sink-connector/src/main/java/com/altinity/clickhouse/sink/connector/model/SinkRecordColumns.java`
+- **Methods**: `getDbWriterForTable()`, `resolveTableName()`, `processRecordsByTopic()`
 
 ---
 
@@ -47,6 +49,18 @@ $$\text{tableKey} = D_{\text{final}} + "." + T_{\text{final}}$$
 ### 3.2 Every statement names $D_{\text{final}}$
 The `PreparedStatementExecutor` is constructed with the writer's resolved database (`DbWriter.getDatabaseName()` $= D_{\text{final}}$) and every statement it issues names that database. In particular the ``TRUNCATE TABLE `db`.`table` `` issued for a replicated TRUNCATE event (spec 04.05 §3.2) uses the executor's database, never the source database the record carries (`ClickHouseStruct.getDatabase()` $= D_{\text{src}}$): under `clickhouse.database.override.map` the two differ and the source name is not the table's database at all.
 
+### 3.3 Target Table Resolution Preserves `source.table`
+Debezium sanitizes characters such as spaces to underscores in Kafka topic names, so deriving the target table solely from the topic name can misroute a spaced table (for example `order items` -> `order_items`) and collide with a distinct table sharing the same sanitized topic.
+
+- `ClickHouseStruct` extracts `source.table` (`SinkRecordColumns.TABLE`) when present, non-null, and a `String`.
+- Both `ClickHouseBatchRunnable` and `ClickHouseBatchWriter` record explicit `clickhouse.topic2table.map` keys at construction time in `userTopicOverrides`, separately from derived entries cached inside `topic2TableMap` by `getTableFromTopic()`.
+- `resolveTableName(topicName, firstRecord)` applies the precedence order:
+  1. Explicit `clickhouse.topic2table.map` entry (`userTopicOverrides.contains(topicName)`).
+  2. Non-empty `firstRecord.getTable()`, passed through `Utils.getTableNameForSchemaPrefix(sourceTable, topicName, schemaPrefix, schemaTemplate)` so `clickhouse.table.schema.prefix` and `clickhouse.common.schema.template` apply consistently.
+  3. Topic-derived fallback via `getTableFromTopic(topicName)`.
+- `processRecordsByTopic(topicName, records)` splits a topic batch into contiguous `(resolveDatabaseName, resolveTableName)` runs, skips runs whose records all carry `isAppliedToClickHouse=true` (merging their durable offsets in `ClickHouseBatchRunnable`), and returns `false` on the first failing run so offsets never advance past unwritten rows.
+- `getDbWriterForTable()` only reuses a cached `DbWriter` when both `databaseName` and `tableName` match the cached writer's target alongside `cacheInvalidationVersion`. Replacing a writer for a different target sets `invalidated = false` (`sameTarget`).
+
 ---
 
 ## 4. Invariants Preserved
@@ -57,6 +71,7 @@ The `PreparedStatementExecutor` is constructed with the writer's resolved databa
 ## 5. Verification Criteria
 - `ClickHouseBatchWriterDatabaseResolutionTest`: Validates that overrides, prefixes, and suffixes produce identical outputs in both writers.
 - `PreparedStatementExecutorTruncateTest.truncateTargetsTheExecutorDatabaseNotTheSourceDatabase()` — §3.2: the replicated TRUNCATE names the executor's target database.
+- `ClickHouseTableNameResolutionTest`: Validates §3.3 — `source.table` extraction (including spaces, null, and missing field), precedence over topic-derived cache entries, `clickhouse.table.schema.prefix` / `clickhouse.common.schema.template` handling, explicit `clickhouse.topic2table.map` override, contiguous-run splitting with stop-on-first-failure, and `getDbWriterForTable()` target-pair cache checks.
 
 ---
 

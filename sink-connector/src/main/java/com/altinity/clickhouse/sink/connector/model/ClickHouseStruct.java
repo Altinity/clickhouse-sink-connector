@@ -176,6 +176,13 @@ public class ClickHouseStruct {
     private String database;
 
     /**
+     * Name of the source table the record belongs to.
+     */
+    @Getter
+    @Setter
+    private String table;
+
+    /**
      * Sequence number for the record, if applicable.
      */
     @Getter
@@ -637,6 +644,11 @@ public class ClickHouseStruct {
                     && source.get(DATABASE) != null
                     && source.get(DATABASE) instanceof String) {
                 this.setDatabase((String) source.get(DATABASE));
+            }
+            if (fieldNames.contains(TABLE)
+                    && source.get(TABLE) != null
+                    && source.get(TABLE) instanceof String) {
+                this.setTable((String) source.get(TABLE));
             }
         } catch (Exception e) {
             log.error("setAdditionalMetadata exception", e);
