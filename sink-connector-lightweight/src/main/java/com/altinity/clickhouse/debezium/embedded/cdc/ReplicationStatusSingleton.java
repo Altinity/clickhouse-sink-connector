@@ -21,7 +21,7 @@ public class ReplicationStatusSingleton {
     /**
      * The ReplicationStatus object that holds the replication state.
      */
-    private ReplicationStatus status;
+    private volatile ReplicationStatus status;
 
     /**
      * Private constructor to prevent instantiation from outside the class.
@@ -41,7 +41,7 @@ public class ReplicationStatusSingleton {
      *
      * @return the singleton instance of ReplicationStatusSingleton.
      */
-    public static ReplicationStatusSingleton getInstance() {
+    public static synchronized ReplicationStatusSingleton getInstance() {
 
         if (instance == null) {
             instance = new ReplicationStatusSingleton();

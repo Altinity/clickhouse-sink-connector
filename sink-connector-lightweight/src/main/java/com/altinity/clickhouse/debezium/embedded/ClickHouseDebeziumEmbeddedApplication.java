@@ -384,6 +384,12 @@ public class ClickHouseDebeziumEmbeddedApplication {
                                     .RESTART_EVENT_LOOP_TIMEOUT_PERIOD
                     )
             );
+            if (restartEventLoopTimeout <= 0) {
+                log.warn("Ignoring non-positive restart.event.loop.timeout.period.secs: "
+                        + restartEventLoopTimeout);
+                return;
+            }
+            long timeoutMillis = Math.multiplyExact(restartEventLoopTimeout, 1000L);
 
             monitoringTimerTask = new TimerTask() {
                 @Override
@@ -402,22 +408,26 @@ public class ClickHouseDebeziumEmbeddedApplication {
                         if (lastRecordTimestamp == -1) {
                             DebeziumJdbcStorageOperations ops =
                                     new DebeziumJdbcStorageOperations();
-                            Connection conn = getDatabaseConnection(props);
-                            long storedOffsetsInTable =
-                                    ops.getLatestRecordTimestamp(
-                                            conn, props
-                                    );
-                            conn.close();
+                            long storedOffsetsInTable;
+                            try (Connection conn = getDatabaseConnection(props)) {
+                                storedOffsetsInTable =
+                                        ops.getLatestRecordTimestamp(
+                                                conn, props
+                                        );
+                            }
                             lastRecordTimestamp = effectiveLastRecordTimestamp(
                                     lastRecordTimestamp, storedOffsetsInTable);
                         }
-                        long deltaInSecs = (System.currentTimeMillis()
-                                - lastRecordTimestamp) / 1000;
+                        long nowMs = System.currentTimeMillis();
+                        long deltaInSecs = lastRecordTimestamp <= 0
+                                ? -1L
+                                : (nowMs - lastRecordTimestamp) / 1000;
                         log.info("Last Record Timestamp: "
                                 + lastRecordTimestamp + " Delta: "
                                 + deltaInSecs + " Restart Event Loop "
                                 + "Timeout: " + restartEventLoopTimeout);
-                        if (deltaInSecs < restartEventLoopTimeout) {
+                        if (!shouldRestartEventLoop(
+                                lastRecordTimestamp, nowMs, restartEventLoopTimeout)) {
                             return;
                         }
                         log.info("******* Restarting Event Loop ********");
@@ -441,10 +451,10 @@ public class ClickHouseDebeziumEmbeddedApplication {
             };
 
             monitoringTimer = new Timer(true);
-            monitoringTimer.scheduleAtFixedRate(
+            monitoringTimer.schedule(
                     monitoringTimerTask,
-                    0L,
-                    restartEventLoopTimeout * 1000
+                    timeoutMillis,
+                    timeoutMillis
             );
 
         } catch (Exception e) {
@@ -469,6 +479,29 @@ public class ClickHouseDebeziumEmbeddedApplication {
         // the monitor restarted the engine on every tick until the first record
         // arrived -- each restart going through stop() (spec 01.01 §3.2).
         return inMemory != -1 ? inMemory : stored;
+    }
+
+    /**
+     * Decides whether the restart monitor should restart the event loop.
+     *
+     * @param lastRecordTimestamp arrival timestamp of the last record or control
+     *                            event, or stored offset timestamp ({@code <= 0}
+     *                            when unknown).
+     * @param nowMs               current wall-clock epoch milliseconds.
+     * @param timeoutSecs         configured idleness timeout in seconds.
+     * @return {@code true} only when a valid timestamp is known, the timeout is
+     *         positive, and elapsed idleness has reached the timeout.
+     */
+    static boolean shouldRestartEventLoop(
+            long lastRecordTimestamp,
+            long nowMs,
+            long timeoutSecs
+    ) {
+        if (lastRecordTimestamp <= 0 || timeoutSecs <= 0) {
+            return false;
+        }
+        long deltaInSecs = (nowMs - lastRecordTimestamp) / 1000;
+        return deltaInSecs >= timeoutSecs;
     }
 
     /**

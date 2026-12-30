@@ -3487,6 +3487,11 @@ public class DebeziumChangeEventCapture {
                         // produced one warning per heartbeat interval for the
                         // life of the process and buried the warnings that
                         // matter.
+                        // Any control record (heartbeat, transaction metadata, tombstone)
+                        // delivered by the source proves the connection is alive; refresh
+                        // the restart monitor clock so healthy idle connectors are not
+                        // restarted (spec 01.07 FM-01.07-2).
+                        ReplicationStatusSingleton.getInstance().setLastRecordTimestamp(System.currentTimeMillis());
                         log.debug("Control record (heartbeat/transaction metadata) - no row to "
                                 + "write; its offset is committed once the pipeline is quiescent. "
                                 + "Record({})", record);
@@ -3524,7 +3529,11 @@ public class DebeziumChangeEventCapture {
                         chStruct.setVersionTs(assignment.effectiveTs);
                         ReplicationStatusSingleton rss = ReplicationStatusSingleton.getInstance();
                         rss.setReplicationLag(chStruct.getReplicationLag());
-                        rss.setLastRecordTimestamp(chStruct.getTs_ms());
+                        // Measure restart-monitor idleness from record arrival time rather
+                        // than source statement time (ts_ms), so snapshots, backlogs, and
+                        // long transactions actively delivering rows are not restarted
+                        // (spec 01.01 FM-01.01-3).
+                        rss.setLastRecordTimestamp(System.currentTimeMillis());
                         rss.setBinLogFile(chStruct.getFile());
                         rss.setBinLogPosition(String.valueOf(chStruct.getPos()));
                         rss.setGtid(String.valueOf(chStruct.getGtid()));
