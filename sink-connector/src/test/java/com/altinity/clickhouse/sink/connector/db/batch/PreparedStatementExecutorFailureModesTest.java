@@ -340,4 +340,42 @@ public class PreparedStatementExecutorFailureModesTest {
         assertTrue(batch.get(1).isAppliedToClickHouse(),
                 "the row is durable only after its retry returned success, which is what releases the offset");
     }
+
+    @Test
+    @DisplayName("All succeeding chunks return true and mark every row applied")
+    void allSucceededChunksReturnTrueAndMarkEveryRowApplied() throws Exception {
+        Map<String, String> props = new HashMap<>();
+        props.put("buffer.max.records", "1");
+        ClickHouseSinkConnectorConfig config = new ClickHouseSinkConnectorConfig(ZoneFixtures.withZones(props));
+
+        List<Integer> executed = new ArrayList<>();
+        PreparedStatement ps = scriptedStatement(executed, n -> new int[]{1});
+        List<ClickHouseStruct> rows = records(2);
+
+        boolean ok = executor().addToPreparedStatementBatch(
+                "topic", segment(rows), new BlockMetaData(), config,
+                connectionReturning(ps), "t", columns(), DBMetadata.TABLE_ENGINE.REPLACING_MERGE_TREE);
+
+        assertTrue(ok, "all chunks succeeded");
+        assertEquals(java.util.Arrays.asList(1, 2), executed, "both chunks executed");
+        assertTrue(rows.get(0).isAppliedToClickHouse(), "first chunk row marked applied");
+        assertTrue(rows.get(1).isAppliedToClickHouse(), "second chunk row marked applied");
+    }
+
+    @Test
+    @DisplayName("Empty record list in a segment returns false without executing a batch")
+    void emptyRecordListInSegmentReturnsFalseWithoutExecuting() throws Exception {
+        Map<String, String> props = new HashMap<>();
+        ClickHouseSinkConnectorConfig config = new ClickHouseSinkConnectorConfig(ZoneFixtures.withZones(props));
+
+        List<Integer> executed = new ArrayList<>();
+        PreparedStatement ps = scriptedStatement(executed, n -> new int[]{1});
+
+        boolean ok = executor().addToPreparedStatementBatch(
+                "topic", segment(Collections.emptyList()), new BlockMetaData(), config,
+                connectionReturning(ps), "t", columns(), DBMetadata.TABLE_ENGINE.REPLACING_MERGE_TREE);
+
+        assertFalse(ok, "zero chunks executed must return false");
+        assertTrue(executed.isEmpty(), "executeBatch must not be called for an empty record list");
+    }
 }
