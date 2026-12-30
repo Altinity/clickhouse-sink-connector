@@ -84,4 +84,9 @@ public class SinkRecordColumns {
      * Column representing the database name.
      */
     public static final String DATABASE = "db";
+
+    /**
+     * Column representing the source table name.
+     */
+    public static final String TABLE = "table";
 }
