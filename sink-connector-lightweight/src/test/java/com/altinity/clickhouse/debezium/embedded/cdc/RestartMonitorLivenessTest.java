@@ -13,7 +13,6 @@ import org.apache.kafka.connect.data.Struct;
 import org.apache.kafka.connect.source.SourceRecord;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
-import org.junit.jupiter.api.Disabled;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
@@ -25,6 +24,8 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Properties;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -187,9 +188,6 @@ public class RestartMonitorLivenessTest {
     }
 
     @Test
-    @Disabled("DEFECT FM-01.01-3: the restart monitor measures idleness from the source statement time "
-            + "of the last row (ClickHouseStruct.getTs_ms), so a connector replicating a backlog older "
-            + "than restart.event.loop.timeout.period.secs is restarted on every tick")
     @DisplayName("A row that arrives now refreshes the monitor clock even when its source statement time is old")
     public void laggingRowRefreshesTheMonitorClock() throws Exception {
         long twoHoursAgo = System.currentTimeMillis() - 2L * 3600L * 1000L;
@@ -207,9 +205,6 @@ public class RestartMonitorLivenessTest {
     }
 
     @Test
-    @Disabled("DEFECT FM-01.07-2: heartbeats never refresh the restart monitor's clock, so a healthy idle "
-            + "binlog connection and a half-open dead one are indistinguishable to the only in-process "
-            + "watchdog")
     @DisplayName("A heartbeat proves the binlog connection is alive and refreshes the monitor clock")
     public void heartbeatRefreshesTheMonitorClock() throws Exception {
         long before = System.currentTimeMillis();
@@ -221,5 +216,17 @@ public class RestartMonitorLivenessTest {
         assertTrue(clock >= before,
                 "a heartbeat delivered by the source connection must count as liveness; the monitor clock "
                         + "stayed at " + clock);
+    }
+
+    @Test
+    @DisplayName("An unconvertible row record fails loudly without refreshing the monitor clock")
+    public void unconvertibleRowDoesNotRefreshTheMonitorClock() {
+        DebeziumRecordParserService nullParser = (record, committer, lastRecordInBatch) -> null;
+
+        assertThrows(
+                RecordReplicationException.class,
+                () -> invokeProcess(new DebeziumChangeEventCapture(), rowEvent(), nullParser));
+        assertEquals(-1L, ReplicationStatusSingleton.getInstance().getLastRecordTimestamp(),
+                "a row that failed conversion must not advance the liveness clock");
     }
 }

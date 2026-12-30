@@ -4,6 +4,8 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
  * The restart monitor's fallback to the stored offset timestamp
@@ -43,5 +45,37 @@ public class RestartMonitorTimestampTest {
     public void sentinelWhenNothingIsKnown() {
         assertEquals(-1L,
                 ClickHouseDebeziumEmbeddedApplication.effectiveLastRecordTimestamp(-1L, -1L));
+    }
+
+    @Test
+    @DisplayName("Unknown or non-positive timestamps never trigger a restart")
+    public void unknownOrZeroTimestampDoesNotRestart() {
+        long nowMs = 1_800_000_000_000L;
+        assertFalse(ClickHouseDebeziumEmbeddedApplication.shouldRestartEventLoop(-1L, nowMs, 3000L));
+        assertFalse(ClickHouseDebeziumEmbeddedApplication.shouldRestartEventLoop(0L, nowMs, 3000L));
+    }
+
+    @Test
+    @DisplayName("Non-positive timeout values never trigger a restart")
+    public void nonPositiveTimeoutDoesNotRestart() {
+        long nowMs = 1_800_000_000_000L;
+        assertFalse(ClickHouseDebeziumEmbeddedApplication.shouldRestartEventLoop(nowMs - 4_000_000L, nowMs, 0L));
+        assertFalse(ClickHouseDebeziumEmbeddedApplication.shouldRestartEventLoop(nowMs - 4_000_000L, nowMs, -10L));
+    }
+
+    @Test
+    @DisplayName("Clock skew where the last timestamp is ahead of now never triggers a restart")
+    public void futureTimestampDoesNotRestart() {
+        long nowMs = 1_800_000_000_000L;
+        assertFalse(ClickHouseDebeziumEmbeddedApplication.shouldRestartEventLoop(nowMs + 5_000L, nowMs, 3000L));
+    }
+
+    @Test
+    @DisplayName("Restart triggers only once elapsed idleness reaches the configured timeout")
+    public void restartTriggersAtTimeoutBoundary() {
+        long nowMs = 1_800_000_000_000L;
+        assertFalse(ClickHouseDebeziumEmbeddedApplication.shouldRestartEventLoop(nowMs - 2_999_999L, nowMs, 3000L));
+        assertTrue(ClickHouseDebeziumEmbeddedApplication.shouldRestartEventLoop(nowMs - 3_000_000L, nowMs, 3000L));
+        assertTrue(ClickHouseDebeziumEmbeddedApplication.shouldRestartEventLoop(nowMs - 3_500_000L, nowMs, 3000L));
     }
 }

@@ -17,9 +17,9 @@ public class ReplicationStatus {
     private long replicationLag = 0;
 
     /**
-     * The timestamp of the last record processed by replication.
+     * The timestamp of the last record or control event received from the source.
      */
-    private long lastRecordTimestamp = -1;
+    private volatile long lastRecordTimestamp = -1;
 
     /**
      * Indicates whether replication is currently running.
