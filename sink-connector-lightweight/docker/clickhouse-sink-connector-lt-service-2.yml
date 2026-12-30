@@ -19,3 +19,9 @@ services:
       options:
         max-size: "100m"
         max-file: "1"
+    healthcheck:
+      test: ["CMD", "/sink-connector-client", "show_replica_status"]
+      interval: 15s
+      timeout: 10s
+      retries: 6
+      start_period: 60s
