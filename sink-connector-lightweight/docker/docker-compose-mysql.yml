@@ -54,3 +54,6 @@ services:
       - prometheus
 
     ## END OF MONITORING ###
+
+volumes:
+  grafana-data:
