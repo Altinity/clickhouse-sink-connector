@@ -19,3 +19,5 @@ This will give users option to set the binlog status/position, gtid
  Server will update the table with this information will restart the debezium event loop.
 4. **show_replica_status** Return the information from the **replica_status** table.
 5. **restart** Restart replication, this is also useful to reload the configuration file from disk.
+6. **delete_offsets** Prompts for confirmation and calls `DELETE /offsets` to delete stored connector offsets from the table configured by `offset.storage.jdbc.table.name`.
+7. **delete_schema_history** Prompts for confirmation and calls `DELETE /schema-history` to delete stored schema history from the table configured by `schema.history.internal.jdbc.table.name`.

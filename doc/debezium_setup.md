@@ -50,7 +50,7 @@ and gtids to `063c62eb-25e1-11ed-b41c-0242ac160004:37`
 ```
 
 5. ##### Set the snapshot.mode in the connector.
-Set the snapshot.mode to `schema_only_recovery`
+Set `snapshot.mode` to `recovery` (replaces the deprecated `schema_only_recovery` mode). On the lightweight embedded connector, `history_preserving_recovery` is also available when you want to retain the schema history already restored for a committed offset instead of snapshotting the current source schema.
 
 
 6. ##### Use kafkacat to produce the payload(created in step 4) to the offset storage topic
