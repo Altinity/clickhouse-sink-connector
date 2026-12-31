@@ -55,6 +55,9 @@ public class DBMetadataRetryClassificationTest {
                 "Code: 62. DB::Exception: Syntax error. (SYNTAX_ERROR)")));
         assertFalse(DBMetadata.isRetryable(new SQLException(
                 "Code: 47. DB::Exception: Unknown expression identifier. (UNKNOWN_IDENTIFIER)")));
+        assertFalse(DBMetadata.isRetryable(new SQLException(
+                "Code: 390. DB::Exception: Table `table` doesn't exist. (CANNOT_GET_CREATE_TABLE_QUERY) "
+                        + "(version 25.6.5.41 (official build))")));
     }
 
     @Test

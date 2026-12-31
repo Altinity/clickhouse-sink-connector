@@ -706,6 +706,50 @@ public class DbWriter extends BaseDbWriter {
     }
 
     /**
+     * Attempts to auto-create a positively missing target table on a cached
+     * writer's retry path and refreshes columns, sorting key, and
+     * engine-specific columns once the table exists.
+     *
+     * <p>Covers tables whose cached {@code DbWriter} has no resolved metadata
+     * (for example during an incremental snapshot targeting a table that does
+     * not yet exist in ClickHouse) when {@code auto.create.tables=true}. Does
+     * nothing when auto-create is disabled, the writer already has an engine,
+     * the record carries no schema, or the catalog does not positively report
+     * the table absent.</p>
+     *
+     * @param record incoming record carrying schema information for creation
+     * @throws SQLException if a database error occurs during refresh
+     */
+    public void autoCreateIfMissingAndRefresh(ClickHouseStruct record) throws SQLException {
+        if (this.engine != null
+                || record == null
+                || (record.getAfterStruct() == null && record.getBeforeStruct() == null)
+                || !this.config.getBoolean(
+                        ClickHouseSinkConnectorConfigVariables.AUTO_CREATE_TABLES.toString())) {
+            return;
+        }
+        if (!Boolean.TRUE.equals(targetTablePresence())) {
+            return;
+        }
+        ensureDatabasesExist();
+        initializeTableEngine(getHostName(), record);
+        if (this.engine == null) {
+            return;
+        }
+        this.columnNameToDataTypeMap = dbMetadata.getColumnsDataTypesForTable(
+                tableName, this.conn, database);
+        reconcileEngineAndColumnsAfterConcurrentDdl();
+        this.sortingKeyColumns = dbMetadata.getSortingKeyColumns(
+                this.conn, database, tableName);
+        try {
+            configureEngineSpecificColumns();
+        } catch (IllegalStateException e) {
+            this.engine = null;
+            throw e;
+        }
+    }
+
+    /**
      * Whether the target table exists, as a tri-state answer so the caller can
      * tell "positively absent" from "could not be determined".
      *
