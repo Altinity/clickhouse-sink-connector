@@ -267,7 +267,7 @@ Lightweight image (`sink-connector-lightweight/Dockerfile`, `Dockerfile`):
 | --- | --- | --- |
 | com.mysql:mysql-connector-j:9.1.0 | GPL-2.0-only WITH Universal-FOSS-exception-1.0 | `/mysql-connector-j.jar`, unmodified and separate from the Apache-2.0 JAR. Its license, including the exception text, is inside the jar (`LICENSE`) and in `licenses/`. The complete corresponding source is in the image at `/licenses/mysql-connector-j/mysql-connector-j-9.1.0-sources.jar`, and upstream at https://github.com/mysql/mysql-connector-j/tree/9.1.0 |
 
-Kafka images (`sink-connector/docker/Dockerfile-sink-on-*`):
+Kafka images (`sink-connector/docker/Dockerfile-sink-on-*`, `Dockerfile-debezium-on-strimzi-image`):
 
 | Component | License | Notes |
 | --- | --- | --- |
@@ -276,7 +276,10 @@ Kafka images (`sink-connector/docker/Dockerfile-sink-on-*`):
 | io.confluent:common-utils:7.2.1 | Apache-2.0 | https://github.com/confluentinc/common/blob/v7.2.1/LICENSE |
 | io.confluent:kafka-avro-serializer:7.2.1 | Apache-2.0 | https://github.com/confluentinc/schema-registry/blob/v7.2.1/avro-serializer/LICENSE |
 | io.confluent:kafka-connect-avro-converter:7.2.1 | Apache-2.0 | https://github.com/confluentinc/schema-registry/blob/v7.2.1/avro-converter/LICENSE |
+| io.confluent:kafka-connect-avro-data:7.2.1 | Apache-2.0 | https://github.com/confluentinc/schema-registry/blob/v7.2.1/avro-data/LICENSE |
+| io.confluent:kafka-schema-converter:7.2.1 | Apache-2.0 | https://packages.confluent.io/maven/io/confluent/kafka-schema-converter/7.2.1/kafka-schema-converter-7.2.1.pom (declares Apache License 2.0) |
 | io.confluent:kafka-schema-registry-client:7.2.1 | Apache-2.0 | https://github.com/confluentinc/schema-registry/blob/v7.2.1/client/LICENSE |
+| io.confluent:kafka-schema-serializer:7.2.1 | Apache-2.0 | https://github.com/confluentinc/schema-registry/blob/v7.2.1/schema-serializer/LICENSE |
 | io.confluent:kafka-serde-tools-package:7.2.1 (strimzi variant only) | Apache-2.0 | https://github.com/confluentinc/schema-registry/blob/v7.2.1/package-kafka-serde-tools/LICENSE |
 | `sink-connector/deploy/libs`: io.debezium debezium-api / debezium-core / debezium-ddl-parser / debezium-connector-mysql 1.8.1.Final, io.debezium:mysql-binlog-connector-java:0.25.4, com.google.guava:guava:30.0-jre, com.google.guava:failureaccess:1.0.1 | Apache-2.0 | https://www.apache.org/licenses/LICENSE-2.0.txt |
 | `sink-connector/deploy/libs`: org.antlr:antlr4-runtime:4.8 | BSD-3-Clause | https://github.com/antlr/antlr4/blob/4.8/LICENSE.txt |
