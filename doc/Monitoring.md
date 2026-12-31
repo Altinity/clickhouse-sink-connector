@@ -93,6 +93,19 @@ http://localhost:9072/metrics
 A Grafana dashboard is included to view JMX metrics.
 The docker-compose launches Grafana application which can be accessed in **http://localhost:3000**
 The default username/password is `admin/admin`
+
+**Configure a non-default Grafana account**
+
+Override the default `admin/admin` credentials by setting `GF_SECURITY_ADMIN_USER` and `GF_SECURITY_ADMIN_PASSWORD` in the `grafana` service `environment:` block (for example in `sink-connector-lightweight/docker/grafana-service.yml` or `sink-connector/deploy/docker/docker-compose.yaml`). Set `GF_USERS_ALLOW_SIGN_UP=false` to disable self-registration:
+
+```yaml
+environment:
+  - GF_SECURITY_ADMIN_USER=YOUR_ADMIN_USER
+  - GF_SECURITY_ADMIN_PASSWORD=YOUR_STRONG_PASSWORD
+  - GF_USERS_ALLOW_SIGN_UP=false
+```
+
+`GF_SECURITY_ADMIN_PASSWORD` only sets the password when Grafana initializes a new database on first start. If `/var/lib/grafana` already exists on a persistent volume, change the password in the UI or run `grafana cli admin reset-admin-password NEW_PASSWORD` inside the Grafana container. To create additional non-default accounts, sign in as an administrator and open **Administration -> Users and access -> Users -> New user**, then assign the required role (`Viewer`, `Editor`, or `Admin`).
 ![](img/Grafana_dashboard.png)
 ![](img/Grafana_dashboard_2.png)
 
