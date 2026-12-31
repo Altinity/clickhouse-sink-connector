@@ -17,3 +17,7 @@ services:
       - GF_LOG_LEVEL=debug
     volumes:
       - ./ca-certificates.crt:/usr/local/share/ca-certificates/ca-certificates.crt
+      - grafana-data:/var/lib/grafana
+
+volumes:
+  grafana-data:

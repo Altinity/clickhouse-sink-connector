@@ -62,3 +62,6 @@ services:
     depends_on:
       - prometheus
     ## END OF MONITORING ###
+
+volumes:
+  grafana-data:
