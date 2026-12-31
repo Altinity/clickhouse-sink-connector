@@ -441,6 +441,15 @@ public class BaseDbWriter {
     }
 
     /**
+     * Returns the hostname of the ClickHouse server this writer targets.
+     *
+     * @return the server hostname.
+     */
+    protected String getHostName() {
+        return this.hostName;
+    }
+
+    /**
      * Returns true when the supplied connection cannot be used for a new
      * statement, i.e. it is null or already closed. A driver that throws while
      * answering {@link Connection#isClosed()} is treated as unusable as well,

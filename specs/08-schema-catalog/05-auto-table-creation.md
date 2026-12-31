@@ -8,7 +8,8 @@ Specifies the automated synthesis and execution of ClickHouse `CREATE TABLE` DDL
 ## 2. Codebase Mapping on 2.11.0
 - **Primary Source**: `sink-connector/src/main/java/com/altinity/clickhouse/sink/connector/db/operations/ClickHouseAutoCreateTable.java`
 - **Methods**: `createNewTable()` (executes), `createTableSyntax()` (builds the DDL), `isPrimaryKeyColumnPresent()`
-- **Caller**: `db/DbWriter.autoCreateTable()` — passes `record.getPrimaryKey()` (the Kafka record-key field names; `null` for a keyless source table) and the record's schema fields.
+- **Caller**: `db/DbWriter.autoCreateTable()` — passes `record.getPrimaryKey()` (the Kafka record-key field names; `null` for a keyless source table) and the record's schema fields; on a cached unresolved writer's retry path (for example during an incremental snapshot), `sink-connector/src/main/java/com/altinity/clickhouse/sink/connector/db/DbWriter.java` (`autoCreateIfMissingAndRefresh`) is called from `sink-connector/src/main/java/com/altinity/clickhouse/sink/connector/executor/ClickHouseBatchRunnable.java` and `sink-connector/src/main/java/com/altinity/clickhouse/sink/connector/executor/ClickHouseBatchWriter.java` when `auto.create.tables=true` and `targetTablePresence()` returns `Boolean.TRUE`.
+- **Metadata fallback**: `sink-connector/src/main/java/com/altinity/clickhouse/sink/connector/db/DBMetadata.java` (`getTableEngineUsingShowTable`) reuses `getEngineFromResponse` (including `ReplicatedReplacingMergeTree`) and stops immediately on non-retryable `SQLException` codes including `390` (`CANNOT_GET_CREATE_TABLE_QUERY`).
 - **Banner**: `db/KeylessTableWarning.banner(database, table)` (shared with the lightweight DDL translator).
 - **Constants**: `db/ClickHouseDbConstants` (`ORDER_BY`, `PRIMARY_KEY`, `ALLOW_NULLABLE_KEY`, engine column names). `ORDER_BY_TUPLE` is no longer used by this class.
 
@@ -338,10 +339,35 @@ callers already catch `Exception`, so the failure reaches the existing error pat
   record-schema path (with the parameters Debezium propagates) and
   `DataTypeConverter.convertToString` declare the same ClickHouse type
   (whitespace-normalised, `DateTime64(p, 0)` read as `DateTime64(p)`).
+- `DBMetadataRetryClassificationTest.testOtherPermanentCodes()` —
+  `Code: 390` (`CANNOT_GET_CREATE_TABLE_QUERY`) is classified as non-retryable.
+- `DbWriterIncrementalSnapshotAutoCreateTest.showTableStopsOnCode390WithoutRetrying()`
+  / `.showTableRetriesTransientError()` / `.showTableParsesReplicatedReplacingMergeTree()`
+  — `getTableEngineUsingShowTable` stops immediately on `Code: 390`, still retries
+  transient errors, and parses `ReplicatedReplacingMergeTree` via `getEngineFromResponse`.
+- `DbWriterIncrementalSnapshotAutoCreateTest.autoCreatesMissingTableDuringIncrementalSnapshotAndRefreshesMetadata()`
+  / `.autoCreateDoesNothingWhenDisabled()`
+  / `.autoCreateDoesNothingWhenTableExistsOrProbeInconclusive()`
+  / `.autoCreateDoesNothingWithoutRecordSchema()`
+  / `.autoCreateLeavesWriterUnresolvedWhenCreateFails()`
+  — `DbWriter.autoCreateIfMissingAndRefresh` creates a positively missing table
+  during incremental snapshot and refreshes columns, sorting key, and
+  engine-specific columns; leaves existing/inconclusive, disabled, schema-less,
+  and failed creates safely untouched/unresolved.
+- `IncrementalSnapshotAutoCreateBatchTest.runnableAutoCreatesMissingTableForCachedUnresolvedWriter()`
+  / `.writerAutoCreatesMissingTableForCachedUnresolvedWriter()`
+  — both `ClickHouseBatchRunnable` and `ClickHouseBatchWriter` invoke
+  `autoCreateIfMissingAndRefresh(firstRecord)` when a cached writer stays
+  unresolved after `updateColumnNameToDataTypeMap()`.
 
 ---
 
 ## 6. Failure Modes & Recovery
+- **FM-08.05-8 Cached unresolved writer never auto-creates missing target table during incremental snapshot**
+  - **Trigger**: `auto.create.tables=true` with a cached `DbWriter` whose metadata is unresolved (for example when an incremental snapshot reads a table that does not yet exist in ClickHouse, causing `SHOW CREATE TABLE` to return `Code: 390`).
+  - **FIXED** in this revision: `DBMetadata.getTableEngineUsingShowTable` stops immediately on non-retryable codes including `390` and reuses `getEngineFromResponse`; `DbWriter.autoCreateIfMissingAndRefresh(firstRecord)` is called from `ClickHouseBatchRunnable` and `ClickHouseBatchWriter` when a cached writer stays unresolved after `updateColumnNameToDataTypeMap()`.
+  - **Detection**: `targetTablePresence()` reports `Boolean.TRUE` while `wasTableMetaDataRetrieved()` is `false`; the table is created and metadata is refreshed before batch insertion, or the failure propagates loudly if creation fails.
+  - **Test**: `DbWriterIncrementalSnapshotAutoCreateTest.autoCreatesMissingTableDuringIncrementalSnapshotAndRefreshesMetadata()`, `IncrementalSnapshotAutoCreateBatchTest.runnableAutoCreatesMissingTableForCachedUnresolvedWriter()`, `IncrementalSnapshotAutoCreateBatchTest.writerAutoCreatesMissingTableForCachedUnresolvedWriter()`.
 - **FM-08.05-7 Unquoted identifier or failed ALTER reported as success**
   - **Trigger**: a source table or column named like a ClickHouse keyword, or a ClickHouse user without the ALTER grant.
   - **FIXED** in this revision (section 3.4): identifiers are quoted and a failed `ALTER TABLE` is rethrown.

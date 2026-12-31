@@ -216,26 +216,24 @@ public class DBMetadata {
             try (Statement stmt = conn.createStatement()) {
                 String showSchemaQuery = String.format("show create table %s.`%s`", databaseName, tableName);
                 ResultSet rs = stmt.executeQuery(showSchemaQuery);
+                String response = null;
                 if (rs != null && rs.next()) {
-                    String response = rs.getString(1);
-                    // Determine table engine type based on the response.
-                    if (response.contains(TABLE_ENGINE.COLLAPSING_MERGE_TREE.engine)) {
-                        result.left = TABLE_ENGINE.COLLAPSING_MERGE_TREE;
-                        result.right = getSignColumnForCollapsingMergeTree(response);
-                    } else if (response.contains(TABLE_ENGINE.REPLACING_MERGE_TREE.engine)) {
-                        result.left = TABLE_ENGINE.REPLACING_MERGE_TREE;
-                        result.right = getVersionColumnForReplacingMergeTree(response);
-                    } else if (response.contains(TABLE_ENGINE.MERGE_TREE.engine)) {
-                        result.left = TABLE_ENGINE.MERGE_TREE;
-                    } else {
-                        result.left = TABLE_ENGINE.DEFAULT;
+                    response = rs.getString(1);
+                    if (response != null) {
+                        // Reuse the shared parser so SHOW CREATE TABLE matches system.tables
+                        // (including ReplicatedReplacingMergeTree).
+                        result = getEngineFromResponse(response);
                     }
                 }
                 rs.close();
                 stmt.close();
-                log.info("getTableEngineUsingShowTable ResultSet: " + rs);
+                log.info("getTableEngineUsingShowTable response: " + response);
                 break;
             } catch (Exception e) {
+                if (e instanceof SQLException && !isRetryable((SQLException) e)) {
+                    log.info("getTableEngineUsingShowTable non-retryable exception", e);
+                    break;
+                }
                 try {
                     if (conn == null || conn.isClosed()) {
                         conn = reconnectIfPooled(conn, databaseName);
@@ -1261,7 +1259,8 @@ public class DBMetadata {
      *
      * <p>57 = TABLE_ALREADY_EXISTS, 82 = DATABASE_ALREADY_EXISTS,
      * 44 = ILLEGAL_COLUMN, 47 = UNKNOWN_IDENTIFIER, 60 = UNKNOWN_TABLE,
-     * 62 = SYNTAX_ERROR, 81 = UNKNOWN_DATABASE, already-exists variants for
+     * 62 = SYNTAX_ERROR, 81 = UNKNOWN_DATABASE,
+     * 390 = CANNOT_GET_CREATE_TABLE_QUERY, already-exists variants for
      * dictionaries (487) and columns (44/15).</p>
      */
     private static final Set<Integer> NON_RETRYABLE_ERROR_CODES = Collections.unmodifiableSet(
@@ -1271,7 +1270,10 @@ public class DBMetadata {
             // (ALTER TABLE ... MODIFY COLUMN), where retrying a denied ALTER
             // blocks the CDC/DDL thread for the whole retry budget and still
             // fails.
-            new HashSet<>(Arrays.asList(15, 44, 47, 57, 60, 62, 81, 82, 487, 497)));
+            // 390 CANNOT_GET_CREATE_TABLE_QUERY is returned by SHOW CREATE TABLE
+            // when the target table does not exist (for example on incremental
+            // snapshot before auto-create); sleeping does not create the table.
+            new HashSet<>(Arrays.asList(15, 44, 47, 57, 60, 62, 81, 82, 390, 487, 497)));
 
     /**
      * Decides whether a failed statement can plausibly succeed on a retry.

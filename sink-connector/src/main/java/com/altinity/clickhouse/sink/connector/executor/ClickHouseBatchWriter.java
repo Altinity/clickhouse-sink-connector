@@ -704,8 +704,12 @@ public class ClickHouseBatchWriter {
                 writer = getDbWriterForTable(topicName, tableName,
                         databaseName, firstRecord, databaseConn);
             }
-            if (writer != null && writer.wasTableMetaDataRetrieved() == false)
+            if (writer != null && writer.wasTableMetaDataRetrieved() == false) {
                 writer.updateColumnNameToDataTypeMap();
+                if (writer.wasTableMetaDataRetrieved() == false) {
+                    writer.autoCreateIfMissingAndRefresh(firstRecord);
+                }
+            }
             if (writer == null ||
                     writer.wasTableMetaDataRetrieved() == false) {
                 // Three states produce an unresolved writer and they need
