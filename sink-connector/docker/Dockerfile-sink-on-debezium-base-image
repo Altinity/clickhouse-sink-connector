@@ -39,7 +39,7 @@ COPY deploy/libs/* /kafka/connect/clickhouse-kafka-sink-connector/
 # Kept as separate RUN layers to preserve the existing layer cache behaviour.
 
 # Copy apicurio
-RUN 'curl' '-fsSL' '--retry' '5' '--retry-connrefused' '--retry-all-errors' '--connect-timeout' '30' '--max-time' '600' '--output' '/kafka/connect/clickhouse-kafka-sink-connector/apicurio.tgz' 'https://repo1.maven.org/maven2/io/apicurio/apicurio-registry-distro-connect-converter/2.1.5.Final/apicurio-registry-distro-connect-converter-2.1.5.Final.tar.gz' \
+RUN 'curl' '-fsSL' '--retry' '5' '--retry-connrefused' '--retry-all-errors' '--connect-timeout' '30' '--max-time' '600' '--output' '/kafka/connect/clickhouse-kafka-sink-connector/apicurio.tgz' 'https://repo1.maven.org/maven2/io/apicurio/apicurio-registry-distro-connect-converter/2.3.0.Final/apicurio-registry-distro-connect-converter-2.3.0.Final.tar.gz' \
       && 'tar' 'xvfz' '/kafka/connect/clickhouse-kafka-sink-connector/apicurio.tgz' '-C' '/kafka/connect/clickhouse-kafka-sink-connector' \
       && 'rm' '-vf' '/kafka/connect/clickhouse-kafka-sink-connector/apicurio.tgz/apicurio.tgz'
 
