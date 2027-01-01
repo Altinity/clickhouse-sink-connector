@@ -271,7 +271,7 @@ Kafka images (`sink-connector/docker/Dockerfile-sink-on-*`):
 
 | Component | License | Notes |
 | --- | --- | --- |
-| io.apicurio:apicurio-registry-distro-connect-converter:2.1.5.Final | Apache-2.0 | https://github.com/Apicurio/apicurio-registry/blob/2.1.5.Final/LICENSE |
+| io.apicurio:apicurio-registry-distro-connect-converter:2.3.0.Final | Apache-2.0 | https://github.com/Apicurio/apicurio-registry/blob/2.3.0.Final/LICENSE |
 | io.confluent:common-config:7.2.1 | Apache-2.0 | https://github.com/confluentinc/common/blob/v7.2.1/LICENSE |
 | io.confluent:common-utils:7.2.1 | Apache-2.0 | https://github.com/confluentinc/common/blob/v7.2.1/LICENSE |
 | io.confluent:kafka-avro-serializer:7.2.1 | Apache-2.0 | https://github.com/confluentinc/schema-registry/blob/v7.2.1/avro-serializer/LICENSE |
