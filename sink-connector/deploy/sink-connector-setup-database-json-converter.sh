@@ -16,7 +16,7 @@ CLICKHOUSE_PASSWORD="root"
 CLICKHOUSE_TABLE="dummy"
 DATABASE=$1
 CLICKHOUSE_DATABASE="${DATABASE}"
-TOPICS_TABLE_MAP="SERVER5432.test.employees_predated:employees"
+TOPICS_TABLE_MAP="${TOPICS_TABLE_MAP:-}"
 BUFFER_COUNT=10000
 
 if [[ $1 == "apicurio" ]]; then
@@ -35,7 +35,6 @@ if [[ $1 == "apicurio" ]]; then
         "clickhouse.server.port": ${CLICKHOUSE_PORT},
         "database.connectionTimeZone": "UTC",
         "clickhouse.datetime.timezone": "UTC",
-#        "clickhouse.table.name": "${CLICKHOUSE_TABLE}",
         "key.converter": "io.apicurio.registry.utils.converter.AvroConverter",
         "value.converter": "io.apicurio.registry.utils.converter.AvroConverter",
 
