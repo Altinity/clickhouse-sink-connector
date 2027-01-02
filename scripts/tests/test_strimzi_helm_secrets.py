@@ -13,6 +13,7 @@ from __future__ import annotations
 import re
 import shutil
 import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -26,6 +27,32 @@ README_MD = HELM_DIR / "README.md"
 
 DIR_PROVIDER_CLASS = "org.apache.kafka.common.config.provider.DirectoryConfigProvider"
 EXT_CONFIG_PREFIX = "/opt/kafka/external-configuration/"
+
+
+def strip_chart_dependencies(text: str) -> str:
+    """Return Chart.yaml text with its top-level ``dependencies:`` block removed.
+
+    The chart declares bitnami ``kafka`` and ``schema-registry`` dependencies
+    that are not vendored into ``charts/``, so ``helm template`` refuses to
+    run without ``helm dependency build``. These tests only render the chart's
+    own templates and do not use the subcharts, so the block is stripped from
+    a temporary copy of Chart.yaml (never from the repository file).
+    """
+    lines = text.splitlines(keepends=True)
+    kept: list[str] = []
+    skipping = False
+    for line in lines:
+        if not skipping and re.match(r"^dependencies:\s*(#.*)?$", line):
+            skipping = True
+            continue
+        if skipping:
+            # Indented entries, blank lines and comments belong to the block;
+            # the next unindented, non-comment line starts a new top-level key.
+            if line.strip() == "" or line[:1] in (" ", "\t") or line.startswith("#"):
+                continue
+            skipping = False
+        kept.append(line)
+    return "".join(kept)
 
 
 class StrimziHelmSecretChartTests(unittest.TestCase):
@@ -81,22 +108,36 @@ class StrimziHelmSecretChartTests(unittest.TestCase):
         self.assertIn("DirectoryConfigProvider", self.readme)
 
     def _helm_template(self, *extra_args: str) -> subprocess.CompletedProcess[str]:
-        return subprocess.run(
-            [
-                "helm",
-                "template",
-                "test-release",
-                str(CHART_DIR),
-                "-s",
-                "templates/sink-kafkaconnect.yaml",
-                "-s",
-                "templates/sink-kafkaconnector.yaml",
-                *extra_args,
-            ],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
+        # Render a temporary copy of the chart whose Chart.yaml has no
+        # dependencies and which has no Chart.lock, so `helm template` does not
+        # demand `helm dependency build` for the unvendored bitnami subcharts.
+        with tempfile.TemporaryDirectory(prefix="strimzi-helm-") as tmp_dir:
+            chart_copy = Path(tmp_dir) / CHART_DIR.name
+            shutil.copytree(CHART_DIR, chart_copy)
+            chart_yaml = chart_copy / "Chart.yaml"
+            chart_yaml.write_text(
+                strip_chart_dependencies(chart_yaml.read_text(encoding="utf-8")),
+                encoding="utf-8",
+            )
+            chart_lock = chart_copy / "Chart.lock"
+            if chart_lock.exists():
+                chart_lock.unlink()
+            return subprocess.run(
+                [
+                    "helm",
+                    "template",
+                    "test-release",
+                    str(chart_copy),
+                    "-s",
+                    "templates/sink-kafkaconnect.yaml",
+                    "-s",
+                    "templates/sink-kafkaconnector.yaml",
+                    *extra_args,
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
 
     @unittest.skipUnless(shutil.which("helm"), "helm is not installed in this environment")
     def test_helm_template_default_uses_pass_and_omits_provider(self) -> None:
@@ -139,12 +180,16 @@ class StrimziHelmSecretChartTests(unittest.TestCase):
             "--set", "clickhouseSinkConnector.clickhouse.server.passwordKey=",
         )
         self.assertNotEqual(empty_key.returncode, 0)
+        # The failure must be the passwordKey validation, not an unrelated
+        # Helm error (e.g. a missing chart dependency).
+        self.assertIn("passwordKey", empty_key.stderr + empty_key.stdout)
 
         bad_key = self._helm_template(
             "--set", "clickhouseSinkConnector.clickhouse.server.existingSecret=ch-creds",
             "--set", "clickhouseSinkConnector.clickhouse.server.passwordKey=bad:key",
         )
         self.assertNotEqual(bad_key.returncode, 0)
+        self.assertIn("passwordKey", bad_key.stderr + bad_key.stdout)
 
 
 if __name__ == "__main__":
