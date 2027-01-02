@@ -72,6 +72,9 @@ The REST server (`DebeziumEmbeddedRestApi.startRestApi`) is started once per JVM
 
 The application registers **no JVM shutdown hook**. On SIGTERM the process relies on the embedded engine's own shutdown handling and on at-least-once redelivery from the last committed offset at the next start (specs 02.04, 09.03). Offsets are only ever committed by the writer path after rows are in ClickHouse (specs 09.01, 09.02), so an abrupt stop costs redelivery, never data.
 
+#### 3.4.1 Sensitive-field redaction in REST API logs
+`DebeziumEmbeddedRestApi` redacts keys containing `password`, `secret`, `token`, `credential`, or `passwd` before logging `userProperties` or request payloads on `/binlog`, `/lsn` (both accepted `INFO` and rejected `WARN` paths), and `/ddl-translate`. Redaction does not mutate the caller's `Properties` object. Truncated JSON values without a closing quote are also redacted safely. Verified by `DebeziumEmbeddedRestApiLogRedactionTest`.
+
 ### 3.5 System-database connection retry (`SystemDbConnectionRetry`)
 `setupDebeziumEventCapture` obtains the system-database connection exactly once per
 engine, via `DebeziumChangeEventCapture.setSystemDbConnection` ->
