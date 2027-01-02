@@ -528,8 +528,13 @@ public class PreparedStatementExecutorTruncateTest {
         assertTrue(sql.startsWith("INSERT INTO `" + TARGET_DB + "`.`orders`"),
                 "the bulk close only INSERTs: " + sql);
         assertTrue(sql.contains("UNION ALL"), "the SCD2 bulk close shape: " + sql);
-        assertTrue(jdbc.ofKind(RecordingJdbc.EXECUTE).isEmpty(),
-                "nothing is truncated; the history bulk close inserts only: " + jdbc.events);
+        List<RecordingJdbc.Event> executed = jdbc.ofKind(RecordingJdbc.EXECUTE);
+        assertEquals(1, executed.size(),
+                "the history bulk close executes its single INSERT-only statement once: " + jdbc.events);
+        assertEquals(sql, executed.get(0).sql,
+                "the executed statement is the prepared bulk close: " + jdbc.events);
+        assertFalse(executed.get(0).sql.toUpperCase().contains("TRUNCATE"),
+                "nothing is truncated; the history bulk close inserts only: " + executed.get(0).sql);
         assertTrue(truncate.isAppliedToClickHouse(), "the bulk close is marked applied");
     }
 }

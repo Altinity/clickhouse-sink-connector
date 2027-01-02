@@ -727,6 +727,8 @@ public class ClickHouseSinkConnectorConfig extends AbstractConfig {
                         Type.BOOLEAN,
                         false,
                         Importance.HIGH,
+                        // DESTRUCTIVE: config description text only -- names the replicated
+                        // DROP/TRUNCATE this switch suppresses; nothing is executed here.
                         "If true, replicated DROP/TRUNCATE statements and CDC TRUNCATE events are skipped and logged at ERROR.",
                         CONFIG_GROUP_CONNECTOR_CONFIG,
                         3,

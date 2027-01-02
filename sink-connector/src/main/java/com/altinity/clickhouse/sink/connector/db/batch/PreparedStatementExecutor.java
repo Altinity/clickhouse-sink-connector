@@ -189,6 +189,8 @@ public class PreparedStatementExecutor {
                         String binlogPosition = (file != null && !file.isEmpty())
                                 ? (pos != null && pos >= 0 ? file + ":" + pos : file)
                                 : "not available";
+                        // DESTRUCTIVE: log text only -- the replicated TRUNCATE is skipped and NOT
+                        // applied; ClickHouse keeps the rows the source truncated until resynced.
                         log.error("Ignoring replicated TRUNCATE of table {}.{} because {}=true; "
                                         + "ClickHouse keeps the rows the source truncated, so the table no longer "
                                         + "matches MySQL until it is resynced. Binlog position: {}.",

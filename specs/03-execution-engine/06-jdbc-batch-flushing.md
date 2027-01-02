@@ -85,7 +85,7 @@ A retry of a failed batch re-groups and resends the SAME retained record list (s
 1. a chunk's `ps.executeBatch()` (§3.2): every row staged into that chunk since it started, or since its last `flushStagedRows()`, is marked;
 2. a `flushStagedRows()` flush issued ahead of an inline replication-history statement (spec 12.03 §3.4): the rows staged so far are marked immediately, before the inline statement runs;
 3. the inline replication-history statement itself (an SCD2 UPDATE or DELETE, spec 12.03 §3.4): the record driving it is marked once that statement returns;
-4. a replicated TRUNCATE's own execution, or its replication-history bulk-close equivalent (spec 04.05 §3 step 2, spec 12.03 §3.4 Gap G-12.03-6): the TRUNCATE event record is marked.
+4. a replicated TRUNCATE's own execution, or its replication-history bulk-close equivalent (spec 04.05 §3 step 2, spec 12.03 §3.4 Gap G-12.03-6): the TRUNCATE event record is marked; a TRUNCATE skipped under `disable.drop.truncate=true` is marked the same way so a retry does not re-log it (spec 04.05 §3.3).
 
 Records are carried by reference from the retained handoff/retry list through every regrouping attempt, never cloned (spec 01.05 §3.6, spec 09.01 §3.2), so a flag set in place on this pass is still set when the SAME list is regrouped on retry. `GroupInsertQueryWithBatchRecords.groupQueryWithRecords` skips any record already marked applied when it builds segments — it is not placed into any chunk or TRUNCATE segment again — but its offset is still folded into `partitionToOffsetMap` exactly as before, so the watermark used for the offset commit (I8, §4) reflects everything actually durable regardless of which attempt wrote it.
 
