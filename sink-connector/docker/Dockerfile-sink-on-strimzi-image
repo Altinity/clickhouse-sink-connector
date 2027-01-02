@@ -17,18 +17,16 @@ RUN 'mkdir' '-p' '/opt/kafka/plugins/clickhouse-sink-connector/3542976d' \
       && 'rm' '-vf' '/opt/kafka/plugins/clickhouse-sink-connector/3542976d.tgz'
 
 # Copy confluent
-RUN 'curl' '-L' '--output' '/opt/kafka/plugins/clickhouse-sink-connector/3542976d/kafka-connect-avro-converter-7.2.1.jar' 'https://packages.confluent.io/maven/io/confluent/kafka-connect-avro-converter/7.2.1/kafka-connect-avro-converter-7.2.1.jar'
-RUN 'curl' '-L' '--output' '/opt/kafka/plugins/clickhouse-sink-connector/3542976d/kafka-avro-serializer-7.2.1.jar' 'https://packages.confluent.io/maven/io/confluent/kafka-avro-serializer/7.2.1/kafka-avro-serializer-7.2.1.jar'
+# Hardened curl flags (-fsSL, retries, timeouts) match Dockerfile-sink-on-debezium-base-image
+# so HTTP 4xx/5xx responses fail the build loudly and transient TLS resets are retried.
+RUN 'curl' '-fsSL' '--retry' '5' '--retry-connrefused' '--retry-all-errors' '--connect-timeout' '30' '--max-time' '600' '--output' '/opt/kafka/plugins/clickhouse-sink-connector/3542976d/kafka-connect-avro-converter-7.2.1.jar' 'https://packages.confluent.io/maven/io/confluent/kafka-connect-avro-converter/7.2.1/kafka-connect-avro-converter-7.2.1.jar'
+RUN 'curl' '-fsSL' '--retry' '5' '--retry-connrefused' '--retry-all-errors' '--connect-timeout' '30' '--max-time' '600' '--output' '/opt/kafka/plugins/clickhouse-sink-connector/3542976d/kafka-avro-serializer-7.2.1.jar' 'https://packages.confluent.io/maven/io/confluent/kafka-avro-serializer/7.2.1/kafka-avro-serializer-7.2.1.jar'
 # kafka-schema-registry (registry server, Confluent Community License 1.0) is
 # not needed by the Avro converter and is not downloaded; see THIRD_PARTY_NOTICES.md.
-RUN 'curl' '-L' '--output' '/opt/kafka/plugins/clickhouse-sink-connector/3542976d/kafka-serde-tools-package-7.2.1.jar' 'https://packages.confluent.io/maven/io/confluent/kafka-serde-tools-package/7.2.1/kafka-serde-tools-package-7.2.1.jar'
-RUN 'curl' '-L' '--output' '/opt/kafka/libs/kafka-serde-tools-package-7.2.1.jar' 'https://packages.confluent.io/maven/io/confluent/kafka-serde-tools-package/7.2.1/kafka-serde-tools-package-7.2.1.jar'
-
-
-RUN 'curl' '-L' '--output' '/opt/kafka/plugins/clickhouse-sink-connector/3542976d/kafka-schema-registry-client-7.2.1.jar' 'https://packages.confluent.io/maven/io/confluent/kafka-schema-registry-client/7.2.1/kafka-schema-registry-client-7.2.1.jar'
-RUN 'curl' '-L' '--output' '/opt/kafka/plugins/clickhouse-sink-connector/3542976d/common-config-7.2.1.jar' 'https://packages.confluent.io/maven/io/confluent/common-config/7.2.1/common-config-7.2.1.jar'
-RUN 'curl' '-L' '--output' '/opt/kafka/plugins/clickhouse-sink-connector/3542976d/common-utils-7.2.1.jar' 'https://packages.confluent.io/maven/io/confluent/common-utils/7.2.1/common-utils-7.2.1.jar'
-
-#RUN 'curl' '-L' '--output' '/libs/kafka-serde-tools-package-7.2.1.jar' 'https://packages.confluent.io/maven/io/confluent/kafka-serde-tools-package/7.2.1/kafka-serde-tools-package-7.2.1.jar'
+# kafka-serde-tools-package is omitted as well: 7.2.1 has <packaging>pom</packaging>
+# and publishes no jar artifact (the jar URL returns HTTP 404).
+RUN 'curl' '-fsSL' '--retry' '5' '--retry-connrefused' '--retry-all-errors' '--connect-timeout' '30' '--max-time' '600' '--output' '/opt/kafka/plugins/clickhouse-sink-connector/3542976d/kafka-schema-registry-client-7.2.1.jar' 'https://packages.confluent.io/maven/io/confluent/kafka-schema-registry-client/7.2.1/kafka-schema-registry-client-7.2.1.jar'
+RUN 'curl' '-fsSL' '--retry' '5' '--retry-connrefused' '--retry-all-errors' '--connect-timeout' '30' '--max-time' '600' '--output' '/opt/kafka/plugins/clickhouse-sink-connector/3542976d/common-config-7.2.1.jar' 'https://packages.confluent.io/maven/io/confluent/common-config/7.2.1/common-config-7.2.1.jar'
+RUN 'curl' '-fsSL' '--retry' '5' '--retry-connrefused' '--retry-all-errors' '--connect-timeout' '30' '--max-time' '600' '--output' '/opt/kafka/plugins/clickhouse-sink-connector/3542976d/common-utils-7.2.1.jar' 'https://packages.confluent.io/maven/io/confluent/common-utils/7.2.1/common-utils-7.2.1.jar'
 
 USER 1001
