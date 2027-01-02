@@ -219,17 +219,7 @@ public class DBMetadata {
                 if (rs != null && rs.next()) {
                     String response = rs.getString(1);
                     // Determine table engine type based on the response.
-                    if (response.contains(TABLE_ENGINE.COLLAPSING_MERGE_TREE.engine)) {
-                        result.left = TABLE_ENGINE.COLLAPSING_MERGE_TREE;
-                        result.right = getSignColumnForCollapsingMergeTree(response);
-                    } else if (response.contains(TABLE_ENGINE.REPLACING_MERGE_TREE.engine)) {
-                        result.left = TABLE_ENGINE.REPLACING_MERGE_TREE;
-                        result.right = getVersionColumnForReplacingMergeTree(response);
-                    } else if (response.contains(TABLE_ENGINE.MERGE_TREE.engine)) {
-                        result.left = TABLE_ENGINE.MERGE_TREE;
-                    } else {
-                        result.left = TABLE_ENGINE.DEFAULT;
-                    }
+                    result = getEngineFromResponse(response);
                 }
                 rs.close();
                 stmt.close();
@@ -279,22 +269,246 @@ public class DBMetadata {
     public static final String REPLICATED_REPLACING_MERGE_TREE_VER_PREFIX = "ReplicatedReplacingMergeTree(";
 
     /**
+     * Engine name of the Replicated variant of CollapsingMergeTree. It resolves to
+     * {@link TABLE_ENGINE#COLLAPSING_MERGE_TREE} and is matched as a whole
+     * identifier so that {@code VersionedCollapsingMergeTree} is never mistaken
+     * for it.
+     */
+    private static final String REPLICATED_COLLAPSING_MERGE_TREE_ENGINE = "ReplicatedCollapsingMergeTree";
+
+    /**
      * Extracts the sign column name for the CollapsingMergeTree engine from the
      * CREATE DML statement.
      *
      * @param createDML The CREATE DML statement of the table.
-     * @return The sign column name.
+     * @return The sign column name, {@code null} when the engine clause has no
+     *         usable sign column argument, or {@code "sign"} when the table does
+     *         not use a CollapsingMergeTree engine.
      */
     public String getSignColumnForCollapsingMergeTree(String createDML) {
-        String signColumn = "sign";
-
-        if (createDML.contains(TABLE_ENGINE.COLLAPSING_MERGE_TREE.getEngine())) {
-            signColumn = StringUtils.substringBetween(createDML, COLLAPSING_MERGE_TREE_SIGN_PREFIX, ")");
-        } else {
-            log.error("Error: Trying to retrieve sign from table that is not CollapsingMergeTree");
+        EngineClause engine = parseEngineClause(createDML);
+        if (isCollapsingMergeTreeEngine(engine.name())) {
+            return parseCollapsingSignColumn(engine);
         }
+        log.error("Error: Trying to retrieve sign from table that is not CollapsingMergeTree");
+        return "sign";
+    }
 
+    /**
+     * Engine name and comma-separated arguments read from a table definition.
+     *
+     * @param name      The engine name as a whole identifier, or null when absent.
+     * @param arguments The engine arguments; empty when the engine has none or its
+     *                  argument list is unterminated.
+     */
+    private record EngineClause(String name, List<String> arguments) {
+
+        private static final EngineClause NONE = new EngineClause(null, Collections.emptyList());
+    }
+
+    /**
+     * Reads a table's engine clause: the engine name and its arguments, taken from
+     * a {@code SHOW CREATE TABLE} response (the text after {@code ENGINE =},
+     * case-insensitive) or from a {@code system.tables.engine_full} value, which
+     * starts with the engine name.
+     *
+     * @param response The table definition, may be null.
+     * @return The parsed engine clause; the name is null when none is present.
+     */
+    private static EngineClause parseEngineClause(String response) {
+        if (response == null) {
+            return EngineClause.NONE;
+        }
+        String sql = response.trim();
+        String clause = engineClause(sql);
+        int nameEnd = 0;
+        while (nameEnd < clause.length() && isIdentifierPart(clause.charAt(nameEnd))) {
+            nameEnd++;
+        }
+        if (nameEnd == 0) {
+            return EngineClause.NONE;
+        }
+        return new EngineClause(clause.substring(0, nameEnd), engineArguments(clause, nameEnd));
+    }
+
+    /**
+     * Returns the text starting at the engine name: after {@code ENGINE =} in a
+     * {@code SHOW CREATE TABLE} statement (case-insensitive), or the whole trimmed
+     * definition when there is no such keyword. The keyword is ignored inside
+     * quoted strings and identifiers.
+     *
+     * @param sql The table definition.
+     * @return The engine clause; the whole definition when no ENGINE keyword is found.
+     */
+    private static String engineClause(String sql) {
+        int i = 0;
+        while (i < sql.length()) {
+            char c = sql.charAt(i);
+            if (isQuote(c)) {
+                i = skipQuoted(sql, i);
+                continue;
+            }
+            if (isKeywordAt(sql, i, "ENGINE")) {
+                int j = i + 6;
+                while (j < sql.length() && Character.isWhitespace(sql.charAt(j))) {
+                    j++;
+                }
+                if (j < sql.length() && sql.charAt(j) == '=') {
+                    return sql.substring(j + 1).trim();
+                }
+            }
+            i++;
+        }
+        return sql;
+    }
+
+    /**
+     * Checks whether a keyword appears at an index as a whole word.
+     *
+     * @param text    The text to scan.
+     * @param start   The index to test.
+     * @param keyword The keyword to look for, compared case-insensitively.
+     * @return true when the keyword starts at the index and is not part of a
+     *         longer identifier.
+     */
+    private static boolean isKeywordAt(String text, int start, String keyword) {
+        int end = start + keyword.length();
+        return text.regionMatches(true, start, keyword, 0, keyword.length())
+                && (start == 0 || !isIdentifierPart(text.charAt(start - 1)))
+                && (end >= text.length() || !isIdentifierPart(text.charAt(end)));
+    }
+
+    /**
+     * Splits the argument list of the engine call whose name ends at nameEnd.
+     * Commas inside quoted strings or identifiers and inside nested parentheses do
+     * not split an argument, so a comma in a ZooKeeper path stays in its argument.
+     *
+     * @param clause  The engine clause starting at the engine name.
+     * @param nameEnd The index just past the engine name.
+     * @return The raw argument segments; empty when the engine has no argument
+     *         list or the list is unterminated.
+     */
+    private static List<String> engineArguments(String clause, int nameEnd) {
+        int i = nameEnd;
+        while (i < clause.length() && Character.isWhitespace(clause.charAt(i))) {
+            i++;
+        }
+        if (i >= clause.length() || clause.charAt(i) != '(') {
+            return Collections.emptyList();
+        }
+        List<String> arguments = new ArrayList<>();
+        int start = i + 1;
+        int depth = 0;
+        while (i < clause.length()) {
+            char c = clause.charAt(i);
+            if (isQuote(c)) {
+                i = skipQuoted(clause, i);
+                continue;
+            }
+            if (c == '(') {
+                depth++;
+            } else if (c == ')') {
+                depth--;
+                if (depth == 0) {
+                    arguments.add(clause.substring(start, i));
+                    return arguments;
+                }
+            } else if (c == ',' && depth == 1) {
+                arguments.add(clause.substring(start, i));
+                start = i + 1;
+            }
+            i++;
+        }
+        return Collections.emptyList();
+    }
+
+    /**
+     * Checks whether an engine name is CollapsingMergeTree or its Replicated
+     * variant, compared as a whole identifier.
+     *
+     * @param engineName The engine name, may be null.
+     * @return true for CollapsingMergeTree and ReplicatedCollapsingMergeTree.
+     */
+    private static boolean isCollapsingMergeTreeEngine(String engineName) {
+        return TABLE_ENGINE.COLLAPSING_MERGE_TREE.getEngine().equalsIgnoreCase(engineName)
+                || REPLICATED_COLLAPSING_MERGE_TREE_ENGINE.equalsIgnoreCase(engineName);
+    }
+
+    /**
+     * Reads the sign column argument of a CollapsingMergeTree engine clause.
+     * CollapsingMergeTree takes one argument (the sign column);
+     * ReplicatedCollapsingMergeTree takes three (path, replica, sign) or the
+     * one-argument sign column shorthand. Any other arity, a blank argument or a
+     * missing argument list is logged and returns null rather than guessing a
+     * column name from the other arguments.
+     *
+     * @param engine The parsed engine clause.
+     * @return The sign column name, or null when the clause names no valid one.
+     */
+    private static String parseCollapsingSignColumn(EngineClause engine) {
+        List<String> args = engine.arguments();
+        boolean replicated = REPLICATED_COLLAPSING_MERGE_TREE_ENGINE.equalsIgnoreCase(engine.name());
+        String signColumn = null;
+        if (replicated && args.size() == 3) {
+            signColumn = args.get(2).trim();
+        } else if (args.size() == 1) {
+            signColumn = args.get(0).trim();
+        }
+        if (signColumn == null || signColumn.isEmpty()) {
+            log.error("Error: Could not read the sign column from engine clause '{}'", engine);
+            return null;
+        }
         return signColumn;
+    }
+
+    /**
+     * Whether a character opens a quoted string or identifier.
+     *
+     * @param c The character to test.
+     * @return true for a single quote, double quote or backtick.
+     */
+    private static boolean isQuote(char c) {
+        return c == '\'' || c == '"' || c == '`';
+    }
+
+    /**
+     * Whether a character can be part of an SQL identifier.
+     *
+     * @param c The character to test.
+     * @return true for a letter, digit or underscore.
+     */
+    private static boolean isIdentifierPart(char c) {
+        return Character.isLetterOrDigit(c) || c == '_';
+    }
+
+    /**
+     * Skips a quoted string or identifier, honoring doubled quotes and backslash
+     * escapes, and returns the index after its closing quote.
+     *
+     * @param text  The text to scan.
+     * @param start The index of the opening quote.
+     * @return The index after the closing quote, or the text length when
+     *         unterminated.
+     */
+    private static int skipQuoted(String text, int start) {
+        char quote = text.charAt(start);
+        int i = start + 1;
+        while (i < text.length()) {
+            char c = text.charAt(i);
+            if (c == '\\' && quote != '`') {
+                i += 2;
+                continue;
+            }
+            if (c == quote) {
+                if (i + 1 < text.length() && text.charAt(i + 1) == quote) {
+                    i += 2;
+                    continue;
+                }
+                return i + 1;
+            }
+            i++;
+        }
+        return text.length();
     }
 
     /**
@@ -411,31 +625,52 @@ public class DBMetadata {
     }
 
     /**
-     * Extracts the engine type from the response of the `SHOW CREATE TABLE` query.
-     * This function parses the engine type from the table creation statement.
+     * Extracts the engine type from the response of the `SHOW CREATE TABLE` query
+     * or from `system.tables.engine_full`. The engine name is matched as an exact
+     * identifier, so a versioned or unrelated engine whose name merely contains
+     * another engine's name is never treated as that engine.
      *
-     * @param response The response string containing the table schema.
+     * @param response The response string containing the table schema or engine clause.
      * @return A pair containing the engine type and associated column information.
      */
     public MutablePair<TABLE_ENGINE, String> getEngineFromResponse(String response) {
         MutablePair<TABLE_ENGINE, String> result = new MutablePair<>();
+        EngineClause engine = parseEngineClause(response);
 
-        if (response.contains(TABLE_ENGINE.COLLAPSING_MERGE_TREE.engine)) {
+        if (isCollapsingMergeTreeEngine(engine.name())) {
             result.left = TABLE_ENGINE.COLLAPSING_MERGE_TREE;
-            result.right = getSignColumnForCollapsingMergeTree(response);
-        } else if (response.contains(TABLE_ENGINE.REPLICATED_REPLACING_MERGE_TREE.engine)) {
+            result.right = parseCollapsingSignColumn(engine);
+        } else if (TABLE_ENGINE.REPLICATED_REPLACING_MERGE_TREE.getEngine().equalsIgnoreCase(engine.name())) {
             result.left = TABLE_ENGINE.REPLICATED_REPLACING_MERGE_TREE;
             result.right = getVersionColumnForReplacingMergeTree(response);
-        } else if (response.contains(TABLE_ENGINE.REPLACING_MERGE_TREE.engine)) {
+        } else if (TABLE_ENGINE.REPLACING_MERGE_TREE.getEngine().equalsIgnoreCase(engine.name())) {
             result.left = TABLE_ENGINE.REPLACING_MERGE_TREE;
             result.right = getVersionColumnForReplacingMergeTree(response);
-        } else if (response.contains(TABLE_ENGINE.MERGE_TREE.engine)) {
+        } else if (isMergeTreeEngine(engine.name())) {
             result.left = TABLE_ENGINE.MERGE_TREE;
         } else {
             result.left = TABLE_ENGINE.DEFAULT;
         }
 
         return result;
+    }
+
+    /**
+     * Whether the engine name belongs to the merge tree family, i.e. ends with
+     * the {@code MergeTree} suffix. The collapsing engines are matched exactly
+     * before this check, so a {@code VersionedCollapsingMergeTree} resolves to
+     * {@link TABLE_ENGINE#MERGE_TREE} with no sign column rather than being
+     * treated as a {@code CollapsingMergeTree}.
+     *
+     * @param engineName The engine name, may be null.
+     * @return true for MergeTree and the other merge tree family engines.
+     */
+    private static boolean isMergeTreeEngine(String engineName) {
+        String mergeTree = TABLE_ENGINE.MERGE_TREE.getEngine();
+        return engineName != null
+                && engineName.length() >= mergeTree.length()
+                && engineName.regionMatches(true, engineName.length() - mergeTree.length(),
+                        mergeTree, 0, mergeTree.length());
     }
 
     /**
