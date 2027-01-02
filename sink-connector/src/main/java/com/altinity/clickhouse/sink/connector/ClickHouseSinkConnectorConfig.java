@@ -723,6 +723,18 @@ public class ClickHouseSinkConnectorConfig extends AbstractConfig {
                         ConfigDef.Width.NONE,
                         ClickHouseSinkConnectorConfigVariables.IGNORE_DELETE.toString())
                 .define(
+                        ClickHouseSinkConnectorConfigVariables.DISABLE_DROP_TRUNCATE.toString(),
+                        Type.BOOLEAN,
+                        false,
+                        Importance.HIGH,
+                        // DESTRUCTIVE: config description text only -- names the replicated
+                        // DROP/TRUNCATE this switch suppresses; nothing is executed here.
+                        "If true, replicated DROP/TRUNCATE statements and CDC TRUNCATE events are skipped and logged at ERROR.",
+                        CONFIG_GROUP_CONNECTOR_CONFIG,
+                        3,
+                        ConfigDef.Width.NONE,
+                        ClickHouseSinkConnectorConfigVariables.DISABLE_DROP_TRUNCATE.toString())
+                .define(
                         ClickHouseSinkConnectorConfigVariables.PERSIST_RAW_BYTES.toString(),
                         Type.BOOLEAN,
                         false,

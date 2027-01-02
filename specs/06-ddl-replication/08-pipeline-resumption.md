@@ -233,6 +233,9 @@ Then, **after** `parseSql` (which is what computes the statement kind):
    its source offset, or `not available` when the event carries none) and the
    consequence: ClickHouse keeps the rows the source truncated, so the table no
    longer matches MySQL until it is resynced (`ch-mysql-resync`, spec 11.04).
+   The same switch guards the CDC row path (`op = t` on the Kafka Connect
+   engine, spec 04.05 §3.3): the TRUNCATE / history bulk close is skipped,
+   logged at ERROR with the same wording, and the event is marked applied.
 
    **Snapshot-phase DDL is exempt.** The suppression applies only to streaming
    DDL (`isSnapshotDDL(sr)` is false). With `enable.snapshot.ddl=true` Debezium

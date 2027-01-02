@@ -183,6 +183,25 @@ public class PreparedStatementExecutor {
                     } catch (Exception e) {
                         log.error("**** ERROR: updating Prometheus", e);
                     }
+                    if (config.getBoolean(ClickHouseSinkConnectorConfigVariables.DISABLE_DROP_TRUNCATE.toString())) {
+                        String file = truncateEvent.getFile();
+                        Long pos = truncateEvent.getPos();
+                        String binlogPosition = (file != null && !file.isEmpty())
+                                ? (pos != null && pos >= 0 ? file + ":" + pos : file)
+                                : "not available";
+                        // DESTRUCTIVE: log text only -- the replicated TRUNCATE is skipped and NOT
+                        // applied; ClickHouse keeps the rows the source truncated until resynced.
+                        log.error("Ignoring replicated TRUNCATE of table {}.{} because {}=true; "
+                                        + "ClickHouse keeps the rows the source truncated, so the table no longer "
+                                        + "matches MySQL until it is resynced. Binlog position: {}.",
+                                databaseName, tableName,
+                                ClickHouseSinkConnectorConfigVariables.DISABLE_DROP_TRUNCATE,
+                                binlogPosition);
+                        truncateEvent.setAppliedToClickHouse(true);
+                        result = true;
+                        Metrics.updateCounters(topicName, entry.getValue().size());
+                        continue;
+                    }
                     log.info(String.format("*** Applying replicated TRUNCATE to Database(%s), table(%s) "
                             + "at its binlog position ***", databaseName, tableName));
                     if (config.getBoolean(ClickHouseSinkConnectorConfigVariables.REPLICATION_HISTORY_ENABLE.toString())) {

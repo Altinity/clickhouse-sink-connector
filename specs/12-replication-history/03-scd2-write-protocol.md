@@ -211,7 +211,9 @@ Both arrival paths use it:
   segment of 04.05 §3 calls `executeHistoryBulkClose` instead of
   `DBMetadata.truncateTable`; the segment ordering of 04.05 (flush before,
   own segment) is unchanged, so rows staged before the truncate are closed
-  by it and rows after it open fresh versions.
+  by it and rows after it open fresh versions. `disable.drop.truncate=true`
+  skips the bulk close as well: nothing is prepared or executed, the event
+  is marked applied and the skip is logged at ERROR (spec 04.05 §3.3).
 - **DDL path** (`MySqlDDLParserListenerImpl.enterTruncateTable` /
   `enterDropTable` in the lightweight engine, executed by
   `performDDLOperation`): this is how a MySQL `TRUNCATE TABLE` actually
