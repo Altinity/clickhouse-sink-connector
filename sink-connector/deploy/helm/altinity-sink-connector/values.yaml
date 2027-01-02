@@ -119,6 +119,13 @@ clickhouseSinkConnector:
       url: clickhouse
       user: root
       pass: root
+      # Optional: name of an existing Kubernetes Secret holding the ClickHouse
+      # password (must exist in each KafkaConnect cluster namespace). When set,
+      # KafkaConnect mounts it via externalConfiguration.volumes and
+      # KafkaConnector resolves clickhouse.server.password through Kafka's
+      # DirectoryConfigProvider instead of embedding a plaintext value in the CR.
+      existingSecret: ""
+      passwordKey: password
       database: default
       port: 8123
 

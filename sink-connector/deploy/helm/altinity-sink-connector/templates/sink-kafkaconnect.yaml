@@ -31,5 +31,17 @@ spec:
 
     key.converter: "io.confluent.connect.avro.AvroConverter"
     value.converter: "io.confluent.connect.avro.AvroConverter"
+{{- $existingSecret := trim (default "" $.Values.clickhouseSinkConnector.clickhouse.server.existingSecret) }}
+{{- if $existingSecret }}
+    # DirectoryConfigProvider (Kafka 2.5+) works on Kafka Connect 3.1.0.
+    config.providers: directory
+    config.providers.directory.class: org.apache.kafka.common.config.provider.DirectoryConfigProvider
+
+  externalConfiguration:
+    volumes:
+      - name: clickhouse-credentials
+        secret:
+          secretName: {{ $existingSecret | quote }}
+{{- end }}
 ---
 {{- end }}

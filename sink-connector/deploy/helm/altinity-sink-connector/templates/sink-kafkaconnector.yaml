@@ -14,7 +14,19 @@ spec:
     topics: {{ $sinkConnector.topics }}
     clickhouse.server.url: {{ $.Values.clickhouseSinkConnector.clickhouse.server.url }}
     clickhouse.server.user: {{ $.Values.clickhouseSinkConnector.clickhouse.server.user }}
-    clickhouse.server.password: {{ $.Values.clickhouseSinkConnector.clickhouse.server.password }}
+{{- $chServer := $.Values.clickhouseSinkConnector.clickhouse.server }}
+{{- $existingSecret := trim (default "" $chServer.existingSecret) }}
+{{- if $existingSecret }}
+{{- $secretKey := required "clickhouseSinkConnector.clickhouse.server.passwordKey is required when existingSecret is set" $chServer.passwordKey }}
+{{- if not (regexMatch "^[-._a-zA-Z0-9]+$" $secretKey) }}
+{{- fail (printf "clickhouseSinkConnector.clickhouse.server.passwordKey %q must match ^[-._a-zA-Z0-9]+$" $secretKey) }}
+{{- end }}
+    clickhouse.server.password: {{ printf "${directory:/opt/kafka/external-configuration/clickhouse-credentials:%s}" $secretKey | quote }}
+{{- else if and (hasKey $chServer "password") (not (kindIs "invalid" $chServer.password)) }}
+    clickhouse.server.password: {{ $chServer.password | quote }}
+{{- else }}
+    clickhouse.server.password: {{ $chServer.pass | default "" | quote }}
+{{- end }}
     clickhouse.server.port: {{ $.Values.clickhouseSinkConnector.clickhouse.server.port }}
     database.connectionTimeZone: {{ required "clickhouseSinkConnector.timezone.connectionTimeZone is required: the time zone of the source database" $.Values.clickhouseSinkConnector.timezone.connectionTimeZone | quote }}
     clickhouse.datetime.timezone: {{ required "clickhouseSinkConnector.timezone.clickhouseDatetime is required: the time zone of the ClickHouse DateTime columns" $.Values.clickhouseSinkConnector.timezone.clickhouseDatetime | quote }}
