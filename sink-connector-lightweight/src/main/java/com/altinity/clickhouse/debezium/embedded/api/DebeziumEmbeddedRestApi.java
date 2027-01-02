@@ -17,14 +17,21 @@ import io.javalin.http.HttpStatus;
 import io.javalin.http.UnauthorizedResponse;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
+import org.json.simple.JSONArray;
 import org.json.simple.JSONObject;
+import org.json.simple.JSONValue;
 import org.json.simple.parser.JSONParser;
 
 import java.nio.charset.StandardCharsets;
 import java.util.Base64;
 import java.sql.Connection;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
 import java.util.Properties;
 import java.util.concurrent.CompletableFuture;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 import static com.altinity.clickhouse.debezium.embedded.cdc.DebeziumOffsetStorage.*;
 import static com.altinity.clickhouse.debezium.embedded.cdc.DebeziumOffsetStorage.LSN;
@@ -255,7 +262,7 @@ public class DebeziumEmbeddedRestApi {
                 userProperties.setProperty("database.password", sourcePassword);
             }
             if (userProperties.size() > 0) {
-                log.info("User Overridden properties: " + userProperties);
+                log.info("User Overridden properties: " + redactProperties(userProperties));
             }
 
             DebeziumJdbcStorageOperations debeziumJdbcStorageOperations =
@@ -267,12 +274,12 @@ public class DebeziumEmbeddedRestApi {
                 // A malformed edit is the caller's error, not a server fault:
                 // say what is wrong instead of writing it into the offset store
                 // for Debezium to choke on at the next start.
-                log.warn("Rejected update-binlog request: {} ({})", body, invalid.getMessage());
+                log.warn("Rejected update-binlog request: {} ({})", redactRequestBody(body), invalid.getMessage());
                 ctx.status(HttpStatus.BAD_REQUEST);
                 ctx.result("{\"error\":\"" + invalid.getMessage().replace("\"", "'") + "\"}");
                 return;
             }
-            log.info("Received update-binlog request: " + body);
+            log.info("Received update-binlog request: " + redactRequestBody(body));
         });
 
         // Delete offsets
@@ -337,12 +344,12 @@ public class DebeziumEmbeddedRestApi {
                 debeziumJdbcStorageOperations.updateDebeziumStorageStatus(connection, config,
                         finalProps1, lsn);
             } catch (IllegalArgumentException invalid) {
-                log.warn("Rejected update-lsn request: {} ({})", body, invalid.getMessage());
+                log.warn("Rejected update-lsn request: {} ({})", redactRequestBody(body), invalid.getMessage());
                 ctx.status(HttpStatus.BAD_REQUEST);
                 ctx.result("{\"error\":\"" + invalid.getMessage().replace("\"", "'") + "\"}");
                 return;
             }
-            log.info("Received update-lsn request: " + body);
+            log.info("Received update-lsn request: " + redactRequestBody(body));
         });
 
         Properties finalProps = props;
@@ -392,7 +399,7 @@ public class DebeziumEmbeddedRestApi {
         DDLParserService finalSqlddlParserService = sqlddlParserService;
         app.post("/ddl-translate", ctx -> {
             String ddl = ctx.body();
-            log.info(String.format("Received DDL for translation %s", ddl));
+            log.info(String.format("Received DDL for translation %s", redactRequestBody(ddl)));
             // get the ddl value from JSON.
             JSONObject jsonObject = (JSONObject) new JSONParser().parse(ddl);
             String ddlValue = (String) jsonObject.get("ddl");
@@ -423,5 +430,159 @@ public class DebeziumEmbeddedRestApi {
      */
     public static Javalin app() {
         return app;
+    }
+
+    /** Replacement written in place of a secret value in a log line. */
+    static final String REDACTED = "<redacted>";
+
+    private static final String[] SECRET_KEY_WORDS = {
+            "password", "secret", "token", "credential", "passwd"
+    };
+
+    /**
+     * A quoted JSON string (or a quoted string inside a doubly escaped body,
+     * hence the optional leading/trailing backslashes) followed by a colon.
+     * Greedy value matching keeps an escaped quote inside a secret
+     * ({@code "pa\"ss"}) inside the value so no tail of it is left visible.
+     * The closing quote is optional so a body truncated mid-value still
+     * matches and its secret is masked instead of logged in clear.
+     */
+    private static final Pattern QUOTED_VALUE = Pattern.compile(
+            "(?i)(\\\\*\"(?:\\\\.|[^\"\\\\])*\\\\*\")(\\s*:\\s*)(\\\\*\")((?:\\\\.|[^\"\\\\])*)(\\\\*\")?");
+
+    /** Same key/value shape for a malformed body whose value is not quoted. */
+    private static final Pattern UNQUOTED_VALUE = Pattern.compile(
+            "(?i)(\\\\*\"(?:\\\\.|[^\"\\\\])*\\\\*\")(\\s*:\\s*)([^\"\\\\\\s,}\\]]+)");
+
+    /**
+     * Returns a copy of {@code props} with every key whose lowercase name
+     * contains a credential word (password, secret, token, credential,
+     * passwd) mapped to {@link #REDACTED}. The caller's properties are never
+     * modified, so the real values still reach the connector.
+     *
+     * @param props properties to mask; {@code null} yields an empty copy
+     * @return a new, log-safe Properties
+     */
+    static Properties redactProperties(Properties props) {
+        Properties redacted = new Properties();
+        if (props == null) {
+            return redacted;
+        }
+        for (Map.Entry<Object, Object> entry : props.entrySet()) {
+            if (isSecretKey(String.valueOf(entry.getKey()))) {
+                redacted.put(entry.getKey(), REDACTED);
+            } else {
+                redacted.put(entry.getKey(), entry.getValue());
+            }
+        }
+        return redacted;
+    }
+
+    /**
+     * Returns {@code body} with the value of every secret JSON field masked,
+     * for safe logging of a raw REST request body. A well-formed JSON object
+     * or array is parsed and masked structurally; any other text (rejected or
+     * truncated JSON, doubly escaped JSON) goes through a regex fallback that
+     * also handles escaped quotes, so a malformed body never leaks a password.
+     * A body with no secret field is returned unchanged.
+     *
+     * @param body raw request body; {@code null} and blank are returned as is
+     * @return the body with secret values replaced by {@link #REDACTED}
+     */
+    static String redactRequestBody(String body) {
+        if (body == null || body.trim().isEmpty()) {
+            return body;
+        }
+        try {
+            Object parsed = new JSONParser().parse(body);
+            if (parsed instanceof Map || parsed instanceof List) {
+                Object masked = maskSecrets(parsed);
+                if (masked != null) {
+                    return JSONValue.toJSONString(masked);
+                }
+            }
+        } catch (Exception malformed) {
+            // Not valid JSON: the regex fallback below still masks the secrets.
+        }
+        return redactUnquotedValues(redactQuotedValues(body));
+    }
+
+    /** Recursively copies maps and lists, masking secret keys; null when nothing changed. */
+    private static Object maskSecrets(Object value) {
+        if (value instanceof Map) {
+            Map<?, ?> source = (Map<?, ?>) value;
+            JSONObject masked = new JSONObject();
+            boolean changed = false;
+            for (Map.Entry<?, ?> entry : source.entrySet()) {
+                if (isSecretKey(String.valueOf(entry.getKey()))) {
+                    masked.put(entry.getKey(), REDACTED);
+                    changed = true;
+                    continue;
+                }
+                Object child = maskSecrets(entry.getValue());
+                masked.put(entry.getKey(), child != null ? child : entry.getValue());
+                changed |= child != null;
+            }
+            return changed ? masked : null;
+        }
+        if (value instanceof List) {
+            JSONArray masked = new JSONArray();
+            boolean changed = false;
+            for (Object item : (List<?>) value) {
+                Object child = maskSecrets(item);
+                masked.add(child != null ? child : item);
+                changed |= child != null;
+            }
+            return changed ? masked : null;
+        }
+        return null;
+    }
+
+    private static String redactQuotedValues(String body) {
+        Matcher matcher = QUOTED_VALUE.matcher(body);
+        StringBuilder out = new StringBuilder();
+        int last = 0;
+        while (matcher.find()) {
+            out.append(body, last, matcher.start());
+            if (isSecretKey(matcher.group(1))) {
+                out.append(matcher.group(1)).append(matcher.group(2))
+                        .append(matcher.group(3)).append(REDACTED)
+                        .append(matcher.group(5) != null ? matcher.group(5) : "");
+            } else {
+                out.append(matcher.group(0));
+            }
+            last = matcher.end();
+        }
+        return out.append(body, last, body.length()).toString();
+    }
+
+    private static String redactUnquotedValues(String body) {
+        Matcher matcher = UNQUOTED_VALUE.matcher(body);
+        StringBuilder out = new StringBuilder();
+        int last = 0;
+        while (matcher.find()) {
+            out.append(body, last, matcher.start());
+            if (isSecretKey(matcher.group(1))) {
+                out.append(matcher.group(1)).append(matcher.group(2))
+                        .append('"').append(REDACTED).append('"');
+            } else {
+                out.append(matcher.group(0));
+            }
+            last = matcher.end();
+        }
+        return out.append(body, last, body.length()).toString();
+    }
+
+    private static boolean isSecretKey(String name) {
+        if (name == null) {
+            return false;
+        }
+        String normalized = name.replace("\\", "").replace("\"", "").toLowerCase(Locale.ROOT);
+        for (String word : SECRET_KEY_WORDS) {
+            if (normalized.contains(word)) {
+                return true;
+            }
+        }
+        return false;
     }
 }
